@@ -2312,9 +2312,11 @@ ${
             <span>Continue with Google</span>
           </button>
 
-          <p className="text-[11px] text-center text-zinc-500 dark:text-zinc-500 pt-2 border-t border-zinc-200 dark:border-zinc-800/80">
-            Private workspace with cloud meeting persistence
-          </p>
+          {!isPwaStandalone && (
+            <p className="text-[11px] text-center text-zinc-500 dark:text-zinc-500 pt-2 border-t border-zinc-200 dark:border-zinc-800/80">
+              Private workspace with cloud meeting persistence
+            </p>
+          )}
         </div>
       </div>
     );
