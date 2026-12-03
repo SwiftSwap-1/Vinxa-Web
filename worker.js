@@ -186,12 +186,22 @@ export default {
   async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
-    const allowedOrigin = String(env.ALLOWED_ORIGIN || "*").trim() || "*";
+    const origin = request.headers.get("Origin") || "";
+    const configuredOrigin = String(env.ALLOWED_ORIGIN || "").trim();
+    const allowedOrigin =
+      configuredOrigin === "*" || !configuredOrigin
+        ? origin || "*"
+        : configuredOrigin.includes("vinxa-web.pages.dev")
+        ? origin && origin.includes("vinxa-web.pages.dev")
+          ? origin
+          : configuredOrigin
+        : origin || configuredOrigin;
 
     const corsHeaders = {
       "Access-Control-Allow-Origin": allowedOrigin,
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
+      "Vary": "Origin",
     };
 
     if (request.method === "OPTIONS") {
