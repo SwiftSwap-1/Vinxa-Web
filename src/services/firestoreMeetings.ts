@@ -712,19 +712,19 @@ export async function deleteMeetingFromFirestore(
     await revokeSharedMeetingSnapshot(meeting.shareToken).catch(() => {});
   }
 
-  if (meeting.transcriptInSubcollection) {
-    try {
-      const segsSnap = await getDocs(
-        collection(db, "users", uid, "meetings", meeting.id, "transcriptSegments")
-      );
-      if (!segsSnap.empty) {
+  try {
+    const segsSnap = await getDocs(
+      collection(db, "users", uid, "meetings", meeting.id, "transcriptSegments")
+    );
+    if (!segsSnap.empty) {
+      for (let i = 0; i < segsSnap.docs.length; i += 450) {
         const batch = writeBatch(db);
-        segsSnap.docs.forEach((d) => batch.delete(d.ref));
+        segsSnap.docs.slice(i, i + 450).forEach((d) => batch.delete(d.ref));
         await batch.commit();
       }
-    } catch {
-      // Continue deleting parent document
     }
+  } catch {
+    // Continue deleting parent document
   }
 
   const path = `users/${uid}/meetings/${meeting.id}`;

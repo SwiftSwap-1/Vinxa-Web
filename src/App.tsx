@@ -376,6 +376,7 @@ export interface ActiveRoomSnapshot {
   liveIntelligence: LiveIntelligence;
   isMicMuted: boolean;
   recordingState: RecordingLifecycleState;
+  manualPause?: boolean;
 }
 
 function isFreshRoomSnapshot(parsed: ActiveRoomSnapshot | null): parsed is ActiveRoomSnapshot {
@@ -741,6 +742,9 @@ function VinxaApp() {
   const sessionIdRef = useRef<string>(initialActiveRoom?.sessionId || "");
   const lastChunkSeqRef = useRef<number>(0);
   const captureLockRef = useRef<boolean>(false);
+  const deletedIdsRef = useRef<Set<string>>(new Set());
+  const autoResumedRoomsRef = useRef<Set<string>>(new Set());
+  const manualPausedRoomRef = useRef<boolean>(Boolean(initialActiveRoom?.manualPause));
   const finalizeResolverRef = useRef<
     ((msg: Extract<ServerWsMessage, { type: "session:finalized" }>) => void) | null
   >(null);
@@ -937,6 +941,7 @@ function VinxaApp() {
         liveIntelligence,
         isMicMuted,
         recordingState,
+        manualPause: manualPausedRoomRef.current,
       });
     }
   }, [
@@ -951,6 +956,62 @@ function VinxaApp() {
     isMicMuted,
     recordingState,
   ]);
+
+  // Automatically resume microphone capture after page refresh when room is restored and permission is granted
+  useEffect(() => {
+    if (!authReady || !currentUser || currentView !== "live" || roomHydrating) return;
+    const activeId = sessionIdRef.current;
+    if (!activeId || deletedIdsRef.current.has(activeId)) return;
+    if (captureSource !== "microphone") return;
+    if (manualPausedRoomRef.current) return;
+    if (pipelineRef.current || hasActiveAudio) return;
+    if (
+      recordingState === "stopping" ||
+      recordingState === "processing" ||
+      recordingState === "completed"
+    ) {
+      return;
+    }
+    if (autoResumedRoomsRef.current.has(activeId)) return;
+    autoResumedRoomsRef.current.add(activeId);
+
+    let cancelled = false;
+
+    const autoResumeMic = async () => {
+      if (captureLockRef.current) return;
+      const perm = await queryMicrophonePermission().catch(() => "unknown" as const);
+      if (cancelled || perm === "denied" || perm === "unsupported") return;
+      if (pipelineRef.current || sessionIdRef.current !== activeId) return;
+
+      captureLockRef.current = true;
+      try {
+        const acquired = await acquireMicrophoneStream(defaultMicDeviceId || undefined);
+        if (cancelled || sessionIdRef.current !== activeId) {
+          acquired.fullStream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        await attachAudioPipeline(acquired, "microphone", null);
+        if (cancelled || sessionIdRef.current !== activeId) return;
+        setSourceLabel(acquired.sourceLabel);
+        setRecordingState("recording");
+        recordingStateRef.current = "recording";
+        setStreamEndedReason("");
+        setStudioError("");
+        setHasActiveAudio(true);
+      } catch {
+        // Browser requires explicit click (e.g., strict autoplay/gesture policy); keep Pause recovery banner ready
+      } finally {
+        captureLockRef.current = false;
+      }
+    };
+
+    autoResumeMic();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, currentUser?.uid, currentView, roomHydrating, captureSource, pendingRoomId, hasActiveAudio]);
 
   // Debounced sync of live room transcript, speakers, title, and live intelligence to database (Firestore + server store)
   useEffect(() => {
@@ -1062,6 +1123,7 @@ function VinxaApp() {
           liveIntelligence: liveIntelligenceRef.current,
           isMicMuted,
           recordingState: recordingStateRef.current,
+          manualPause: manualPausedRoomRef.current,
         });
         e.preventDefault();
         e.returnValue = "A live meeting is in progress. Refreshing may interrupt active audio capture.";
@@ -1138,6 +1200,7 @@ function VinxaApp() {
         );
         setRecordingSeconds(snapshot.recordingSeconds || 0);
         setIsMicMuted(Boolean(snapshot.isMicMuted));
+        manualPausedRoomRef.current = Boolean(snapshot.manualPause);
         setRecordingState("paused");
         setStreamEndedReason("Meeting room restored from database after page refresh.");
         setRoomHydrating(false);
@@ -1224,6 +1287,7 @@ function VinxaApp() {
         setLiveIntelligence(restoredIntel);
         setRecordingSeconds(restoredSecs);
         setIsMicMuted(false);
+        manualPausedRoomRef.current = false;
         setRecordingState("paused");
         setStreamEndedReason("Meeting room restored from database after page refresh.");
 
@@ -1241,6 +1305,7 @@ function VinxaApp() {
           liveIntelligence: restoredIntel,
           isMicMuted: false,
           recordingState: "paused",
+          manualPause: false,
         });
 
         setRoomHydrating(false);
@@ -1400,10 +1465,12 @@ function VinxaApp() {
     const unsubscribe = onSnapshot(
       meetingsQuery,
       (snapshot) => {
-        const docs: MeetingRecord[] = snapshot.docs.map((d) =>
-          mapFirestoreDocToMeeting(d.id, d.data())
+        const docs: MeetingRecord[] = snapshot.docs
+          .map((d) => mapFirestoreDocToMeeting(d.id, d.data()))
+          .filter((d) => !deletedIdsRef.current.has(d.id));
+        const pendingLocal = loadLocalPendingMeetings().filter(
+          (p) => !deletedIdsRef.current.has(p.id)
         );
-        const pendingLocal = loadLocalPendingMeetings();
         const docIds = new Set(docs.map((d) => d.id));
         const merged = [
           ...pendingLocal.filter((p) => !docIds.has(p.id)),
@@ -1412,7 +1479,7 @@ function VinxaApp() {
         setMeetings(merged);
         setMeetingsLoading(false);
         setSelectedMeeting((prev) => {
-          if (!prev) return null;
+          if (!prev || deletedIdsRef.current.has(prev.id)) return null;
           const updated = merged.find((m) => m.id === prev.id);
           if (!updated) return prev;
           return prev.transcript.length > updated.transcript.length && updated.transcriptInSubcollection
@@ -1450,7 +1517,7 @@ function VinxaApp() {
     fetchMeetingsPageFromFirestore(currentUser.uid, null, 10)
       .then((res) => {
         if (!active) return;
-        setHistoryPages(res.meetings);
+        setHistoryPages(res.meetings.filter((m) => !deletedIdsRef.current.has(m.id)));
         setHistoryCursor(res.lastDoc);
         setHistoryHasMore(res.hasMore);
       })
@@ -1722,7 +1789,9 @@ function VinxaApp() {
           meetings
         );
         if (active) {
-          setDedicatedSearchResults(results);
+          setDedicatedSearchResults(
+            results.filter((r) => !deletedIdsRef.current.has(r.meeting.id))
+          );
         }
       } catch (err: any) {
         if (active) {
@@ -2304,6 +2373,7 @@ function VinxaApp() {
     sessionIdRef.current = roomId;
     lastChunkSeqRef.current = 0;
     speakerAliasesRef.current = {};
+    manualPausedRoomRef.current = false;
 
     setMeetingTitle(title);
     meetingTitleRef.current = title;
@@ -2441,6 +2511,7 @@ function VinxaApp() {
       },
       isMicMuted: false,
       recordingState: "recording",
+      manualPause: false,
     });
     navigateToView("live", { roomId });
   };
@@ -2531,6 +2602,7 @@ function VinxaApp() {
   const handleResumeMicAudio = async (deviceId?: string) => {
     if (captureLockRef.current) return;
     captureLockRef.current = true;
+    manualPausedRoomRef.current = false;
     const unlockedCtx = unlockAudioContextSync();
     setStudioError("");
     try {
@@ -2552,6 +2624,7 @@ function VinxaApp() {
   };
 
   const handleResumeAudio = async () => {
+    manualPausedRoomRef.current = false;
     if (captureSource === "tab") {
       await handleReshareTabAudio();
     } else {
@@ -2567,6 +2640,7 @@ function VinxaApp() {
   const handleTogglePause = () => {
     const currentlyPaused = recordingState === "paused";
     const nextPaused = !currentlyPaused;
+    manualPausedRoomRef.current = nextPaused;
     pipelineRef.current?.setPaused(nextPaused);
     if (nextPaused) {
       setInterimTranscript(null);
@@ -3414,26 +3488,99 @@ ${
       (selectedMeeting?.id === id ? selectedMeeting : null) ||
       ({ id } as MeetingRecord);
 
-    if (currentUser && db) {
-      try {
-        await deleteMeetingFromFirestore(currentUser.uid, target);
-      } catch {
-        setSyncNotice("Unable to delete from cloud storage.");
+    // 1. Mark deleted immediately so snapshots / search / caches cannot re-add it
+    deletedIdsRef.current.add(id);
+
+    // 2. If deleting an active or restored live room, tear down audio/socket/timer immediately
+    if (sessionIdRef.current === id || pendingRoomId === id) {
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
       }
-      await deleteMeetingServerApi(id).catch(() => {});
+      await pipelineRef.current?.stop().catch(() => {});
+      pipelineRef.current = null;
+      socketRef.current?.close();
+      socketRef.current = null;
+      sessionIdRef.current = "";
+      manualPausedRoomRef.current = false;
+      setPendingRoomId(null);
+      setHasActiveAudio(false);
+      setSpectrumBins(EMPTY_SPECTRUM_BINS);
+      setLiveRmsLevel(0);
+      setInterimTranscript(null);
+      setTranscript([]);
+      transcriptRef.current = [];
+      setSpeakers([]);
+      speakersRef.current = [];
+      setStreamEndedReason("");
+      setStudioError("");
+      setRecordingSeconds(0);
+      setRecordingState("idle");
+      recordingStateRef.current = "idle";
+      if (currentView === "live") {
+        navigateToView("history", { replace: true });
+      }
     }
+
+    // 3. Immediately purge browser storage caches & update all in-memory views (no page reload needed)
     clearSavedActiveRoom(id);
     removeLocalPendingMeeting(id);
+    try {
+      if (localStorage.getItem(REVIEW_MEETING_ID_KEY) === id) {
+        localStorage.removeItem(REVIEW_MEETING_ID_KEY);
+      }
+      const savedRoute = sessionStorage.getItem(LAST_WORKSPACE_ROUTE_KEY) || "";
+      if (
+        savedRoute.includes(encodeURIComponent(id)) ||
+        savedRoute.includes(id)
+      ) {
+        sessionStorage.setItem(LAST_WORKSPACE_ROUTE_KEY, "/meetings");
+      }
+    } catch {}
+
     setMeetings((prev) => prev.filter((m) => m.id !== id));
     setHistoryPages((prev) => prev.filter((m) => m.id !== id));
+    setDedicatedSearchResults((prev) => prev.filter((r) => r.meeting.id !== id));
     setConfirmDeleteId(null);
-    if (selectedMeeting?.id === id) {
+
+    if (selectedMeeting?.id === id || pendingReviewId === id) {
       setSelectedMeeting(null);
+      setPendingReviewId(null);
       setRecordingAudioUrl("");
-      try {
-        localStorage.removeItem(REVIEW_MEETING_ID_KEY);
-      } catch {}
-      navigateToView("dashboard", { replace: true });
+      if (currentView === "review") {
+        navigateToView("history", { replace: true });
+      }
+    }
+
+    // 4. Persist deletion to cloud Firestore + backend store
+    if (currentUser) {
+      if (db) {
+        await deleteMeetingFromFirestore(currentUser.uid, target).catch(() => {
+          setSyncNotice("Unable to delete from cloud storage.");
+        });
+      }
+      await deleteMeetingServerApi(id).catch(() => {});
+
+      // 5. Auto in-app data re-sync so paginated archive & search reflect cleanly right away
+      if (currentView === "history" && db) {
+        fetchMeetingsPageFromFirestore(currentUser.uid, null, 10)
+          .then((res) => {
+            setHistoryPages(res.meetings.filter((m) => !deletedIdsRef.current.has(m.id)));
+            setHistoryCursor(res.lastDoc);
+            setHistoryHasMore(res.hasMore);
+          })
+          .catch(() => {});
+      }
+      if (currentView === "search") {
+        const remaining = meetings.filter((m) => !deletedIdsRef.current.has(m.id));
+        searchMeetingsApi(dedicatedSearchQuery, dedicatedSearchSentiment, remaining)
+          .then((res) => {
+            setDedicatedSearchResults(
+              res.filter((r) => !deletedIdsRef.current.has(r.meeting.id))
+            );
+          })
+          .catch(() => {});
+      }
     }
   };
 
@@ -3441,6 +3588,19 @@ ${
     if (!currentUser) return;
     setDeletingAllBusy(true);
     try {
+      meetings.forEach((m) => deletedIdsRef.current.add(m.id));
+      if (sessionIdRef.current) {
+        deletedIdsRef.current.add(sessionIdRef.current);
+        await pipelineRef.current?.stop().catch(() => {});
+        pipelineRef.current = null;
+        socketRef.current?.close();
+        socketRef.current = null;
+        clearSavedActiveRoom(sessionIdRef.current);
+        sessionIdRef.current = "";
+        setPendingRoomId(null);
+        setRecordingState("idle");
+        recordingStateRef.current = "idle";
+      }
       if (db) {
         await Promise.all(
           meetings.map((m) => deleteMeetingFromFirestore(currentUser.uid, m).catch(() => {}))
@@ -3448,11 +3608,14 @@ ${
       }
       await deleteAllMeetingsServerApi().catch(() => {});
       localStorage.removeItem(PENDING_MEETINGS_KEY);
+      localStorage.removeItem(REVIEW_MEETING_ID_KEY);
       setMeetings([]);
       setHistoryPages([]);
+      setDedicatedSearchResults([]);
       setHistoryCursor(null);
       setHistoryHasMore(false);
       setSelectedMeeting(null);
+      setPendingReviewId(null);
       setRecordingAudioUrl("");
       setConfirmDeleteAll(false);
       setSettingsSuccess(
@@ -4499,6 +4662,31 @@ ${
                                   <span>PDF</span>
                                 </button>
                               </div>
+                              {confirmDeleteId === meeting.id ? (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleDeleteMeeting(meeting.id);
+                                  }}
+                                  className="px-2 py-1 rounded bg-rose-600 text-white text-[11px] font-medium"
+                                >
+                                  Confirm
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setConfirmDeleteId(meeting.id);
+                                  }}
+                                  className="p-1 text-zinc-400 hover:text-rose-500 transition-colors"
+                                  title="Delete meeting"
+                                  aria-label="Delete meeting"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              )}
                             </div>
                           </div>
 
@@ -4711,6 +4899,10 @@ ${
                 onToggleMute={handleToggleMute}
                 onReshareTab={handleReshareTabAudio}
                 onResumeAudio={handleResumeAudio}
+                onDeleteRoom={() => {
+                  const activeId = sessionIdRef.current || pendingRoomId;
+                  if (activeId) handleDeleteMeeting(activeId);
+                }}
                 onRetryWs={handleRetryWs}
                 onStopMeeting={handleStopLiveMeeting}
                 onRenameSpeaker={handleRenameLiveSpeaker}

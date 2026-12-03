@@ -17,6 +17,7 @@ import {
   Send,
   Square,
   Star,
+  Trash2,
   Users,
   Wifi,
   WifiOff,
@@ -67,6 +68,7 @@ interface LiveMeetingStudioProps {
   onToggleHighlight: (itemId: string, highlighted: boolean) => void;
   onAddManualUtterance: (speaker: string, text: string) => void;
   onResumeAudio?: () => void;
+  onDeleteRoom?: () => void;
 }
 
 function formatDuration(totalSecs: number): string {
@@ -111,10 +113,12 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onToggleHighlight,
   onAddManualUtterance,
   onResumeAudio,
+  onDeleteRoom,
 }) => {
   const [manualText, setManualText] = useState("");
   const [manualSpeaker, setManualSpeaker] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
+  const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
   const [mobilePanel, setMobilePanel] = useState<
     "participants" | "transcript" | "intelligence"
   >("transcript");
@@ -385,6 +389,40 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               </>
             )}
           </button>
+
+          {onDeleteRoom && !isFinalizing && (
+            confirmDeleteRoom ? (
+              <div className="inline-flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmDeleteRoom(false);
+                    onDeleteRoom();
+                  }}
+                  className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium whitespace-nowrap"
+                >
+                  Confirm Delete
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmDeleteRoom(false)}
+                  className="px-2 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                >
+                  Cancel
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmDeleteRoom(true)}
+                className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-400 hover:text-rose-500 hover:border-rose-500/30 transition-colors"
+                title="Delete live room"
+                aria-label="Delete live room"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            )
+          )}
         </div>
       </div>
 

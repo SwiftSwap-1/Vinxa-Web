@@ -510,6 +510,7 @@ export class AudioCapturePipeline {
 
   private visibilityHandler: (() => void) | null = null;
   private deviceChangeHandler: (() => void) | null = null;
+  private gestureResumeHandler: (() => void) | null = null;
 
   private onChunk: (chunk: AudioChunkPayload) => void;
   private onLevel?: (rms: number, isActive: boolean) => void;
@@ -609,6 +610,23 @@ export class AudioCapturePipeline {
 
     if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
       await ctx.resume().catch(() => {});
+    }
+
+    if (
+      typeof window !== "undefined" &&
+      (ctx.state === "suspended" || (ctx.state as string) === "interrupted")
+    ) {
+      const unlockOnGesture = () => {
+        if (!this.stopped && this.audioCtx && this.audioCtx.state === "suspended") {
+          this.audioCtx.resume().catch(() => {});
+        }
+        window.removeEventListener("pointerdown", unlockOnGesture, true);
+        window.removeEventListener("keydown", unlockOnGesture, true);
+        this.gestureResumeHandler = null;
+      };
+      this.gestureResumeHandler = unlockOnGesture;
+      window.addEventListener("pointerdown", unlockOnGesture, true);
+      window.addEventListener("keydown", unlockOnGesture, true);
     }
 
     ctx.onstatechange = () => {
@@ -870,6 +888,11 @@ export class AudioCapturePipeline {
       document.removeEventListener("visibilitychange", this.visibilityHandler);
       this.visibilityHandler = null;
     }
+    if (this.gestureResumeHandler && typeof window !== "undefined") {
+      window.removeEventListener("pointerdown", this.gestureResumeHandler, true);
+      window.removeEventListener("keydown", this.gestureResumeHandler, true);
+      this.gestureResumeHandler = null;
+    }
     if (
       this.deviceChangeHandler &&
       typeof navigator !== "undefined" &&
@@ -1025,6 +1048,7 @@ export class MeetingCaptureSocket {
   private onStateChange: (state: WsConnectionState, attempt?: number) => void;
   private onReconnectExhausted?: (reason: string) => void;
   private hasStartedOnce = false;
+  private hasOpenedOnce = false;
 
   constructor(options: {
     sessionId: string;
@@ -1125,12 +1149,12 @@ export class MeetingCaptureSocket {
       this.reconnectAttempt
     );
 
-    const envWorkerUrl =
-      typeof import.meta !== "undefined" && (import.meta as any).env?.VITE_AI_WORKER_URL
-        ? String((import.meta as any).env.VITE_AI_WORKER_URL).trim()
+    const envWsUrl =
+      typeof import.meta !== "undefined" && (import.meta as any).env?.VITE_WS_URL
+        ? String((import.meta as any).env.VITE_WS_URL).trim()
         : "";
-    const wsHost = envWorkerUrl
-      ? envWorkerUrl.replace(/^https?:\/\//i, "")
+    const wsHost = envWsUrl
+      ? envWsUrl.replace(/^wss?:\/\//i, "").replace(/^https?:\/\//i, "").replace(/\/+$/, "")
       : window.location.host;
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${wsHost}/ws/meeting-capture`;
@@ -1165,6 +1189,7 @@ export class MeetingCaptureSocket {
         return;
       }
 
+      this.hasOpenedOnce = true;
       this.reconnectAttempt = 0;
       this.setState("connected");
       this.startHeartbeat(ws);
@@ -1236,7 +1261,8 @@ export class MeetingCaptureSocket {
         return;
       }
 
-      if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+      const maxAttempts = this.hasOpenedOnce ? MAX_RECONNECT_ATTEMPTS : 3;
+      if (this.reconnectAttempt >= maxAttempts) {
         this.outboundQueue = [];
         this.setState("failed", this.reconnectAttempt);
         this.onReconnectExhausted?.(
