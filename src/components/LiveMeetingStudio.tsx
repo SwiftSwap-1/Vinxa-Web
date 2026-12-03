@@ -66,6 +66,7 @@ interface LiveMeetingStudioProps {
   ) => void;
   onToggleHighlight: (itemId: string, highlighted: boolean) => void;
   onAddManualUtterance: (speaker: string, text: string) => void;
+  onResumeAudio?: () => void;
 }
 
 function formatDuration(totalSecs: number): string {
@@ -109,6 +110,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onRenameSpeaker,
   onToggleHighlight,
   onAddManualUtterance,
+  onResumeAudio,
 }) => {
   const [manualText, setManualText] = useState("");
   const [manualSpeaker, setManualSpeaker] = useState("");
@@ -305,15 +307,21 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             <span>{formatDuration(recordingSeconds)}</span>
           </div>
 
-          {captureSource === "tab" && streamEndedReason ? (
+          {(streamEndedReason || (!hasActiveAudio && (recordingState === "recording" || recordingState === "paused"))) ? (
             <button
               type="button"
-              onClick={onReshareTab}
+              onClick={onResumeAudio || (captureSource === "tab" ? onReshareTab : undefined)}
               disabled={isFinalizing}
               className="px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
             >
-              <Monitor className="w-3.5 h-3.5" />
-              <span>Re-share Tab Audio</span>
+              {captureSource === "tab" ? (
+                <Monitor className="w-3.5 h-3.5" />
+              ) : (
+                <Mic className="w-3.5 h-3.5" />
+              )}
+              <span>
+                {captureSource === "tab" ? "Re-share Tab Audio" : "Resume Microphone"}
+              </span>
             </button>
           ) : (
             <>
@@ -391,19 +399,27 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             <span>
               {streamEndedReason} Your captured transcript is safe.{" "}
               {captureSource === "tab"
-                ? "Re-share the meeting tab to continue or stop to finalize notes."
-                : "Click Stop Meeting to finalize and save your notes."}
+                ? "Re-share the meeting tab to continue or click Stop Meeting to finalize notes."
+                : "Resume your microphone to continue or click Stop Meeting to finalize notes."}
             </span>
           </div>
-          {captureSource === "tab" && (
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={onReshareTab}
-              className="px-3 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium whitespace-nowrap"
+              onClick={onResumeAudio || (captureSource === "tab" ? onReshareTab : undefined)}
+              className="px-3 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium whitespace-nowrap flex items-center gap-1.5"
             >
-              Re-share Tab
+              {captureSource === "tab" ? <Monitor className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+              <span>{captureSource === "tab" ? "Re-share Tab" : "Resume Microphone"}</span>
             </button>
-          )}
+            <button
+              type="button"
+              onClick={onStopMeeting}
+              className="px-2.5 py-1 rounded-md border border-amber-600/40 text-amber-900 dark:text-amber-100 font-medium whitespace-nowrap hover:bg-amber-500/20"
+            >
+              Stop &amp; Save
+            </button>
+          </div>
         </div>
       )}
 

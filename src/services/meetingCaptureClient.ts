@@ -1040,6 +1040,7 @@ export class MeetingCaptureSocket {
     onMessage: (msg: ServerWsMessage) => void;
     onStateChange: (state: WsConnectionState, attempt?: number) => void;
     onReconnectExhausted?: (reason: string) => void;
+    hasStartedOnce?: boolean;
   }) {
     this.sessionId = options.sessionId;
     this.getSyncPayload = options.getSyncPayload;
@@ -1047,6 +1048,9 @@ export class MeetingCaptureSocket {
     this.onMessage = options.onMessage;
     this.onStateChange = options.onStateChange;
     this.onReconnectExhausted = options.onReconnectExhausted;
+    if (options.hasStartedOnce) {
+      this.hasStartedOnce = true;
+    }
   }
 
   private setState(state: WsConnectionState, attempt?: number) {

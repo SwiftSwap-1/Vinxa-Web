@@ -227,9 +227,59 @@ function removeLocalPendingMeeting(meetingId: string): void {
     } else {
       localStorage.setItem(PENDING_MEETINGS_KEY, JSON.stringify(remaining));
     }
-  } catch {
-    // Ignore storage errors
-  }
+}
+
+const ACTIVE_ROOM_SESSION_KEY = "vinxa_active_room_session";
+const REVIEW_MEETING_ID_KEY = "vinxa_review_meeting_id";
+
+export interface ActiveRoomSnapshot {
+  sessionId: string;
+  meetingTitle: string;
+  captureSource: CaptureSource;
+  sourceLabel: string;
+  startedAtMs: number;
+  lastSavedAtMs: number;
+  recordingSeconds: number;
+  transcript: TranscriptItem[];
+  speakers: string[];
+  speakerAliases: Record<string, string>;
+  liveIntelligence: LiveIntelligence;
+  isMicMuted: boolean;
+  recordingState: RecordingLifecycleState;
+}
+
+function loadSavedActiveRoom(): ActiveRoomSnapshot | null {
+  try {
+    const raw =
+      localStorage.getItem(ACTIVE_ROOM_SESSION_KEY) ||
+      sessionStorage.getItem(ACTIVE_ROOM_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as ActiveRoomSnapshot;
+    // Allow restoring sessions saved within the last 24 hours
+    if (
+      parsed &&
+      parsed.sessionId &&
+      Date.now() - (parsed.lastSavedAtMs || 0) < 24 * 3600 * 1000
+    ) {
+      return parsed;
+    }
+  } catch {}
+  return null;
+}
+
+function saveActiveRoom(snapshot: ActiveRoomSnapshot): void {
+  try {
+    const str = JSON.stringify(snapshot);
+    localStorage.setItem(ACTIVE_ROOM_SESSION_KEY, str);
+    sessionStorage.setItem(ACTIVE_ROOM_SESSION_KEY, str);
+  } catch {}
+}
+
+function clearSavedActiveRoom(): void {
+  try {
+    localStorage.removeItem(ACTIVE_ROOM_SESSION_KEY);
+    sessionStorage.removeItem(ACTIVE_ROOM_SESSION_KEY);
+  } catch {}
 }
 
 class ErrorBoundary extends React.Component<
@@ -384,8 +434,32 @@ function VinxaApp() {
     localStorage.setItem("vinxa_default_mic_id", defaultMicDeviceId);
   }, [defaultMicDeviceId]);
 
+  // Active Room Recovery Snapshot (loaded once on component initialization)
+  const initialActiveRoom = useRef<ActiveRoomSnapshot | null>(loadSavedActiveRoom()).current;
+
   // Navigation & Meeting Archive State
-  const [currentView, setCurrentView] = useState<WorkspaceView>("dashboard");
+  const [currentView, setCurrentView] = useState<WorkspaceView>(() => {
+    try {
+      const urlParams = new URLSearchParams(window.location.search);
+      const viewParam = urlParams.get("view");
+      if (viewParam === "live" || (initialActiveRoom && initialActiveRoom.sessionId)) {
+        return "live";
+      }
+      if (
+        viewParam === "history" ||
+        viewParam === "search" ||
+        viewParam === "tasks" ||
+        viewParam === "shared" ||
+        viewParam === "settings"
+      ) {
+        return viewParam as WorkspaceView;
+      }
+      if (viewParam === "review") {
+        return "review";
+      }
+    } catch {}
+    return "dashboard";
+  });
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
@@ -425,36 +499,56 @@ function VinxaApp() {
   );
 
   // Live Meeting Studio 10-State Lifecycle
-  const [recordingState, setRecordingState] = useState<RecordingLifecycleState>("idle");
-  const [meetingTitle, setMeetingTitle] = useState(
-    () => `Team Sync — ${new Date().toLocaleDateString()}`
+  const [recordingState, setRecordingState] = useState<RecordingLifecycleState>(() =>
+    initialActiveRoom ? "paused" : "idle"
   );
-  const [isMicMuted, setIsMicMuted] = useState(false);
-  const [recordingSeconds, setRecordingSeconds] = useState(0);
-  const [captureSource, setCaptureSource] = useState<CaptureSource>("microphone");
-  const [sourceLabel, setSourceLabel] = useState<string>("Microphone");
+  const [meetingTitle, setMeetingTitle] = useState(() =>
+    initialActiveRoom?.meetingTitle || `Team Sync — ${new Date().toLocaleDateString()}`
+  );
+  const [isMicMuted, setIsMicMuted] = useState(() =>
+    Boolean(initialActiveRoom?.isMicMuted)
+  );
+  const [recordingSeconds, setRecordingSeconds] = useState(() =>
+    initialActiveRoom?.recordingSeconds || 0
+  );
+  const [captureSource, setCaptureSource] = useState<CaptureSource>(() =>
+    initialActiveRoom?.captureSource || "microphone"
+  );
+  const [sourceLabel, setSourceLabel] = useState<string>(() =>
+    initialActiveRoom?.sourceLabel || "Microphone"
+  );
   const [hasActiveAudio, setHasActiveAudio] = useState(false);
   const [spectrumBins, setSpectrumBins] = useState<number[]>(EMPTY_SPECTRUM_BINS);
   const [liveRmsLevel, setLiveRmsLevel] = useState<number>(0);
   const [wsState, setWsState] = useState<WsConnectionState>("idle");
   const [wsReconnectAttempt, setWsReconnectAttempt] = useState(0);
   const [inFlightChunks, setInFlightChunks] = useState(0);
-  const [streamEndedReason, setStreamEndedReason] = useState("");
+  const [streamEndedReason, setStreamEndedReason] = useState(() =>
+    initialActiveRoom
+      ? "Meeting room restored after page refresh. Your captured transcript and notes are preserved. Click Resume Audio Capture to reconnect audio, or Stop Meeting to finalize notes."
+      : ""
+  );
   const [interruptionReason, setInterruptionReason] = useState("");
   const [studioError, setStudioError] = useState("");
 
-  const [speakers, setSpeakers] = useState<string[]>([]);
-  const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
+  const [speakers, setSpeakers] = useState<string[]>(() =>
+    initialActiveRoom?.speakers || []
+  );
+  const [transcript, setTranscript] = useState<TranscriptItem[]>(() =>
+    initialActiveRoom?.transcript || []
+  );
   const [interimTranscript, setInterimTranscript] =
     useState<InterimTranscriptState | null>(null);
-  const [liveIntelligence, setLiveIntelligence] = useState<LiveIntelligence>({
-    keyPoints: [],
-    topics: [],
-    decisions: [],
-    unresolvedQuestions: [],
-    emergingActionItems: [],
-    updatedAt: "",
-  });
+  const [liveIntelligence, setLiveIntelligence] = useState<LiveIntelligence>(() =>
+    initialActiveRoom?.liveIntelligence || {
+      keyPoints: [],
+      topics: [],
+      decisions: [],
+      unresolvedQuestions: [],
+      emergingActionItems: [],
+      updatedAt: "",
+    }
+  );
 
   // Review Report View State
   const [reviewTranscriptView, setReviewTranscriptView] = useState<
@@ -477,7 +571,7 @@ function VinxaApp() {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pipelineRef = useRef<AudioCapturePipeline | null>(null);
   const socketRef = useRef<MeetingCaptureSocket | null>(null);
-  const sessionIdRef = useRef<string>("");
+  const sessionIdRef = useRef<string>(initialActiveRoom?.sessionId || "");
   const lastChunkSeqRef = useRef<number>(0);
   const captureLockRef = useRef<boolean>(false);
   const finalizeResolverRef = useRef<
@@ -488,7 +582,9 @@ function VinxaApp() {
   const captureSourceRef = useRef(captureSource);
   const transcriptRef = useRef(transcript);
   const speakersRef = useRef(speakers);
-  const speakerAliasesRef = useRef<Record<string, string>>({});
+  const speakerAliasesRef = useRef<Record<string, string>>(
+    initialActiveRoom?.speakerAliases || {}
+  );
   const liveIntelligenceRef = useRef(liveIntelligence);
   const recordingStateRef = useRef<RecordingLifecycleState>(recordingState);
 
@@ -521,6 +617,155 @@ function VinxaApp() {
     const timeout = setTimeout(() => setLiveAlert(null), 6000);
     return () => clearTimeout(timeout);
   }, [liveAlert]);
+
+  // Re-establish WebSocket connection if restoring an ongoing live meeting room after refresh
+  useEffect(() => {
+    if (!initialActiveRoom?.sessionId) return;
+
+    const socket = new MeetingCaptureSocket({
+      sessionId: initialActiveRoom.sessionId,
+      hasStartedOnce: true,
+      getAuthToken: async () =>
+        auth?.currentUser ? auth.currentUser.getIdToken() : undefined,
+      getSyncPayload: () => ({
+        title: meetingTitleRef.current,
+        source: captureSourceRef.current,
+        transcript: transcriptRef.current,
+        speakers: speakersRef.current,
+        speakerAliases: speakerAliasesRef.current,
+        lastSeq: lastChunkSeqRef.current,
+      }),
+      onMessage: handleServerWsMessage,
+      onStateChange: (nextWs, attempt = 0) => {
+        setWsState(nextWs);
+        setWsReconnectAttempt(attempt);
+      },
+      onReconnectExhausted: (reason) => {
+        setWsState("failed");
+        setStudioError(reason);
+      },
+    });
+    socketRef.current = socket;
+    socket.connect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Continuous auto-save of active room session so page refresh never loses the meeting
+  useEffect(() => {
+    if (
+      sessionIdRef.current &&
+      (currentView === "live" ||
+        recordingState === "recording" ||
+        recordingState === "paused" ||
+        recordingState === "reconnecting")
+    ) {
+      saveActiveRoom({
+        sessionId: sessionIdRef.current,
+        meetingTitle,
+        captureSource,
+        sourceLabel,
+        startedAtMs: Date.now() - recordingSeconds * 1000,
+        lastSavedAtMs: Date.now(),
+        recordingSeconds,
+        transcript,
+        speakers,
+        speakerAliases: speakerAliasesRef.current,
+        liveIntelligence,
+        isMicMuted,
+        recordingState,
+      });
+    }
+  }, [
+    currentView,
+    meetingTitle,
+    captureSource,
+    sourceLabel,
+    recordingSeconds,
+    transcript,
+    speakers,
+    liveIntelligence,
+    isMicMuted,
+    recordingState,
+  ]);
+
+  // Prevent accidental page refresh while in a live meeting and guarantee synchronous flush
+  useEffect(() => {
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (
+        sessionIdRef.current &&
+        (currentView === "live" ||
+          recordingState === "recording" ||
+          recordingState === "paused" ||
+          recordingState === "reconnecting" ||
+          transcriptRef.current.length > 0)
+      ) {
+        saveActiveRoom({
+          sessionId: sessionIdRef.current,
+          meetingTitle: meetingTitleRef.current,
+          captureSource: captureSourceRef.current,
+          sourceLabel,
+          startedAtMs: Date.now() - recordingSeconds * 1000,
+          lastSavedAtMs: Date.now(),
+          recordingSeconds,
+          transcript: transcriptRef.current,
+          speakers: speakersRef.current,
+          speakerAliases: speakerAliasesRef.current,
+          liveIntelligence: liveIntelligenceRef.current,
+          isMicMuted,
+          recordingState: recordingStateRef.current,
+        });
+        e.preventDefault();
+        e.returnValue = "A live meeting is in progress. Refreshing may interrupt active audio capture.";
+        return e.returnValue;
+      }
+    };
+
+    window.addEventListener("beforeunload", handleBeforeUnload);
+    return () => window.removeEventListener("beforeunload", handleBeforeUnload);
+  }, [sourceLabel, recordingSeconds, isMicMuted, currentView, recordingState]);
+
+  // Synchronize URL parameters with current view and meeting room
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    try {
+      const url = new URL(window.location.href);
+      if (currentView === "live" && sessionIdRef.current) {
+        url.searchParams.set("view", "live");
+        url.searchParams.set("room", sessionIdRef.current);
+        window.history.replaceState({}, "", url.toString());
+      } else if (currentView === "review" && selectedMeeting) {
+        url.searchParams.set("view", "review");
+        url.searchParams.set("id", selectedMeeting.id);
+        localStorage.setItem(REVIEW_MEETING_ID_KEY, selectedMeeting.id);
+        window.history.replaceState({}, "", url.toString());
+      } else {
+        if (url.searchParams.has("room") || url.searchParams.get("view") === "live") {
+          url.searchParams.delete("room");
+          url.searchParams.delete("view");
+          window.history.replaceState({}, "", url.toString());
+        }
+      }
+    } catch {}
+  }, [currentView, selectedMeeting]);
+
+  // Restore selected meeting in review mode after refresh if available
+  useEffect(() => {
+    if (
+      !selectedMeeting &&
+      (currentView === "review" ||
+        new URLSearchParams(window.location.search).get("view") === "review")
+    ) {
+      const targetId =
+        new URLSearchParams(window.location.search).get("id") ||
+        localStorage.getItem(REVIEW_MEETING_ID_KEY);
+      if (targetId && meetings.length > 0) {
+        const found = meetings.find((m) => m.id === targetId);
+        if (found) {
+          openMeetingReview(found);
+        }
+      }
+    }
+  }, [meetings, selectedMeeting, currentView]);
 
   useEffect(() => {
     return () => {
@@ -1404,6 +1649,28 @@ function VinxaApp() {
     setShowStartModal(false);
     setLiveAlert({ title, source });
     setCurrentView("live");
+    saveActiveRoom({
+      sessionId,
+      meetingTitle: title,
+      captureSource: source,
+      sourceLabel: sourceName,
+      startedAtMs: Date.now(),
+      lastSavedAtMs: Date.now(),
+      recordingSeconds: 0,
+      transcript: [],
+      speakers: [],
+      speakerAliases: {},
+      liveIntelligence: {
+        keyPoints: [],
+        topics: [],
+        decisions: [],
+        unresolvedQuestions: [],
+        emergingActionItems: [],
+        updatedAt: "",
+      },
+      isMicMuted: false,
+      recordingState: "recording",
+    });
   };
 
   const handleStartTabCapture = async (title: string) => {
@@ -1478,6 +1745,7 @@ function VinxaApp() {
       await attachAudioPipeline(acquired, "tab", unlockedCtx);
       setSourceLabel(acquired.sourceLabel);
       setRecordingState("recording");
+      setStreamEndedReason("");
     } catch (err: any) {
       if (unlockedCtx && unlockedCtx.state !== "closed") {
         unlockedCtx.close().catch(() => {});
@@ -1485,6 +1753,37 @@ function VinxaApp() {
       setStudioError(err?.message || "Could not re-share browser tab audio.");
     } finally {
       captureLockRef.current = false;
+    }
+  };
+
+  const handleResumeMicAudio = async (deviceId?: string) => {
+    if (captureLockRef.current) return;
+    captureLockRef.current = true;
+    const unlockedCtx = unlockAudioContextSync();
+    setStudioError("");
+    try {
+      const acquired = await acquireMicrophoneStream(
+        deviceId || defaultMicDeviceId || undefined
+      );
+      await attachAudioPipeline(acquired, "microphone", unlockedCtx);
+      setSourceLabel(acquired.sourceLabel);
+      setRecordingState("recording");
+      setStreamEndedReason("");
+    } catch (err: any) {
+      if (unlockedCtx && unlockedCtx.state !== "closed") {
+        unlockedCtx.close().catch(() => {});
+      }
+      setStudioError(err?.message || "Could not re-connect microphone.");
+    } finally {
+      captureLockRef.current = false;
+    }
+  };
+
+  const handleResumeAudio = async () => {
+    if (captureSource === "tab") {
+      await handleReshareTabAudio();
+    } else {
+      await handleResumeMicAudio();
     }
   };
 
