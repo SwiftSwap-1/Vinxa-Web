@@ -2571,9 +2571,12 @@ ${
             <button
               type="button"
               onClick={() => setCurrentView("dashboard")}
-              className="lg:hidden font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap"
+              className="lg:hidden flex items-center gap-2 shrink-0 whitespace-nowrap"
             >
-              Vinxa Live
+              <BrandMark className="w-7 h-7 shrink-0" />
+              <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
+                Vinxa Live
+              </span>
             </button>
 
             <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
@@ -2660,26 +2663,27 @@ ${
           </div>
         </header>
 
-        {/* Mobile Bottom Navigation Bar (PWA Native App Feel) */}
+        {/* Mobile Bottom Navigation Bar (PWA Native App Feel with All Sections including Ask AI) */}
         <nav
           className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0D0D10]/95 backdrop-blur-md border-t border-zinc-200 dark:border-zinc-800/80 px-2 py-1.5 flex items-center justify-around lg:hidden no-print shadow-lg"
           aria-label="Mobile Bottom Navigation"
         >
           {[
-            { id: "dashboard" as WorkspaceView, label: "Overview", icon: LayoutGrid },
-            { id: "history" as WorkspaceView, label: "Meetings", icon: History },
-            { id: "search" as WorkspaceView, label: "Search", icon: Search },
-            { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks },
-            { id: "settings" as WorkspaceView, label: "Settings", icon: Settings },
+            { id: "dashboard" as WorkspaceView, label: "Overview", icon: LayoutGrid, onClick: () => setCurrentView("dashboard") },
+            { id: "history" as WorkspaceView, label: "Meetings", icon: History, onClick: () => setCurrentView("history") },
+            { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => setCurrentView("search") },
+            { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => setCurrentView("tasks") },
+            { id: "ask", label: "Ask AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
+            { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => setCurrentView("settings") },
           ].map((tab) => {
             const IconComp = tab.icon;
-            const active = currentView === tab.id;
+            const active = 'id' in tab && tab.id && currentView === tab.id;
             return (
               <button
-                key={tab.id}
+                key={tab.label}
                 type="button"
-                onClick={() => setCurrentView(tab.id)}
-                className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-colors min-w-[56px] ${
+                onClick={tab.onClick}
+                className={`flex flex-col items-center justify-center py-1 px-1.5 rounded-xl transition-colors min-w-[50px] ${
                   active
                     ? "text-indigo-600 dark:text-indigo-400 font-semibold"
                     : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 font-medium"
@@ -2694,7 +2698,7 @@ ${
             <button
               type="button"
               onClick={() => setCurrentView("live")}
-              className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-colors min-w-[56px] ${
+              className={`flex flex-col items-center justify-center py-1 px-1.5 rounded-xl transition-colors min-w-[50px] ${
                 currentView === "live"
                   ? "text-rose-600 dark:text-rose-400 font-semibold"
                   : "text-rose-500 dark:text-rose-400 font-medium animate-pulse"
