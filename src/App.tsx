@@ -1922,7 +1922,7 @@ ${
                   <User className="absolute left-3 top-2.5 w-4 h-4 text-zinc-400" />
                   <input
                     type="text"
-                    placeholder="Aditya Gupta"
+                    placeholder="Alex Morgan"
                     value={signupUsername}
                     onChange={(e) => setSignupUsername(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 bg-zinc-50 dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
