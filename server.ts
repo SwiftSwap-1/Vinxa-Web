@@ -6,7 +6,6 @@ import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
-import { ThinkingLevel } from "@google/genai";
 import type { MeetingRecord } from "./src/types/meeting";
 import { askAcrossMeetings } from "./server/askMeetingsService";
 import {
@@ -14,6 +13,7 @@ import {
   extractGeminiErrorMessage,
   generateFinalMeetingReport,
   getServerGenAIClient,
+  transcribeDiarizedHttpSegment,
 } from "./server/meetingCaptureService";
 import {
   deleteAllMeetingsForUser,
@@ -198,7 +198,9 @@ function injectSeoMeta(
   return output;
 }
 
-async function startServer() {
+export async function createAppServer(options?: {
+  disableVite?: boolean;
+}) {
   const app = express();
   app.set("trust proxy", 1);
   const httpServer = http.createServer(app);
@@ -218,7 +220,7 @@ async function startServer() {
     next();
   });
 
-  app.use(express.json({ limit: "15mb" }));
+  app.use(express.json({ limit: "25mb" }));
 
   const meetingsRateLimit = createRateLimiter({
     windowMs: 60_000,
@@ -369,14 +371,30 @@ ${transcriptText}
 
 User Question: ${question.trim()}`;
 
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: prompt,
-        config: {
-          systemInstruction:
-            "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
-        },
-      });
+      let response;
+      try {
+        response = await ai.models.generateContent({
+          model: "gemini-4-hydrogen",
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
+          },
+        });
+      } catch (err: any) {
+        if (err?.status === 404 || err?.status === 429 || err?.status === 503) {
+          response = await ai.models.generateContent({
+            model: "gemini-3.1-flash-lite",
+            contents: prompt,
+            config: {
+              systemInstruction:
+                "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
+            },
+          });
+        } else {
+          throw err;
+        }
+      }
 
       return res.json({
         answer:
@@ -391,43 +409,41 @@ User Question: ${question.trim()}`;
 
   app.post("/api/gemini/transcribe", requireAuth, aiRateLimit, async (req, res) => {
     try {
-      const ai = getServerGenAIClient();
-      const { audioBase64, mimeType } = req.body;
+      const {
+        audioBase64,
+        mimeType,
+        sessionId,
+        timestamp,
+        knownSpeakers,
+        speakerAliases,
+        recentTranscript,
+        acousticFeatures,
+      } = req.body || {};
+
       if (!audioBase64 || typeof audioBase64 !== "string") {
         return res.status(400).json({ error: "Audio payload is required." });
       }
 
-      const response = await ai.models.generateContent({
-        model: "gemini-3.5-transcribe",
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: mimeType || "audio/webm",
-                data: audioBase64,
-              },
-            },
-            {
-              text: "Transcribe only clear spoken words verbatim. If there is only silence, breathing, or background noise with no clear speech, return an empty string.",
-            },
-          ],
-        },
+      const result = await transcribeDiarizedHttpSegment({
+        audioBase64,
+        mimeType: typeof mimeType === "string" ? mimeType : "audio/wav",
+        sessionId: typeof sessionId === "string" ? sessionId : undefined,
+        timestamp: typeof timestamp === "string" ? timestamp : undefined,
+        knownSpeakers: Array.isArray(knownSpeakers) ? knownSpeakers : undefined,
+        speakerAliases:
+          speakerAliases && typeof speakerAliases === "object"
+            ? speakerAliases
+            : undefined,
+        recentTranscript: Array.isArray(recentTranscript)
+          ? recentTranscript
+          : undefined,
+        acousticFeatures:
+          acousticFeatures && typeof acousticFeatures === "object"
+            ? acousticFeatures
+            : undefined,
       });
 
-      const text = (response.text || "").trim();
-      const lower = text.toLowerCase();
-      if (
-        !text ||
-        lower === "[silence]" ||
-        lower === "(silence)" ||
-        lower === "silence" ||
-        lower === "no speech" ||
-        lower === "[inaudible]"
-      ) {
-        return res.json({ text: "" });
-      }
-
-      return res.json({ text });
+      return res.json(result);
     } catch (error: any) {
       const info = extractGeminiErrorMessage(error);
       console.error("Gemini transcribe error:", info.message);
@@ -451,6 +467,27 @@ User Question: ${question.trim()}`;
         error: error?.message || "Failed to query saved meetings.",
       });
     }
+  });
+
+  app.all("/api/*", (_req, res) => {
+    return res.status(404).json({ error: "API endpoint not found." });
+  });
+
+  app.use((err: any, req: Request, res: Response, next: NextFunction) => {
+    if (res.headersSent) {
+      return next(err);
+    }
+    if (req.path.startsWith("/api/")) {
+      const status = Number(err?.status || err?.statusCode || 500);
+      const message =
+        err?.type === "entity.too.large"
+          ? "Request payload is too large for the meeting API."
+          : err?.message || "Unexpected server error.";
+      return res.status(status >= 400 && status < 600 ? status : 500).json({
+        error: message,
+      });
+    }
+    return next(err);
   });
 
   // --- Search Engine Discovery & Social Crawler Routes ---
@@ -505,70 +542,81 @@ ${urls
   );
 
   // Vite middleware for development, static serving in production
-  if (process.env.NODE_ENV !== "production") {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: "spa",
-    });
+  if (!options?.disableVite) {
+    if (process.env.NODE_ENV !== "production") {
+      const vite = await createViteServer({
+        server: { middlewareMode: true },
+        appType: "spa",
+      });
 
-    app.get(
-      ["/", "/product", "/security", "/company", "/shared/:token", "/meeting/:token"],
-      async (req, res, next) => {
+      app.get(
+        ["/", "/product", "/security", "/company", "/shared/:token", "/meeting/:token"],
+        async (req, res, next) => {
+          try {
+            const origin = resolvePublicOrigin(req);
+            const rawHtml = await fs.readFile(
+              path.resolve(__dirname, "index.html"),
+              "utf-8"
+            );
+            const transformed = await vite.transformIndexHtml(
+              req.originalUrl,
+              rawHtml
+            );
+            const token = req.params?.token;
+            const isSharedRoute = Boolean(token);
+            const sharedMeeting = token ? getSharedMeetingByToken(token) : null;
+            const finalHtml = injectSeoMeta(transformed, origin, req.path, {
+              sharedMeeting,
+              isSharedRoute,
+            });
+            res.status(200).set({ "Content-Type": "text/html" }).end(finalHtml);
+          } catch (err) {
+            vite.ssrFixStacktrace(err as Error);
+            next(err);
+          }
+        }
+      );
+
+      app.use(vite.middlewares);
+    } else {
+      const distPath = path.resolve(__dirname, "dist");
+      app.use(express.static(distPath, { index: false }));
+      app.get("*", async (req, res) => {
         try {
           const origin = resolvePublicOrigin(req);
           const rawHtml = await fs.readFile(
-            path.resolve(__dirname, "index.html"),
+            path.join(distPath, "index.html"),
             "utf-8"
           );
-          const transformed = await vite.transformIndexHtml(
-            req.originalUrl,
-            rawHtml
-          );
-          const token = req.params?.token;
+          const sharedMatch = req.path.match(/^\/(?:shared|meeting)\/([^/]+)$/);
+          const token = sharedMatch?.[1];
           const isSharedRoute = Boolean(token);
           const sharedMeeting = token ? getSharedMeetingByToken(token) : null;
-          const finalHtml = injectSeoMeta(transformed, origin, req.path, {
+          const finalHtml = injectSeoMeta(rawHtml, origin, req.path, {
             sharedMeeting,
             isSharedRoute,
           });
           res.status(200).set({ "Content-Type": "text/html" }).end(finalHtml);
         } catch (err) {
-          vite.ssrFixStacktrace(err as Error);
-          next(err);
+          res.sendFile(path.join(distPath, "index.html"));
         }
-      }
-    );
-
-    app.use(vite.middlewares);
-  } else {
-    const distPath = path.resolve(__dirname, "dist");
-    app.use(express.static(distPath, { index: false }));
-    app.get("*", async (req, res) => {
-      try {
-        const origin = resolvePublicOrigin(req);
-        const rawHtml = await fs.readFile(
-          path.join(distPath, "index.html"),
-          "utf-8"
-        );
-        const sharedMatch = req.path.match(/^\/(?:shared|meeting)\/([^/]+)$/);
-        const token = sharedMatch?.[1];
-        const isSharedRoute = Boolean(token);
-        const sharedMeeting = token ? getSharedMeetingByToken(token) : null;
-        const finalHtml = injectSeoMeta(rawHtml, origin, req.path, {
-          sharedMeeting,
-          isSharedRoute,
-        });
-        res.status(200).set({ "Content-Type": "text/html" }).end(finalHtml);
-      } catch (err) {
-        res.sendFile(path.join(distPath, "index.html"));
-      }
-    });
+      });
+    }
   }
 
-  const PORT = Number(process.env.PORT || 3000);
-  httpServer.listen(PORT, "0.0.0.0", () => {
-    console.log(`Vinxa Live running on http://localhost:${PORT}`);
-  });
+  return { app, httpServer, wss };
 }
 
-startServer();
+const isMainModule =
+  typeof process !== "undefined" &&
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  createAppServer().then(({ httpServer }) => {
+    const PORT = Number(process.env.PORT || 3000);
+    httpServer.listen(PORT, "0.0.0.0", () => {
+      console.log(`Vinxa Live running on http://localhost:${PORT}`);
+    });
+  });
+}

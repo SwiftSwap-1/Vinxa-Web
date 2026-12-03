@@ -11,7 +11,8 @@ import { doc, getDocFromServer, getFirestore, type Firestore } from "firebase/fi
 import { getStorage, type FirebaseStorage } from "firebase/storage";
 import { VINXA_WEB_FIREBASE_CONFIG } from "./firebaseWebConfig";
 
-const env = import.meta.env;
+const env = ((typeof import.meta !== "undefined" ? (import.meta as any).env : undefined) ||
+  {}) as Record<string, string | undefined>;
 
 const firebaseConfig = {
   apiKey: String(env.VITE_FIREBASE_API_KEY || VINXA_WEB_FIREBASE_CONFIG.apiKey).trim(),

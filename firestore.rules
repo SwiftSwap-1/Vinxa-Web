@@ -78,6 +78,8 @@ service cloud.firestore {
           'recordingSource',
           'captureSource',
           'status',
+          'processingError',
+          'speakerMappings',
           'participants',
           'summary',
           'keyTopics',
@@ -110,7 +112,9 @@ service cloud.firestore {
         && data.duration is string && data.duration.size() <= 32
         && data.recordingSource in ['tab', 'microphone']
         && (!('captureSource' in data) || data.captureSource in ['tab', 'microphone'])
-        && data.status in ['completed', 'partial']
+        && data.status in ['processing', 'completed', 'partial', 'failed']
+        && (!('processingError' in data) || (data.processingError is string && data.processingError.size() <= 1000))
+        && (!('speakerMappings' in data) || (data.speakerMappings is map && data.speakerMappings.size() <= 50))
         && data.participants is list && data.participants.size() <= 50
         && (data.participants.size() == 0 || data.participants[0] is string)
         && data.summary is string && data.summary.size() <= 25000
@@ -283,7 +287,37 @@ service cloud.firestore {
           && (
             incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt', 'searchKeywords']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['actionItems', 'updatedAt', 'searchKeywords']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['transcript', 'participants', 'updatedAt', 'searchKeywords']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'transcript',
+              'participants',
+              'speakerMappings',
+              'actionItems',
+              'summary',
+              'decisions',
+              'keyPoints',
+              'unresolvedQuestions',
+              'uncertainties',
+              'updatedAt',
+              'searchKeywords'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status',
+              'processingError',
+              'summary',
+              'keyTopics',
+              'keyPoints',
+              'decisions',
+              'unresolvedQuestions',
+              'uncertainties',
+              'actionItems',
+              'sentiment',
+              'participants',
+              'transcript',
+              'transcriptInSubcollection',
+              'transcriptSegmentCount',
+              'updatedAt',
+              'searchKeywords'
+            ]) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['shareEnabled', 'shareToken', 'sharedAt', 'updatedAt']) ||
             incoming().diff(existing()).affectedKeys().hasOnly(['recordingPath', 'recordingMimeType', 'recordingSizeBytes', 'updatedAt'])
           );
@@ -326,7 +360,15 @@ service cloud.firestore {
         && shareToken.size() >= 16
         && isValidSharedMeeting(incoming(), shareToken)
         && incoming().createdAt == request.time;
-      allow update: if false;
+      allow update: if isSignedIn()
+        && isValidId(shareToken)
+        && shareToken.size() >= 16
+        && isValidSharedMeeting(incoming(), shareToken)
+        && existing().ownerId == request.auth.uid
+        && incoming().ownerId == existing().ownerId
+        && incoming().meetingId == existing().meetingId
+        && incoming().shareToken == existing().shareToken
+        && incoming().createdAt == existing().createdAt;
       allow delete: if isSignedIn()
         && isValidId(shareToken)
         && existing().ownerId == request.auth.uid;

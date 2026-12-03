@@ -1,15 +1,162 @@
 /**
- * Vinxa AI — Cloudflare Worker Backend (Zero External NPM Dependencies)
- * Calls Gemini REST API directly using fetch so it runs natively in Cloudflare Workers without module import errors.
+ * Vinxa Live — Cloudflare Worker Backend (Zero External NPM Dependencies)
+ * Calls Gemini REST API directly using fetch with supported models,
+ * diarized transcription, Firebase Bearer auth verification, rate limiting, and CORS.
  */
 
+const PRIMARY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
+const PRIMARY_REASONING_MODEL = "gemini-4-hydrogen";
+const FALLBACK_REASONING_MODEL = "gemini-3.1-flash-lite";
+const MAX_REQUEST_BYTES = 15 * 1024 * 1024;
+const RATE_WINDOW_MS = 60_000;
+const RATE_LIMIT_MAX = 30;
+
+const rateBuckets = new Map();
+
+function checkRateLimit(key) {
+  const now = Date.now();
+  const bucket = rateBuckets.get(key);
+  if (!bucket || bucket.resetAt <= now) {
+    rateBuckets.set(key, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    if (rateBuckets.size > 1000) {
+      for (const [k, v] of rateBuckets.entries()) {
+        if (v.resetAt <= now) rateBuckets.delete(k);
+      }
+    }
+    return true;
+  }
+  if (bucket.count >= RATE_LIMIT_MAX) {
+    return false;
+  }
+  bucket.count += 1;
+  return true;
+}
+
+function isSilenceMarker(text) {
+  const norm = String(text || "").trim().toLowerCase();
+  if (!norm) return true;
+  return [
+    "[silence]",
+    "(silence)",
+    "silence",
+    "no speech",
+    "[no speech]",
+    "(no speech)",
+    "[inaudible]",
+    "(inaudible)",
+    "[music]",
+    "[noise]",
+    "[background noise]",
+    "none",
+  ].includes(norm);
+}
+
+function isUncertainSpeakerLabel(label) {
+  const lower = String(label || "").trim().toLowerCase();
+  return (
+    !lower ||
+    lower === "unknown" ||
+    lower === "unknown speaker" ||
+    lower === "uncertain" ||
+    lower === "uncertain speaker" ||
+    lower.includes("uncertain") ||
+    lower.includes("overlap") ||
+    lower.includes("multiple speaker") ||
+    lower.includes("speaker ?") ||
+    lower === "?"
+  );
+}
+
+function parseDiarizedLines(rawText, speakerAliases) {
+  const utterances = [];
+  const trimmed = String(rawText || "").trim();
+  if (!trimmed || isSilenceMarker(trimmed)) return utterances;
+
+  const aliases = speakerAliases && typeof speakerAliases === "object" ? speakerAliases : {};
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    if (isSilenceMarker(line)) continue;
+    const match = line.match(
+      /^(\[?Uncertain(?:\s+Speaker)?\]?|\[?Overlapping(?:\s+Speech)?\]?|Speaker\s+\d+|Speaker\s+\?|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/i
+    );
+    if (match) {
+      const rawSpeaker = match[1].replace(/^[\[\(]+|[\]\)]+$/g, "").trim();
+      const txt = match[2].trim();
+      if (!txt || isSilenceMarker(txt)) continue;
+      if (isUncertainSpeakerLabel(rawSpeaker)) {
+        utterances.push({
+          speaker: "Uncertain Speaker",
+          speakerId: "Uncertain Speaker",
+          text: txt,
+          uncertainSpeaker: true,
+          speakerConfidence: "low",
+        });
+      } else {
+        const num = rawSpeaker.match(/^speaker[\s_-]*(\d+)$/i);
+        const speakerId = num ? `Speaker ${num[1]}` : rawSpeaker;
+        const resolved = aliases[speakerId] || speakerId;
+        utterances.push({
+          speaker: resolved,
+          speakerId,
+          text: txt,
+          uncertainSpeaker: false,
+          speakerConfidence: num ? "high" : "medium",
+        });
+      }
+    } else {
+      utterances.push({
+        speaker: "Uncertain Speaker",
+        speakerId: "Uncertain Speaker",
+        text: line,
+        uncertainSpeaker: true,
+        speakerConfidence: "low",
+      });
+    }
+  }
+  return utterances;
+}
+
+async function verifyFirebaseAuth(request, env) {
+  const firebaseKey = String(env.FIREBASE_WEB_API_KEY || env.VITE_FIREBASE_API_KEY || "").trim();
+  if (!firebaseKey) {
+    return { ok: true, uid: "anonymous" };
+  }
+  const authHeader = request.headers.get("Authorization") || "";
+  const token = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+  if (!token) {
+    return { ok: false, error: "Authentication required." };
+  }
+  const verifyRes = await fetch(
+    `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(firebaseKey)}`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ idToken: token }),
+    }
+  );
+  if (!verifyRes.ok) {
+    return { ok: false, error: "Invalid or expired authentication token." };
+  }
+  const verifyData = await verifyRes.json().catch(() => ({}));
+  const uid = verifyData?.users?.[0]?.localId;
+  if (!uid) {
+    return { ok: false, error: "Authentication account not found." };
+  }
+  return { ok: true, uid };
+}
+
 export default {
-  async fetch(request, env, ctx) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const path = url.pathname;
+    const allowedOrigin = String(env.ALLOWED_ORIGIN || "*").trim() || "*";
 
     const corsHeaders = {
-      "Access-Control-Allow-Origin": "*",
+      "Access-Control-Allow-Origin": allowedOrigin,
       "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
       "Access-Control-Allow-Headers": "Content-Type, Authorization",
     };
@@ -25,7 +172,32 @@ export default {
       });
 
     try {
-      const apiKey = env.GEMINI_API_KEY || env.API_KEY || "";
+      if (path === "/api/health") {
+        return jsonResponse({ status: "ok", service: "Vinxa Live Cloudflare Worker" });
+      }
+
+      const contentLen = Number(request.headers.get("content-length") || 0);
+      if (contentLen > MAX_REQUEST_BYTES) {
+        return jsonResponse({ error: "Payload exceeds 15MB limit." }, 413);
+      }
+
+      const authCheck = await verifyFirebaseAuth(request, env);
+      if (!authCheck.ok) {
+        return jsonResponse({ error: authCheck.error }, 401);
+      }
+
+      const rateKey =
+        authCheck.uid !== "anonymous"
+          ? authCheck.uid
+          : request.headers.get("CF-Connecting-IP") || "anonymous";
+      if (!checkRateLimit(rateKey)) {
+        return jsonResponse(
+          { error: "AI request rate limit reached. Please wait a minute before trying again." },
+          429
+        );
+      }
+
+      const apiKey = String(env.GEMINI_API_KEY || env.API_KEY || "").trim();
       if (!apiKey) {
         return jsonResponse(
           { error: "Gemini API key is not configured on the Cloudflare worker environment." },
@@ -33,27 +205,61 @@ export default {
         );
       }
 
-      // Helper to call Gemini REST API directly using gemini-1.5-flash
-      const callGeminiRest = async (contents, systemInstruction, responseSchema) => {
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
-        const payload = {
-          contents: typeof contents === "string" ? [{ role: "user", parts: [{ text: contents }] }] : contents,
-          ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
-          ...(responseSchema ? { generationConfig: { responseMimeType: "application/json", responseSchema } } : {}),
-        };
+      const callGeminiRest = async (
+        primaryModel,
+        fallbackModel,
+        contents,
+        systemInstruction,
+        responseSchema
+      ) => {
+        let model = primaryModel;
+        let lastError = "Gemini API error";
 
-        const res = await fetch(endpoint, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
-        });
+        for (let attempt = 0; attempt < 3; attempt++) {
+          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
+            apiKey
+          )}`;
+          const payload = {
+            contents:
+              typeof contents === "string"
+                ? [{ role: "user", parts: [{ text: contents }] }]
+                : contents,
+            ...(systemInstruction
+              ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+              : {}),
+            ...(responseSchema
+              ? { generationConfig: { responseMimeType: "application/json", responseSchema } }
+              : {}),
+          };
 
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data?.error?.message || `Gemini API error (${res.status})`);
+          const res = await fetch(endpoint, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "User-Agent": "aistudio-build",
+            },
+            body: JSON.stringify(payload),
+          });
+
+          const data = await res.json().catch(() => ({}));
+          if (res.ok) {
+            return data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
+          }
+
+          lastError = data?.error?.message || `Gemini API error (${res.status})`;
+          if (fallbackModel && model !== fallbackModel && (res.status === 404 || res.status === 429 || res.status === 503)) {
+            model = fallbackModel;
+            continue;
+          }
+          if (attempt < 2 && (res.status === 429 || res.status === 503)) {
+            await new Promise((r) => setTimeout(r, 350 * Math.pow(2, attempt)));
+            continue;
+          }
+          const err = new Error(lastError);
+          err.status = res.status;
+          throw err;
         }
-        const text = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-        return text;
+        throw new Error(lastError);
       };
 
       // --- 1. Meeting Summarization & Intelligence ---
@@ -65,10 +271,16 @@ export default {
         }
 
         const transcriptText = transcript
-          .map((item) => `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""} ${item.speaker}: ${item.text}`)
+          .filter((item) => !item?.isSystemNote && item?.text)
+          .map(
+            (item) =>
+              `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
+                item.uncertainSpeaker ? " [UNCERTAIN SPEAKER]" : ""
+              } ${item.speaker}: ${item.text}`
+          )
           .join("\n");
 
-        const prompt = `You are Vinxa AI Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
+        const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
 Meeting Title: ${title || "Untitled Meeting"}
 Participants: ${(participants || []).join(", ") || "Unknown Speakers"}
 
@@ -79,10 +291,10 @@ Extract:
 1. summary: 2-5 sentence executive summary grounded strictly in the transcript.
 2. keyTopics: Array of topics discussed.
 3. keyPoints: Array of discussion points (prioritize highlighted moments).
-4. decisions: Array of confirmed decisions.
+4. decisions: Array of confirmed decisions (empty array if none).
 5. unresolvedQuestions: Open questions.
-6. actionItems: Array of { task, assignee, deadline, uncertain }.
-7. uncertainties: Explicitly note any unclear task ownership or unmentioned deadlines.
+6. actionItems: Array of { task, assignee, deadline, uncertain }. Set assignee="Unassigned (not specified)" and deadline="Not specified" with uncertain=true if omitted.
+7. uncertainties: Explicitly note any unclear task ownership, unmentioned deadlines, or [UNCERTAIN SPEAKER] segments.
 8. sentiment: One word (Productive, Strategic, Technical, Collaborative, etc.).`;
 
         const schema = {
@@ -122,22 +334,73 @@ Extract:
         };
 
         const rawText = await callGeminiRest(
+          PRIMARY_REASONING_MODEL,
+          FALLBACK_REASONING_MODEL,
           prompt,
-          "You are Vinxa AI, an expert meeting analyst. Never fabricate facts.",
+          "You are Vinxa Live, an expert meeting analyst. Never fabricate facts.",
           schema
         );
 
-        const report = JSON.parse(rawText || "{}");
-        return jsonResponse(report);
+        const parsed = JSON.parse(rawText || "{}");
+        return jsonResponse({
+          summary: String(parsed.summary || "").trim() || "Summary unavailable.",
+          keyTopics: Array.isArray(parsed.keyTopics) ? parsed.keyTopics : [],
+          keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
+          decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
+          unresolvedQuestions: Array.isArray(parsed.unresolvedQuestions)
+            ? parsed.unresolvedQuestions
+            : [],
+          actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
+          uncertainties: Array.isArray(parsed.uncertainties) ? parsed.uncertainties : [],
+          sentiment: String(parsed.sentiment || "Productive").trim(),
+        });
       }
 
-      // --- 2. Speech-to-Text Transcription ---
+      // --- 2. Diarized Speech-to-Text Transcription ---
       if (path === "/api/gemini/transcribe" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
-        const { audioBase64, mimeType } = body;
-        if (!audioBase64) {
+        const {
+          audioBase64,
+          mimeType,
+          timestamp,
+          knownSpeakers,
+          speakerAliases,
+          recentTranscript,
+          acousticFeatures,
+        } = body;
+        if (!audioBase64 || typeof audioBase64 !== "string") {
           return jsonResponse({ error: "Audio payload is required." }, 400);
         }
+
+        const knownList = Array.isArray(knownSpeakers) && knownSpeakers.length > 0
+          ? knownSpeakers.join(", ")
+          : "None established yet (start with Speaker 1, Speaker 2, etc.)";
+        const recentLines = Array.isArray(recentTranscript)
+          ? recentTranscript
+              .slice(-6)
+              .map((t) => `${t.speaker}: ${t.text}`)
+              .join("\n")
+          : "";
+        const acousticHint = acousticFeatures
+          ? [
+              acousticFeatures.estimatedPitchHz
+                ? `pitch ~${Math.round(acousticFeatures.estimatedPitchHz)} Hz`
+                : null,
+              acousticFeatures.spectralCentroidHz
+                ? `brightness ~${Math.round(acousticFeatures.spectralCentroidHz)} Hz`
+                : null,
+            ]
+              .filter(Boolean)
+              .join(", ")
+          : "";
+
+        const prompt = `Transcribe ONLY clear spoken words verbatim with speaker diarization.
+1. If silence, breathing, clicks, or noise only, output [SILENCE] and nothing else.
+2. Output plain lines only, one turn per line:
+Speaker 1: spoken words
+3. Keep speaker IDs consistent across chunks; use Speaker 2, Speaker 3 for distinct voices, or "Uncertain Speaker: ..." if overlapping/ambiguous.
+Known speakers: ${knownList}
+${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent context:\n${recentLines}\n` : ""}`;
 
         const contents = [
           {
@@ -145,36 +408,70 @@ Extract:
             parts: [
               {
                 inlineData: {
-                  mimeType: mimeType || "audio/webm",
+                  mimeType: mimeType || "audio/wav",
                   data: audioBase64,
                 },
               },
-              { text: "Transcribe only clear spoken words verbatim. If silence or noise, return empty." },
+              { text: prompt },
             ],
           },
         ];
 
-        const rawText = await callGeminiRest(contents, null, null);
-        const text = rawText.trim();
-        const lower = text.toLowerCase();
-        if (
-          !text ||
-          lower === "[silence]" ||
-          lower === "(silence)" ||
-          lower === "silence" ||
-          lower === "no speech"
-        ) {
-          return jsonResponse({ text: "" });
+        const rawText = await callGeminiRest(
+          PRIMARY_TRANSCRIBE_MODEL,
+          PRIMARY_REASONING_MODEL,
+          contents,
+          null,
+          null
+        );
+
+        const parsed = parseDiarizedLines(rawText, speakerAliases);
+        if (parsed.length === 0) {
+          return jsonResponse({
+            utterances: [],
+            speakers: Array.isArray(knownSpeakers) ? knownSpeakers : [],
+            text: "",
+          });
         }
 
-        return jsonResponse({ text });
+        const ts =
+          timestamp ||
+          new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          });
+        const now = Date.now();
+        const speakers = Array.isArray(knownSpeakers) ? [...knownSpeakers] : [];
+        const utterances = parsed.map((u, idx) => {
+          if (!u.uncertainSpeaker && !speakers.includes(u.speaker)) {
+            speakers.push(u.speaker);
+          }
+          return {
+            id: `utt-cf-${now}-${idx}`,
+            speaker: u.speaker,
+            speakerId: u.speakerId,
+            text: u.text,
+            timestamp: ts,
+            isFinal: true,
+            highlighted: false,
+            uncertainSpeaker: u.uncertainSpeaker,
+            speakerConfidence: u.speakerConfidence,
+          };
+        });
+
+        return jsonResponse({
+          utterances,
+          speakers,
+          text: utterances.map((u) => u.text).join(" "),
+        });
       }
 
       // --- 3. Single Meeting Q&A ---
       if (path === "/api/gemini/qa" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
         const { question, transcript, summary } = body;
-        if (!question) {
+        if (!question || typeof question !== "string" || !question.trim()) {
           return jsonResponse({ error: "Question is required." }, 400);
         }
 
@@ -182,53 +479,98 @@ Extract:
           ? transcript.map((t) => `[${t.timestamp}] ${t.speaker}: ${t.text}`).join("\n")
           : "";
 
-        const prompt = `Based strictly on the meeting summary and transcript below, answer the user's question accurately as Vinxa AI. If the answer is not in the transcript, say so.\nSummary: ${summary || "N/A"}\nTranscript:\n${transcriptText}\nQuestion: ${question}`;
+        const prompt = `Based strictly on the meeting summary and transcript below, answer the user's question accurately. If the answer is not in the transcript, clearly say so.\nSummary: ${summary || "N/A"}\nTranscript:\n${transcriptText}\nQuestion: ${question.trim()}`;
 
         const answer = await callGeminiRest(
+          PRIMARY_REASONING_MODEL,
+          FALLBACK_REASONING_MODEL,
           prompt,
-          "You are Vinxa AI, a grounded meeting analyst.",
+          "You are a grounded meeting analyst. Never invent facts.",
           null
         );
 
-        return jsonResponse({ answer: answer || "I couldn't find an answer in the transcript." });
+        return jsonResponse({
+          answer: answer || "I couldn't find an answer in the meeting transcript.",
+        });
       }
 
       // --- 4. Cross-Meeting Intelligence (Ask Across Meetings) ---
       if (path === "/api/gemini/ask-meetings" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
-        const { question, meetings } = body;
-        if (!question) {
+        const { question, meetings, history } = body;
+        if (!question || typeof question !== "string" || !question.trim()) {
           return jsonResponse({ error: "Question is required." }, 400);
         }
 
-        const meetingsContext = (meetings || [])
+        const meetingsList = Array.isArray(meetings) ? meetings : [];
+        if (meetingsList.length === 0) {
+          return jsonResponse({
+            answer:
+              "You do not have any saved meetings yet. Capture a meeting first to query insights across your archive.",
+            referencedMeetings: [],
+          });
+        }
+
+        const meetingsContext = meetingsList
+          .slice(0, 20)
           .map(
             (m) =>
-              `Meeting ID: ${m.id}\nTitle: ${m.title}\nDate: ${m.date}\nSummary: ${m.summary}\nDecisions: ${(m.decisions || []).join("; ")}\nAction Items: ${(m.actionItems || []).map((a) => `${a.task} (@${a.assignee})`).join("; ")}`
+              `Meeting ID: ${m.id}\nTitle: ${m.title}\nDate: ${m.date}\nSpeakers: ${(m.participants || []).join(", ")}\nSummary: ${m.summary}\nDecisions: ${(m.decisions || []).join("; ")}\nAction Items: ${(m.actionItems || []).map((a) => `${a.task} (@${a.assignee})`).join("; ")}`
           )
           .join("\n\n---\n\n");
 
-        const prompt = `You are Vinxa AI, answering user questions across their entire meeting archive.\nSaved Meetings Archive:\n${meetingsContext}\n\nUser Question: ${question}\n\nProvide a comprehensive, accurate answer citing specific meeting titles and dates.`;
+        const historyBlock = Array.isArray(history) && history.length > 0
+          ? `Previous turns:\n${history
+              .slice(-6)
+              .map((h) => `${h.role}: ${h.content}`)
+              .join("\n")}\n\n`
+          : "";
 
-        const answer = await callGeminiRest(
+        const prompt = `Answer the user's question strictly across their saved meeting archive below. Identify which meetings (by ID) are referenced.\n${historyBlock}Saved Meetings Archive:\n${meetingsContext}\n\nUser Question: ${question.trim()}`;
+
+        const schema = {
+          type: "OBJECT",
+          properties: {
+            answer: { type: "STRING" },
+            referencedMeetingIds: { type: "ARRAY", items: { type: "STRING" } },
+          },
+          required: ["answer", "referencedMeetingIds"],
+        };
+
+        const raw = await callGeminiRest(
+          PRIMARY_REASONING_MODEL,
+          FALLBACK_REASONING_MODEL,
           prompt,
-          "You are Vinxa AI cross-meeting intelligence assistant.",
-          null
+          "You are a grounded cross-meeting intelligence analyst. Only state facts explicitly present in the provided meetings.",
+          schema
         );
 
-        return jsonResponse({
-          answer: answer || "No relevant information found across your saved meetings.",
-          citations: [],
-        });
-      }
+        const parsed = JSON.parse(raw || "{}");
+        const refIds = new Set(
+          Array.isArray(parsed.referencedMeetingIds) ? parsed.referencedMeetingIds : []
+        );
+        const referencedMeetings = meetingsList
+          .filter((m) => refIds.has(m.id))
+          .map((m) => ({
+            meetingId: m.id,
+            title: m.title,
+            date: m.date,
+          }));
 
-      if (path === "/api/health") {
-        return jsonResponse({ status: "ok", service: "Vinxa AI Cloudflare Worker" });
+        return jsonResponse({
+          answer:
+            parsed.answer ||
+            "No relevant information found across your saved meetings.",
+          referencedMeetings,
+        });
       }
 
       return jsonResponse({ error: "Not found" }, 404);
     } catch (err) {
-      return jsonResponse({ error: err?.message || "Internal server error" }, 500);
+      return jsonResponse(
+        { error: err?.message || "Internal server error" },
+        Number(err?.status) || 500
+      );
     }
   },
 };

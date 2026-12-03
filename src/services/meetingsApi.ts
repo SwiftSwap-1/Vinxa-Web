@@ -1,6 +1,9 @@
 import { auth } from "../lib/firebase";
 import { fetchSharedMeetingFromFirestore } from "./firestoreMeetings";
+import { parseJsonResponse } from "../utils/httpUtils";
 import type { MeetingRecord, SearchResultItem } from "../types/meeting";
+
+export { parseJsonResponse };
 
 export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> {
   const user = auth?.currentUser;
@@ -41,10 +44,10 @@ export async function searchMeetingsApi(
     method: "GET",
     headers,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || "Search failed.");
-  }
+  const data = await parseJsonResponse<{ results?: SearchResultItem[] }>(
+    res,
+    "Search failed."
+  );
   return Array.isArray(data.results) ? data.results : [];
 }
 
@@ -54,10 +57,10 @@ export async function listSharedMeetingsApi(): Promise<MeetingRecord[]> {
     method: "GET",
     headers,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || "Unable to fetch shared notes.");
-  }
+  const data = await parseJsonResponse<{ meetings?: MeetingRecord[] }>(
+    res,
+    "Unable to fetch shared notes."
+  );
   return Array.isArray(data.meetings) ? data.meetings : [];
 }
 
@@ -71,17 +74,10 @@ export async function enableMeetingShareApi(
     headers,
     body: JSON.stringify({ meeting }),
   });
-  const text = await res.text();
-  let data: any = {};
-  try {
-    data = text ? JSON.parse(text) : {};
-  } catch {
-    data = { error: text || "Unable to create share link." };
-  }
-  if (!res.ok) {
-    throw new Error(data?.error || "Unable to create share link.");
-  }
-  return data;
+  return parseJsonResponse<{ token: string; sharedAt: string; meeting: MeetingRecord }>(
+    res,
+    "Unable to create share link."
+  );
 }
 
 export async function revokeMeetingShareApi(
@@ -92,11 +88,10 @@ export async function revokeMeetingShareApi(
     method: "DELETE",
     headers,
   });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.error || "Unable to revoke share link.");
-  }
-  return data;
+  return parseJsonResponse<{ meeting: MeetingRecord }>(
+    res,
+    "Unable to revoke share link."
+  );
 }
 
 export async function deleteMeetingServerApi(meetingId: string): Promise<void> {
@@ -126,11 +121,12 @@ export async function fetchSharedMeetingByTokenApi(
   }
 
   const res = await fetch(`/api/shared/${encodeURIComponent(token)}`);
-  const data = await res.json();
-  if (!res.ok || !data?.meeting) {
-    throw new Error(
-      data?.error || "This shared meeting note is unavailable or has been revoked."
-    );
+  const data = await parseJsonResponse<{ meeting?: MeetingRecord }>(
+    res,
+    "This shared meeting note is unavailable or has been revoked."
+  );
+  if (!data?.meeting) {
+    throw new Error("This shared meeting note is unavailable or has been revoked.");
   }
-  return data.meeting as MeetingRecord;
+  return data.meeting;
 }

@@ -72,6 +72,7 @@ import {
   handleFirestoreError,
 } from "./lib/firebase";
 import { SpeakerPill } from "./components/SpeakerPill";
+import { SpeakerManagementPanel } from "./components/SpeakerManagementPanel";
 import { SummarySkeleton } from "./components/SummarySkeleton";
 import { BrandMark } from "./components/BrandMark";
 import { AskMeetingsDrawer } from "./components/AskMeetingsDrawer";
@@ -90,6 +91,8 @@ import {
   queryMicrophonePermission,
   requestMicAccessForDeviceList,
   startMicrophoneInputTest,
+  stopAllActiveCaptureStreams,
+  unlockAudioContextSync,
   type AcquiredCaptureStream,
   type AudioInputDeviceOption,
   type MicPermissionState,
@@ -103,11 +106,11 @@ import {
 } from "./services/meetingTemplates";
 import type { MeetingTemplate } from "./types/meeting";
 import {
-
   deleteAllMeetingsServerApi,
   deleteMeetingServerApi,
   enableMeetingShareApi,
   getFirebaseAuthHeaders,
+  parseJsonResponse,
   revokeMeetingShareApi,
   searchMeetingsApi,
   syncMeetingsToServer,
@@ -123,6 +126,7 @@ import {
   saveMeetingToFirestore,
   syncUserProfileToFirestore,
   updateMeetingActionItemsInFirestore,
+  updateMeetingReportInFirestore,
   updateMeetingShareInFirestore,
   updateMeetingTranscriptAndSpeakersInFirestore,
   uploadMeetingRecordingToStorage,
@@ -139,6 +143,12 @@ import type {
   TranscriptItem,
 } from "./types/meeting";
 import { exportMeetingToPdf } from "./utils/exportMeetingPdf";
+import {
+  applyBulkSpeakerMappingsToMeeting,
+  applySpeakerRenameToLiveIntelligence,
+  applySpeakerRenameToMeeting,
+  deriveParticipantsFromTranscript,
+} from "./utils/speakerUtils";
 
 interface UserAccount {
   uid: string;
@@ -178,6 +188,44 @@ function getSharedTokenFromLocation(): string | null {
   if (typeof window === "undefined") return null;
   const match = window.location.pathname.match(/^\/(shared|meeting)\/([^/]+)$/);
   return match ? decodeURIComponent(match[2]) : null;
+}
+
+const PENDING_MEETINGS_KEY = "vinxa_pending_meetings";
+
+function loadLocalPendingMeetings(): MeetingRecord[] {
+  try {
+    const raw = localStorage.getItem(PENDING_MEETINGS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function upsertLocalPendingMeeting(meeting: MeetingRecord): void {
+  try {
+    const existing = loadLocalPendingMeetings().filter((m) => m.id !== meeting.id);
+    localStorage.setItem(
+      PENDING_MEETINGS_KEY,
+      JSON.stringify([meeting, ...existing].slice(0, 10))
+    );
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+function removeLocalPendingMeeting(meetingId: string): void {
+  try {
+    const remaining = loadLocalPendingMeetings().filter((m) => m.id !== meetingId);
+    if (remaining.length === 0) {
+      localStorage.removeItem(PENDING_MEETINGS_KEY);
+    } else {
+      localStorage.setItem(PENDING_MEETINGS_KEY, JSON.stringify(remaining));
+    }
+  } catch {
+    // Ignore storage errors
+  }
 }
 
 class ErrorBoundary extends React.Component<
@@ -337,6 +385,8 @@ function VinxaApp() {
   const [meetingsLoading, setMeetingsLoading] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
+  const [retryingReport, setRetryingReport] = useState(false);
+  const [speakerPanelBusy, setSpeakerPanelBusy] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<"all" | "open" | "completed">("all");
 
@@ -385,6 +435,7 @@ function VinxaApp() {
   const [wsReconnectAttempt, setWsReconnectAttempt] = useState(0);
   const [inFlightChunks, setInFlightChunks] = useState(0);
   const [streamEndedReason, setStreamEndedReason] = useState("");
+  const [interruptionReason, setInterruptionReason] = useState("");
   const [studioError, setStudioError] = useState("");
 
   const [speakers, setSpeakers] = useState<string[]>([]);
@@ -432,6 +483,8 @@ function VinxaApp() {
   const captureSourceRef = useRef(captureSource);
   const transcriptRef = useRef(transcript);
   const speakersRef = useRef(speakers);
+  const speakerAliasesRef = useRef<Record<string, string>>({});
+  const liveIntelligenceRef = useRef(liveIntelligence);
   const recordingStateRef = useRef<RecordingLifecycleState>(recordingState);
 
   useEffect(() => {
@@ -449,6 +502,10 @@ function VinxaApp() {
   useEffect(() => {
     speakersRef.current = speakers;
   }, [speakers]);
+
+  useEffect(() => {
+    liveIntelligenceRef.current = liveIntelligence;
+  }, [liveIntelligence]);
 
   useEffect(() => {
     recordingStateRef.current = recordingState;
@@ -543,18 +600,24 @@ function VinxaApp() {
         const docs: MeetingRecord[] = snapshot.docs.map((d) =>
           mapFirestoreDocToMeeting(d.id, d.data())
         );
-        setMeetings(docs);
+        const pendingLocal = loadLocalPendingMeetings();
+        const docIds = new Set(docs.map((d) => d.id));
+        const merged = [
+          ...pendingLocal.filter((p) => !docIds.has(p.id)),
+          ...docs,
+        ];
+        setMeetings(merged);
         setMeetingsLoading(false);
         setSelectedMeeting((prev) => {
           if (!prev) return null;
-          const updated = docs.find((m) => m.id === prev.id);
+          const updated = merged.find((m) => m.id === prev.id);
           if (!updated) return prev;
           return prev.transcript.length > updated.transcript.length && updated.transcriptInSubcollection
             ? { ...updated, transcript: prev.transcript }
             : updated;
         });
         setSyncNotice("");
-        syncMeetingsToServer(docs);
+        syncMeetingsToServer(merged);
       },
       (error) => {
         setMeetingsLoading(false);
@@ -1007,7 +1070,9 @@ function VinxaApp() {
     if (msg.type === "session:synced") {
       if (msg.transcript.length > 0) {
         setTranscript(msg.transcript);
+        transcriptRef.current = msg.transcript;
         setSpeakers(msg.speakers);
+        speakersRef.current = msg.speakers;
       }
       if (msg.intelligence) {
         setLiveIntelligence(msg.intelligence);
@@ -1027,6 +1092,7 @@ function VinxaApp() {
         speaker: msg.speaker,
         text: msg.text,
         timestamp: msg.timestamp,
+        uncertainSpeaker: msg.uncertainSpeaker,
       });
       return;
     }
@@ -1035,14 +1101,19 @@ function VinxaApp() {
       setTranscript((prev) => {
         const existingIds = new Set(prev.map((item) => item.id));
         const additions = msg.utterances.filter((u) => !existingIds.has(u.id));
-        return additions.length > 0 ? [...prev, ...additions] : prev;
+        const next = additions.length > 0 ? [...prev, ...additions] : prev;
+        transcriptRef.current = next;
+        return next;
       });
       setSpeakers(msg.speakers);
+      speakersRef.current = msg.speakers;
       return;
     }
     if (msg.type === "speakers:updated") {
       setSpeakers(msg.speakers);
+      speakersRef.current = msg.speakers;
       setTranscript(msg.transcript);
+      transcriptRef.current = msg.transcript;
       return;
     }
     if (msg.type === "intelligence:update") {
@@ -1068,7 +1139,8 @@ function VinxaApp() {
 
   const attachAudioPipeline = async (
     acquired: AcquiredCaptureStream,
-    source: CaptureSource
+    source: CaptureSource,
+    audioContext?: AudioContext | null
   ) => {
     if (pipelineRef.current) {
       await pipelineRef.current.stop().catch(() => {});
@@ -1077,9 +1149,11 @@ function VinxaApp() {
 
     setHasActiveAudio(true);
     setStreamEndedReason("");
+    setInterruptionReason("");
 
     const pipeline = new AudioCapturePipeline({
       acquired,
+      audioContext,
       onChunk: async (chunk) => {
         lastChunkSeqRef.current = chunk.seq;
         if (socketRef.current && socketRef.current.isOpen()) {
@@ -1090,10 +1164,14 @@ function VinxaApp() {
             timestamp: chunk.timestamp,
             mimeType: chunk.mimeType,
             audioBase64: chunk.audioBase64,
+            acousticFeatures: chunk.acousticFeatures,
           });
+          return;
         }
-        // Always run HTTP REST fallback transcription to ensure 100% reliable speech-to-text conversion
+
+        // Only use diarized HTTP transcription fallback when WebSocket is unavailable
         try {
+          setInFlightChunks((c) => c + 1);
           const authHeaders = await getFirebaseAuthHeaders();
           const res = await fetch("/api/gemini/transcribe", {
             method: "POST",
@@ -1101,30 +1179,78 @@ function VinxaApp() {
             body: JSON.stringify({
               audioBase64: chunk.audioBase64,
               mimeType: chunk.mimeType,
+              sessionId: sessionIdRef.current,
+              timestamp: chunk.timestamp,
+              knownSpeakers: speakersRef.current,
+              speakerAliases: speakerAliasesRef.current,
+              recentTranscript: transcriptRef.current
+                .filter((t) => !t.isSystemNote)
+                .slice(-6)
+                .map((t) => ({ speaker: t.speaker, text: t.text })),
+              acousticFeatures: chunk.acousticFeatures,
             }),
           });
-          const data = await res.json();
-          if (res.ok && data?.text && data.text.trim()) {
-            const text = data.text.trim();
-            const speaker = "Speaker 1";
-            const recent = transcriptRef.current.slice(-3);
-            const alreadyExists = recent.some((r) => r.text.toLowerCase() === text.toLowerCase());
-            if (!alreadyExists) {
-              const newItem: TranscriptItem = {
-                id: `utt-http-${chunk.seq}-${Date.now()}`,
-                speaker,
-                text,
-                timestamp: chunk.timestamp,
+          const data = await parseJsonResponse<{
+            utterances?: TranscriptItem[];
+            text?: string;
+            speakers?: string[];
+          }>(res, "Audio transcription failed.");
+
+          const utterances: TranscriptItem[] = Array.isArray(data?.utterances)
+            ? data.utterances.map((u: TranscriptItem, idx: number) => ({
+                ...u,
+                id: u.id || `utt-http-${chunk.seq}-${idx}-${Date.now()}`,
                 chunkSeq: chunk.seq,
+                timestamp: u.timestamp || chunk.timestamp,
                 isFinal: true,
-                highlighted: false,
-              };
-              setTranscript((prev) => [...prev, newItem]);
-              transcriptRef.current = [...transcriptRef.current, newItem];
+              }))
+            : data?.text && String(data.text).trim()
+            ? [
+                {
+                  id: `utt-http-${chunk.seq}-${Date.now()}`,
+                  speaker: "Uncertain Speaker",
+                  speakerId: "Uncertain Speaker",
+                  text: String(data.text).trim(),
+                  timestamp: chunk.timestamp,
+                  chunkSeq: chunk.seq,
+                  isFinal: true,
+                  highlighted: false,
+                  uncertainSpeaker: true,
+                  speakerConfidence: "low",
+                },
+              ]
+            : [];
+
+          if (utterances.length > 0) {
+            setTranscript((prev) => {
+              const existingIds = new Set(prev.map((item) => item.id));
+              const recent = prev.slice(-4);
+              const additions = utterances.filter(
+                (u) =>
+                  !existingIds.has(u.id) &&
+                  !recent.some(
+                    (r) =>
+                      r.text.toLowerCase() === u.text.toLowerCase() &&
+                      r.speaker === u.speaker
+                  )
+              );
+              const next = additions.length > 0 ? [...prev, ...additions] : prev;
+              transcriptRef.current = next;
+              return next;
+            });
+
+            if (Array.isArray(data?.speakers) && data.speakers.length > 0) {
+              const mergedSpeakers = Array.from(
+                new Set([...speakersRef.current, ...data.speakers])
+              ).filter((s) => s !== "Uncertain Speaker");
+              setSpeakers(mergedSpeakers);
+              speakersRef.current = mergedSpeakers;
             }
           }
-        } catch (err) {
-          console.warn("HTTP transcription fallback error:", err);
+        } catch (err: any) {
+          console.warn("HTTP transcription fallback error:", err?.message || err);
+        } finally {
+          setInFlightChunks((c) => Math.max(0, c - 1));
         }
       },
       onLevel: (rms) => {
@@ -1133,8 +1259,15 @@ function VinxaApp() {
       onSpectrum: (bins) => {
         setSpectrumBins(bins);
       },
+      onInterruptionChange: (interrupted, reason) => {
+        setInterruptionReason(interrupted ? reason : "");
+      },
+      onDeviceChange: (newLabel) => {
+        setSourceLabel(newLabel);
+      },
       onStreamEnded: (reason) => {
         setStreamEndedReason(reason);
+        setInterruptionReason("");
         setHasActiveAudio(false);
         setSpectrumBins(EMPTY_SPECTRUM_BINS);
         setLiveRmsLevel(0);
@@ -1153,7 +1286,7 @@ function VinxaApp() {
             text:
               source === "tab"
                 ? "Browser tab audio sharing ended. Re-share tab audio or click Stop Meeting to finalize notes."
-                : "Microphone input disconnected.",
+                : reason || "Microphone input disconnected.",
             timestamp: timeStr,
             isSystemNote: true,
           },
@@ -1169,7 +1302,8 @@ function VinxaApp() {
     title: string,
     source: CaptureSource,
     sourceName: string,
-    acquired: AcquiredCaptureStream
+    acquired: AcquiredCaptureStream,
+    audioContext?: AudioContext | null
   ) => {
     await pipelineRef.current?.stop().catch(() => {});
     socketRef.current?.close();
@@ -1177,6 +1311,7 @@ function VinxaApp() {
     const sessionId = `session-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     sessionIdRef.current = sessionId;
     lastChunkSeqRef.current = 0;
+    speakerAliasesRef.current = {};
 
     setMeetingTitle(title);
     meetingTitleRef.current = title;
@@ -1201,8 +1336,9 @@ function VinxaApp() {
     setIsMicMuted(false);
     setStudioError("");
     setStreamEndedReason("");
+    setInterruptionReason("");
     setWsReconnectAttempt(0);
-    setRecordingState("recording");
+    setRecordingState("connecting");
 
     const socket = new MeetingCaptureSocket({
       sessionId,
@@ -1213,27 +1349,52 @@ function VinxaApp() {
         source: captureSourceRef.current,
         transcript: transcriptRef.current,
         speakers: speakersRef.current,
+        speakerAliases: speakerAliasesRef.current,
         lastSeq: lastChunkSeqRef.current,
       }),
       onMessage: handleServerWsMessage,
       onStateChange: (nextWs, attempt = 0) => {
-        setWsState(nextWs === "failed" ? "connected" : nextWs);
+        setWsState(nextWs);
         setWsReconnectAttempt(attempt);
         const cur = recordingStateRef.current;
-        if (cur === "stopping" || cur === "processing" || cur === "completed") return;
-        if (cur !== "paused") {
-          setRecordingState("recording");
+        if (
+          cur === "stopping" ||
+          cur === "processing" ||
+          cur === "completed" ||
+          cur === "error" ||
+          cur === "paused"
+        ) {
+          return;
+        }
+        if (nextWs === "reconnecting" && cur !== "recording") {
+          setRecordingState("reconnecting");
+        } else if (nextWs === "connected" || nextWs === "failed") {
+          if (pipelineRef.current) {
+            setRecordingState("recording");
+          }
         }
       },
-      onReconnectExhausted: () => {
-        setWsState("connected");
+      onReconnectExhausted: (reason) => {
+        setWsState("failed");
+        setStudioError(reason);
       },
     });
     socketRef.current = socket;
     socket.connect();
 
-    await attachAudioPipeline(acquired, source);
+    try {
+      await attachAudioPipeline(acquired, source, audioContext);
+    } catch (err) {
+      socket.close();
+      socketRef.current = null;
+      stopAllActiveCaptureStreams();
+      if (audioContext && audioContext.state !== "closed") {
+        audioContext.close().catch(() => {});
+      }
+      throw err;
+    }
 
+    setRecordingState("recording");
     setShowStartModal(false);
     setLiveAlert({ title, source });
     setCurrentView("live");
@@ -1242,13 +1403,23 @@ function VinxaApp() {
   const handleStartTabCapture = async (title: string) => {
     if (captureLockRef.current) return;
     captureLockRef.current = true;
+    const unlockedCtx = unlockAudioContextSync();
     setLaunchBusySource("tab");
     setLaunchError("");
     setRecordingState("requesting_permission");
     try {
       const acquired = await acquireTabAudioStream();
-      await beginLiveSessionWithStream(title, "tab", acquired.sourceLabel, acquired);
+      await beginLiveSessionWithStream(
+        title,
+        "tab",
+        acquired.sourceLabel,
+        acquired,
+        unlockedCtx
+      );
     } catch (err: any) {
+      if (unlockedCtx && unlockedCtx.state !== "closed") {
+        unlockedCtx.close().catch(() => {});
+      }
       setLaunchError(err?.message || "Unable to start browser tab audio capture.");
       setRecordingState("idle");
     } finally {
@@ -1264,18 +1435,25 @@ function VinxaApp() {
   ) => {
     if (captureLockRef.current) return;
     captureLockRef.current = true;
+    const unlockedCtx = unlockAudioContextSync();
     setLaunchBusySource("microphone");
     setLaunchError("");
     setRecordingState("requesting_permission");
     try {
-      const acquired = await acquireMicrophoneStream(deviceId || defaultMicDeviceId || undefined);
+      const acquired = await acquireMicrophoneStream(
+        deviceId || defaultMicDeviceId || undefined
+      );
       await beginLiveSessionWithStream(
         title,
         "microphone",
         deviceLabel || acquired.sourceLabel,
-        acquired
+        acquired,
+        unlockedCtx
       );
     } catch (err: any) {
+      if (unlockedCtx && unlockedCtx.state !== "closed") {
+        unlockedCtx.close().catch(() => {});
+      }
       setLaunchError(err?.message || "Unable to start microphone capture.");
       setRecordingState("idle");
     } finally {
@@ -1287,13 +1465,17 @@ function VinxaApp() {
   const handleReshareTabAudio = async () => {
     if (captureLockRef.current) return;
     captureLockRef.current = true;
+    const unlockedCtx = unlockAudioContextSync();
     setStudioError("");
     try {
       const acquired = await acquireTabAudioStream();
-      await attachAudioPipeline(acquired, "tab");
+      await attachAudioPipeline(acquired, "tab", unlockedCtx);
       setSourceLabel(acquired.sourceLabel);
-      setRecordingState(wsState === "connected" ? "recording" : "reconnecting");
+      setRecordingState("recording");
     } catch (err: any) {
+      if (unlockedCtx && unlockedCtx.state !== "closed") {
+        unlockedCtx.close().catch(() => {});
+      }
       setStudioError(err?.message || "Could not re-share browser tab audio.");
     } finally {
       captureLockRef.current = false;
@@ -1313,7 +1495,7 @@ function VinxaApp() {
       setInterimTranscript(null);
       setRecordingState("paused");
     } else {
-      setRecordingState(wsState === "connected" ? "recording" : "reconnecting");
+      setRecordingState("recording");
     }
   };
 
@@ -1333,9 +1515,13 @@ function VinxaApp() {
   };
 
   const handleToggleLiveHighlight = (itemId: string, highlighted: boolean) => {
-    setTranscript((prev) =>
-      prev.map((item) => (item.id === itemId ? { ...item, highlighted } : item))
-    );
+    setTranscript((prev) => {
+      const next = prev.map((item) =>
+        item.id === itemId ? { ...item, highlighted } : item
+      );
+      transcriptRef.current = next;
+      return next;
+    });
     socketRef.current?.send({
       type: "utterance:highlight",
       sessionId: sessionIdRef.current,
@@ -1382,9 +1568,17 @@ function VinxaApp() {
         second: "2-digit",
       }),
     };
-    setTranscript((prev) => [...prev, utterance]);
-    if (!speakers.includes(speaker)) {
-      setSpeakers((prev) => [...prev, speaker]);
+    setTranscript((prev) => {
+      const next = [...prev, utterance];
+      transcriptRef.current = next;
+      return next;
+    });
+    if (speaker !== "Uncertain Speaker" && !speakers.includes(speaker)) {
+      setSpeakers((prev) => {
+        const next = [...prev, speaker];
+        speakersRef.current = next;
+        return next;
+      });
     }
     socketRef.current?.send({
       type: "manual:utterance",
@@ -1402,20 +1596,50 @@ function VinxaApp() {
     const cleanNew = newName.trim();
     if (!cleanNew || cleanNew === oldName) return;
 
-    setTranscript((prev) =>
-      prev.map((item) => {
+    setTranscript((prev) => {
+      const next = prev.map((item) => {
         if (scope === "all" ? item.speaker === oldName : item.id === itemId) {
-          return { ...item, speaker: cleanNew };
+          return {
+            ...item,
+            speaker: cleanNew,
+            uncertainSpeaker:
+              cleanNew === "Uncertain Speaker" ? item.uncertainSpeaker : false,
+          };
         }
         return item;
-      })
-    );
+      });
+      transcriptRef.current = next;
+      return next;
+    });
+
     if (scope === "all") {
-      setSpeakers((prev) =>
-        Array.from(new Set(prev.map((s) => (s === oldName ? cleanNew : s))))
+      if (oldName !== "Uncertain Speaker") {
+        const nextAliases = { ...speakerAliasesRef.current };
+        for (const [k, v] of Object.entries(nextAliases)) {
+          if (v === oldName) nextAliases[k] = cleanNew;
+        }
+        nextAliases[oldName] = cleanNew;
+        speakerAliasesRef.current = nextAliases;
+      }
+      setSpeakers((prev) => {
+        const next = Array.from(
+          new Set(prev.map((s) => (s === oldName ? cleanNew : s)))
+        ).filter((s) => s !== "Uncertain Speaker");
+        if (!next.includes(cleanNew) && cleanNew !== "Uncertain Speaker") {
+          next.push(cleanNew);
+        }
+        speakersRef.current = next;
+        return next;
+      });
+      setLiveIntelligence((prev) =>
+        applySpeakerRenameToLiveIntelligence(prev, oldName, cleanNew)
       );
-    } else if (!speakers.includes(cleanNew)) {
-      setSpeakers((prev) => [...prev, cleanNew]);
+    } else if (cleanNew !== "Uncertain Speaker" && !speakers.includes(cleanNew)) {
+      setSpeakers((prev) => {
+        const next = [...prev, cleanNew];
+        speakersRef.current = next;
+        return next;
+      });
     }
 
     socketRef.current?.send({
@@ -1428,6 +1652,41 @@ function VinxaApp() {
     });
   };
 
+  const persistUpdatedReviewMeeting = async (updatedMeeting: MeetingRecord) => {
+    setSelectedMeeting(updatedMeeting);
+    setMeetings((prev) =>
+      prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m))
+    );
+    syncMeetingsToServer([updatedMeeting]);
+    if (
+      updatedMeeting.status === "failed" ||
+      updatedMeeting.status === "processing"
+    ) {
+      upsertLocalPendingMeeting(updatedMeeting);
+    }
+
+    if (currentUser && db) {
+      try {
+        await updateMeetingTranscriptAndSpeakersInFirestore(
+          currentUser.uid,
+          updatedMeeting,
+          updatedMeeting.transcript,
+          updatedMeeting.participants
+        );
+        if (updatedMeeting.shareEnabled && updatedMeeting.shareToken) {
+          await publishSharedMeetingSnapshot(
+            currentUser.uid,
+            updatedMeeting.shareToken,
+            updatedMeeting.sharedAt || new Date().toISOString(),
+            updatedMeeting
+          ).catch(() => {});
+        }
+      } catch {
+        setSyncNotice("Speaker updated locally. Cloud sync is currently restricted.");
+      }
+    }
+  };
+
   const handleRenameReviewSpeaker = async (
     itemId: string,
     oldName: string,
@@ -1435,45 +1694,128 @@ function VinxaApp() {
     scope: "all" | "single"
   ) => {
     if (!selectedMeeting) return;
-    const cleanNew = newName.trim();
-    if (!cleanNew || cleanNew === oldName) return;
+    const updatedMeeting = applySpeakerRenameToMeeting(
+      selectedMeeting,
+      oldName,
+      newName,
+      scope,
+      itemId
+    );
+    if (updatedMeeting === selectedMeeting) return;
+    await persistUpdatedReviewMeeting(updatedMeeting);
+  };
 
-    const updatedTranscript = selectedMeeting.transcript.map((item) => {
-      if (scope === "all" ? item.speaker === oldName : item.id === itemId) {
-        return { ...item, speaker: cleanNew };
-      }
-      return item;
-    });
-    const updatedParticipants =
-      scope === "all"
-        ? Array.from(
-            new Set(
-              selectedMeeting.participants.map((p) => (p === oldName ? cleanNew : p))
-            )
-          )
-        : Array.from(new Set([...selectedMeeting.participants, cleanNew]));
+  const handleBulkMapReviewSpeakers = async (mappings: Record<string, string>) => {
+    if (!selectedMeeting) return;
+    setSpeakerPanelBusy(true);
+    try {
+      const updatedMeeting = applyBulkSpeakerMappingsToMeeting(
+        selectedMeeting,
+        mappings
+      );
+      await persistUpdatedReviewMeeting(updatedMeeting);
+    } finally {
+      setSpeakerPanelBusy(false);
+    }
+  };
 
-    const updatedMeeting: MeetingRecord = {
-      ...selectedMeeting,
-      transcript: updatedTranscript,
-      participants: updatedParticipants,
+  const buildReportMeetingFields = (
+    base: MeetingRecord,
+    report: MeetingSummaryReport,
+    status: MeetingRecord["status"],
+    processingError?: string
+  ): MeetingRecord => ({
+    ...base,
+    summary: report.summary,
+    keyTopics: report.keyTopics || [],
+    keyPoints: report.keyPoints || [],
+    decisions: report.decisions || [],
+    unresolvedQuestions: report.unresolvedQuestions || [],
+    uncertainties: report.uncertainties || [],
+    actionItems: (report.actionItems || []).map((item, idx) => ({
+      id: `act-${idx}-${base.createdAtMs || Date.now()}`,
+      task: item.task,
+      assignee: item.assignee || "Unassigned (not specified)",
+      deadline: item.deadline || "Not specified",
+      completed: false,
+      uncertain: Boolean(item.uncertain),
+    })),
+    sentiment: report.sentiment || "Productive",
+    status,
+    processingError: processingError || undefined,
+  });
+
+  const handleRetryGenerateReport = async (targetMeeting: MeetingRecord) => {
+    if (retryingReport) return;
+    setRetryingReport(true);
+    setIsSummarizing(true);
+    const processingRecord: MeetingRecord = {
+      ...targetMeeting,
+      status: "processing",
+      processingError: undefined,
     };
+    setSelectedMeeting(processingRecord);
+    setMeetings((prev) =>
+      prev.map((m) => (m.id === processingRecord.id ? processingRecord : m))
+    );
 
-    setSelectedMeeting(updatedMeeting);
-    setMeetings((prev) => prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m)));
-    syncMeetingsToServer([updatedMeeting]);
+    try {
+      const authHeaders = await getFirebaseAuthHeaders();
+      const res = await fetch("/api/gemini/summarize", {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...authHeaders },
+        body: JSON.stringify({
+          title: targetMeeting.title,
+          transcript: targetMeeting.transcript,
+          participants: targetMeeting.participants,
+        }),
+      });
+      const data = await parseJsonResponse<MeetingSummaryReport>(
+        res,
+        "AI summary generation failed."
+      );
 
-    if (currentUser && db) {
-      try {
-        await updateMeetingTranscriptAndSpeakersInFirestore(
-          currentUser.uid,
-          updatedMeeting,
-          updatedTranscript,
-          updatedParticipants
-        );
-      } catch {
-        setSyncNotice("Speaker updated locally. Cloud sync is currently restricted.");
+      const finalRecord = buildReportMeetingFields(
+        processingRecord,
+        data as MeetingSummaryReport,
+        "completed"
+      );
+      setSelectedMeeting(finalRecord);
+      setMeetings((prev) =>
+        prev.map((m) => (m.id === finalRecord.id ? finalRecord : m))
+      );
+      syncMeetingsToServer([finalRecord]);
+      removeLocalPendingMeeting(finalRecord.id);
+
+      if (currentUser && db) {
+        await updateMeetingReportInFirestore(currentUser.uid, finalRecord).catch(() => {});
+        if (finalRecord.shareEnabled && finalRecord.shareToken) {
+          await publishSharedMeetingSnapshot(
+            currentUser.uid,
+            finalRecord.shareToken,
+            finalRecord.sharedAt || new Date().toISOString(),
+            finalRecord
+          ).catch(() => {});
+        }
       }
+    } catch (err: any) {
+      const errorMsg = err?.message || "Unable to generate AI meeting report.";
+      const failedRecord: MeetingRecord = {
+        ...targetMeeting,
+        status: "failed",
+        processingError: errorMsg,
+      };
+      setSelectedMeeting(failedRecord);
+      setMeetings((prev) =>
+        prev.map((m) => (m.id === failedRecord.id ? failedRecord : m))
+      );
+      upsertLocalPendingMeeting(failedRecord);
+      if (currentUser && db) {
+        await updateMeetingReportInFirestore(currentUser.uid, failedRecord).catch(() => {});
+      }
+    } finally {
+      setIsSummarizing(false);
+      setRetryingReport(false);
     }
   };
 
@@ -1489,15 +1831,91 @@ function VinxaApp() {
     setHasActiveAudio(false);
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setLiveRmsLevel(0);
+    setInterruptionReason("");
 
     setRecordingState("processing");
     const finalDuration = formatTime(recordingSeconds);
     const activeSource = captureSourceRef.current;
     const activeTitle = meetingTitleRef.current.trim() || "Untitled Meeting";
+    const capturedIntelligence = liveIntelligenceRef.current;
+    const capturedAliases = { ...speakerAliasesRef.current };
+
+    const createdMs = Date.now();
+    const meetingId = "meeting-" + createdMs;
+    const initialSpeakers = deriveParticipantsFromTranscript(
+      transcriptRef.current,
+      speakersRef.current
+    );
+
+    // Save initial processing record immediately so transcript survives reloads/failures
+    let draftRecord: MeetingRecord = {
+      id: meetingId,
+      title: activeTitle,
+      date: new Date().toLocaleString(),
+      duration: finalDuration,
+      participants: initialSpeakers,
+      transcript: [...transcriptRef.current],
+      summary: autoSummarize
+        ? "Generating AI meeting summary, decisions, and action items..."
+        : "Auto-summarization disabled. Transcript saved.",
+      keyTopics: capturedIntelligence.topics,
+      keyPoints: capturedIntelligence.keyPoints,
+      decisions: capturedIntelligence.decisions,
+      unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
+      uncertainties: [],
+      actionItems: capturedIntelligence.emergingActionItems.map((item, idx) => ({
+        id: `act-${idx}-${createdMs}`,
+        task: item.task,
+        assignee: item.assignee || "Unassigned (not specified)",
+        deadline: item.deadline || "Not specified",
+        completed: false,
+        uncertain: Boolean(item.uncertain),
+      })),
+      sentiment: "Informational",
+      captureSource: activeSource,
+      status: "processing",
+      speakerMappings:
+        Object.keys(capturedAliases).length > 0 ? capturedAliases : undefined,
+      shareEnabled: false,
+      createdAtMs: createdMs,
+    };
+
+    upsertLocalPendingMeeting(draftRecord);
+    setIsSummarizing(autoSummarize);
+    setReviewTranscriptView("chronological");
+    setReviewSpeakerFilter("All");
+    setReviewOnlyHighlighted(false);
+    setQaAnswer("");
+    setRecordingAudioUrl("");
+    setRecordingAudioError("");
+    setSelectedMeeting(draftRecord);
+    setMeetings((prev) => [draftRecord, ...prev.filter((m) => m.id !== meetingId)]);
+    setCurrentView("review");
+    syncMeetingsToServer([draftRecord]);
+
+    if (currentUser && db) {
+      await saveMeetingToFirestore(currentUser.uid, draftRecord).catch(() => {});
+      if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
+        const uploadedMeta = await uploadMeetingRecordingToStorage(
+          currentUser.uid,
+          meetingId,
+          recordedAudio.blob,
+          recordedAudio.mimeType
+        ).catch(() => null);
+        if (uploadedMeta) {
+          draftRecord = { ...draftRecord, ...uploadedMeta };
+          upsertLocalPendingMeeting(draftRecord);
+          setSelectedMeeting((prev) =>
+            prev && prev.id === meetingId ? draftRecord : prev
+          );
+        }
+      }
+    }
 
     let finalTranscript = [...transcriptRef.current];
     let finalSpeakers = [...speakersRef.current];
     let finalReport: MeetingSummaryReport | null = null;
+    let reportError = "";
 
     if (socketRef.current && (socketRef.current.isOpen() || wsState === "connected")) {
       const wsResult = await new Promise<
@@ -1506,7 +1924,7 @@ function VinxaApp() {
         const timeout = setTimeout(() => {
           finalizeResolverRef.current = null;
           resolve(null);
-        }, 25000);
+        }, 28000);
 
         finalizeResolverRef.current = (msg) => {
           clearTimeout(timeout);
@@ -1524,6 +1942,9 @@ function VinxaApp() {
         finalTranscript = wsResult.transcript;
         finalSpeakers = wsResult.speakers;
         finalReport = wsResult.report;
+        if (wsResult.reportError) {
+          reportError = wsResult.reportError;
+        }
       }
     }
 
@@ -1532,8 +1953,11 @@ function VinxaApp() {
     setWsState("idle");
     setInFlightChunks(0);
 
-    if (!finalReport && autoSummarize && finalTranscript.some((t) => !t.isSystemNote)) {
+    const hasSpoken = finalTranscript.some((t) => !t.isSystemNote && t.text.trim());
+
+    if ((!finalReport || reportError) && autoSummarize && hasSpoken) {
       try {
+        reportError = "";
         const authHeaders = await getFirebaseAuthHeaders();
         const res = await fetch("/api/gemini/summarize", {
           method: "POST",
@@ -1544,30 +1968,20 @@ function VinxaApp() {
             participants: finalSpeakers,
           }),
         });
-        const data = await res.json();
-        if (res.ok) {
-          finalReport = data as MeetingSummaryReport;
-        } else {
-          finalReport = {
-            summary: `Summary could not be generated: ${data?.error || "Server error."}`,
-            keyTopics: liveIntelligence.topics,
-            keyPoints: liveIntelligence.keyPoints,
-            decisions: liveIntelligence.decisions,
-            unresolvedQuestions: liveIntelligence.unresolvedQuestions,
-            actionItems: liveIntelligence.emergingActionItems,
-            uncertainties: [data?.error || "Summary generation failed."],
-            sentiment: "Informational",
-          };
-        }
+        finalReport = await parseJsonResponse<MeetingSummaryReport>(
+          res,
+          "AI summary generation failed."
+        );
       } catch (err: any) {
+        reportError = err?.message || "Network error reaching AI summary service.";
         finalReport = {
-          summary: `Summary could not be generated: ${err?.message || "Network error."}`,
-          keyTopics: liveIntelligence.topics,
-          keyPoints: liveIntelligence.keyPoints,
-          decisions: liveIntelligence.decisions,
-          unresolvedQuestions: liveIntelligence.unresolvedQuestions,
-          actionItems: liveIntelligence.emergingActionItems,
-          uncertainties: ["Unable to reach summary endpoint."],
+          summary: `AI summary generation failed: ${reportError}`,
+          keyTopics: capturedIntelligence.topics,
+          keyPoints: capturedIntelligence.keyPoints,
+          decisions: capturedIntelligence.decisions,
+          unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
+          actionItems: capturedIntelligence.emergingActionItems,
+          uncertainties: [reportError],
           sentiment: "Informational",
         };
       }
@@ -1575,106 +1989,73 @@ function VinxaApp() {
 
     if (!finalReport) {
       finalReport = {
-        summary: finalTranscript.some((t) => !t.isSystemNote)
+        summary: hasSpoken
           ? "Session captured. Auto-summarization was disabled."
           : "No spoken audio was detected during this recording session.",
-        keyTopics: liveIntelligence.topics,
-        keyPoints: liveIntelligence.keyPoints,
-        decisions: liveIntelligence.decisions,
-        unresolvedQuestions: liveIntelligence.unresolvedQuestions,
-        actionItems: liveIntelligence.emergingActionItems,
-        uncertainties: finalTranscript.some((t) => !t.isSystemNote)
+        keyTopics: capturedIntelligence.topics,
+        keyPoints: capturedIntelligence.keyPoints,
+        decisions: capturedIntelligence.decisions,
+        unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
+        actionItems: capturedIntelligence.emergingActionItems,
+        uncertainties: hasSpoken
           ? []
           : ["No spoken audio captured; decisions and action items could not be extracted."],
         sentiment: "Informational",
       };
     }
 
-    const derivedSpeakers =
-      finalSpeakers.length > 0
-        ? finalSpeakers
-        : Array.from(
-            new Set(finalTranscript.filter((t) => !t.isSystemNote).map((t) => t.speaker))
-          );
+    const derivedSpeakers = deriveParticipantsFromTranscript(
+      finalTranscript,
+      finalSpeakers
+    );
+    const finalStatus: MeetingRecord["status"] = reportError
+      ? "failed"
+      : streamEndedReason
+      ? "partial"
+      : "completed";
 
-    const createdMs = Date.now();
-    let newRecord: MeetingRecord = {
-      id: "meeting-" + createdMs,
-      title: activeTitle,
-      date: new Date().toLocaleString(),
-      duration: finalDuration,
-      participants: derivedSpeakers,
-      transcript: finalTranscript,
-      summary: finalReport.summary,
-      keyTopics: finalReport.keyTopics || [],
-      keyPoints: finalReport.keyPoints || [],
-      decisions: finalReport.decisions || [],
-      unresolvedQuestions: finalReport.unresolvedQuestions || [],
-      uncertainties: finalReport.uncertainties || [],
-      actionItems: (finalReport.actionItems || []).map((item, idx) => ({
-        id: "act-" + idx + "-" + createdMs,
-        task: item.task,
-        assignee: item.assignee || "Unassigned (not specified)",
-        deadline: item.deadline || "Not specified",
-        completed: false,
-        uncertain: Boolean(item.uncertain),
-      })),
-      sentiment: finalReport.sentiment || "Productive",
-      captureSource: activeSource,
-      status: streamEndedReason ? "partial" : "completed",
-      shareEnabled: false,
-      createdAtMs: createdMs,
-    };
+    const finalizedRecord = buildReportMeetingFields(
+      {
+        ...draftRecord,
+        participants: derivedSpeakers,
+        transcript: finalTranscript,
+      },
+      finalReport,
+      finalStatus,
+      reportError || undefined
+    );
 
     setRecordingState("completed");
     setIsSummarizing(false);
-    setReviewTranscriptView("chronological");
-    setReviewSpeakerFilter("All");
-    setReviewOnlyHighlighted(false);
-    setQaAnswer("");
-    setRecordingAudioUrl("");
-    setRecordingAudioError("");
-    setSelectedMeeting(newRecord);
-    setCurrentView("review");
-    syncMeetingsToServer([newRecord]);
+    setSelectedMeeting((prev) =>
+      prev && prev.id === meetingId ? finalizedRecord : prev
+    );
+    setMeetings((prev) => [
+      finalizedRecord,
+      ...prev.filter((m) => m.id !== meetingId),
+    ]);
+    syncMeetingsToServer([finalizedRecord]);
+
+    if (finalStatus === "failed") {
+      upsertLocalPendingMeeting(finalizedRecord);
+    } else {
+      removeLocalPendingMeeting(meetingId);
+    }
 
     if (currentUser && db) {
       try {
-        await saveMeetingToFirestore(currentUser.uid, newRecord);
+        await updateMeetingReportInFirestore(currentUser.uid, finalizedRecord);
         const analytics = getFirebaseAnalytics();
         if (analytics) {
           logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
         }
-
-        if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
-          const uploadedMeta = await uploadMeetingRecordingToStorage(
-            currentUser.uid,
-            newRecord.id,
-            recordedAudio.blob,
-            recordedAudio.mimeType
-          ).catch(() => null);
-          if (uploadedMeta) {
-            newRecord = {
-              ...newRecord,
-              ...uploadedMeta,
-            };
-            setSelectedMeeting((prev) =>
-              prev && prev.id === newRecord.id ? newRecord : prev
-            );
-            syncMeetingsToServer([newRecord]);
-          }
-        }
       } catch {
         setSyncNotice(
-          "Meeting saved for this session. Cloud sync requires Firestore write permissions."
+          "Meeting saved locally. Cloud sync requires Firestore write permissions."
         );
       }
     }
 
-    setMeetings((prev) => {
-      const withoutDup = prev.filter((m) => m.id !== newRecord.id);
-      return [newRecord, ...withoutDup];
-    });
     setRecordingState("idle");
   };
 
@@ -1912,6 +2293,7 @@ ${
       }
       await deleteMeetingServerApi(id).catch(() => {});
     }
+    removeLocalPendingMeeting(id);
     setMeetings((prev) => prev.filter((m) => m.id !== id));
     setHistoryPages((prev) => prev.filter((m) => m.id !== id));
     setConfirmDeleteId(null);
@@ -1932,6 +2314,7 @@ ${
         );
       }
       await deleteAllMeetingsServerApi().catch(() => {});
+      localStorage.removeItem(PENDING_MEETINGS_KEY);
       setMeetings([]);
       setHistoryPages([]);
       setHistoryCursor(null);
@@ -1964,14 +2347,13 @@ ${
           summary: selectedMeeting.summary,
         }),
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setQaAnswer(data?.error || "Unable to answer question right now.");
-      } else {
-        setQaAnswer(data.answer || "No response received.");
-      }
-    } catch {
-      setQaAnswer("Unable to reach meeting search service.");
+      const data = await parseJsonResponse<{ answer?: string }>(
+        res,
+        "Unable to answer question right now."
+      );
+      setQaAnswer(data.answer || "No response received.");
+    } catch (err: any) {
+      setQaAnswer(err?.message || "Unable to reach meeting search service.");
     } finally {
       setQaLoading(false);
     }
@@ -1984,10 +2366,12 @@ ${
       setMicTestActive(false);
       return;
     }
+    const unlockedCtx = unlockAudioContextSync();
     setMicTestError("");
     try {
       const stopFn = await startMicrophoneInputTest({
         deviceId: defaultMicDeviceId || undefined,
+        audioContext: unlockedCtx,
         onLevel: setMicTestRms,
         onSpectrum: setMicTestBins,
       });
@@ -1997,6 +2381,9 @@ ${
       const devices = await listAudioInputDevices();
       setSettingsMicDevices(devices);
     } catch (err: any) {
+      if (unlockedCtx && unlockedCtx.state !== "closed") {
+        unlockedCtx.close().catch(() => {});
+      }
       setMicTestError(err?.message || "Unable to open microphone.");
       setMicTestActive(false);
     }
@@ -2920,6 +3307,16 @@ ${
                               {meeting.title}
                             </button>
                             <div className="flex items-center gap-2 shrink-0">
+                              {meeting.status === "failed" && (
+                                <span className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                                  Summary Failed
+                                </span>
+                              )}
+                              {meeting.status === "processing" && (
+                                <span className="px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                                  Processing
+                                </span>
+                              )}
                               <span className="font-mono tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
                                 {meeting.duration}
                               </span>
@@ -3089,6 +3486,7 @@ ${
               recordingState={recordingState}
               isMuted={isMicMuted}
               streamEndedReason={streamEndedReason}
+              interruptionReason={interruptionReason}
               recordingSeconds={recordingSeconds}
               wsState={wsState}
               wsReconnectAttempt={wsReconnectAttempt}
@@ -3196,6 +3594,58 @@ ${
                   )}
                 </div>
               </div>
+
+              {(selectedMeeting.status === "failed" ||
+                (selectedMeeting.status === "processing" && !isSummarizing) ||
+                (/^Summary could not be generated:|^AI summary generation failed:/i.test(
+                  selectedMeeting.summary || ""
+                ) &&
+                  selectedMeeting.transcript.some(
+                    (t) => !t.isSystemNote && t.text?.trim()
+                  ))) && (
+                <div
+                  role="alert"
+                  className={`p-4 rounded-xl border text-xs flex flex-wrap items-center justify-between gap-3 no-print ${
+                    selectedMeeting.status === "failed" ||
+                    /^Summary could not be generated:|^AI summary generation failed:/i.test(
+                      selectedMeeting.summary || ""
+                    )
+                      ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                      : "border-indigo-500/30 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5">
+                      <p className="font-semibold">
+                        {selectedMeeting.status === "failed" ||
+                        /^Summary could not be generated:|^AI summary generation failed:/i.test(
+                          selectedMeeting.summary || ""
+                        )
+                          ? "AI Summary & Insights Generation Failed"
+                          : "Meeting Transcript Saved — AI Insights Pending"}
+                      </p>
+                      <p className="opacity-90">
+                        {selectedMeeting.processingError ||
+                          "Your full transcript and speaker attributions are safely preserved. Retry generating the summary, decisions, and action items."}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => handleRetryGenerateReport(selectedMeeting)}
+                    disabled={retryingReport}
+                    className="px-3.5 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white font-medium flex items-center gap-1.5 whitespace-nowrap"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 ${retryingReport ? "animate-spin" : ""}`}
+                    />
+                    <span>
+                      {retryingReport ? "Generating..." : "Retry AI Summary Generation"}
+                    </span>
+                  </button>
+                </div>
+              )}
 
               {isSummarizing ? (
                 <SummarySkeleton />
@@ -3324,6 +3774,14 @@ ${
                       </div>
                     )}
                   </div>
+
+                  <SpeakerManagementPanel
+                    participants={selectedMeeting.participants}
+                    transcript={selectedMeeting.transcript}
+                    speakerMappings={selectedMeeting.speakerMappings}
+                    onApplyBulkMappings={handleBulkMapReviewSpeakers}
+                    busy={speakerPanelBusy}
+                  />
 
                   {/* AI Summary & Key Discussion Points */}
                   <div className="p-6 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
@@ -3636,13 +4094,20 @@ ${
                         .map((t) => (
                           <div key={t.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
                             <div className="flex items-center justify-between gap-2">
-                              <SpeakerPill
-                                speaker={t.speaker}
-                                editable={!t.isSystemNote}
-                                onRename={(oldName, newName, scope) =>
-                                  handleRenameReviewSpeaker(t.id, oldName, newName, scope)
-                                }
-                              />
+                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                <SpeakerPill
+                                  speaker={t.speaker}
+                                  editable={!t.isSystemNote}
+                                  onRename={(oldName, newName, scope) =>
+                                    handleRenameReviewSpeaker(t.id, oldName, newName, scope)
+                                  }
+                                />
+                                {t.uncertainSpeaker && !t.isSystemNote && (
+                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                    Uncertain speaker
+                                  </span>
+                                )}
+                              </div>
                               <div className="flex items-center gap-2 shrink-0">
                                 {!t.isSystemNote && (
                                   <button

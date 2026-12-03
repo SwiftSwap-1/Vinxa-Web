@@ -1,11 +1,25 @@
 import type {
+  AcousticFeatures,
   CaptureSource,
   ClientWsMessage,
   ServerWsMessage,
   TranscriptItem,
 } from "../types/meeting";
+import {
+  downsampleTo16k,
+  encodeWavBase64,
+  encodeWavBytes,
+  pickSupportedRecordingMimeType,
+  SAMPLE_RATE_16K,
+  VadChunkSegmenter,
+} from "../utils/audioProcessing";
 
-export type MicPermissionState = "unknown" | "prompt" | "granted" | "denied" | "unsupported";
+export type MicPermissionState =
+  | "unknown"
+  | "prompt"
+  | "granted"
+  | "denied"
+  | "unsupported";
 export type WsConnectionState =
   | "idle"
   | "connecting"
@@ -17,29 +31,123 @@ export type WsConnectionState =
 export interface AudioInputDeviceOption {
   deviceId: string;
   label: string;
+  groupId?: string;
 }
 
 export interface AcquiredCaptureStream {
   fullStream: MediaStream;
   audioStream: MediaStream;
   sourceLabel: string;
+  deviceId?: string;
+}
+
+export interface PlatformCapabilities {
+  isMobile: boolean;
+  isIOS: boolean;
+  isAndroid: boolean;
+  isSafari: boolean;
+  supportsMic: boolean;
+  supportsTabAudio: boolean;
+  supportsMediaRecorder: boolean;
+  supportsAudioWorklet: boolean;
 }
 
 export const WAVEFORM_BAR_COUNT = 28;
 export const EMPTY_SPECTRUM_BINS = Array(WAVEFORM_BAR_COUNT).fill(0.1);
 
-export function isTabAudioCaptureSupported(): boolean {
-  return (
+// Prevent duplicate microphone/tab streams across rapid clicks or re-acquisitions
+const activeCaptureStreams = new Set<MediaStream>();
+
+export function registerActiveCaptureStream(stream: MediaStream): void {
+  activeCaptureStreams.add(stream);
+}
+
+export function stopStreamTracks(stream: MediaStream | null | undefined): void {
+  if (!stream) return;
+  try {
+    stream.getTracks().forEach((track) => {
+      try {
+        track.stop();
+      } catch {
+        // Ignore individual track stop failures
+      }
+    });
+  } finally {
+    activeCaptureStreams.delete(stream);
+  }
+}
+
+export function stopAllActiveCaptureStreams(): void {
+  for (const stream of Array.from(activeCaptureStreams)) {
+    stopStreamTracks(stream);
+  }
+  activeCaptureStreams.clear();
+}
+
+export function detectPlatformCapabilities(): PlatformCapabilities {
+  const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+  const isIOS =
+    /iPad|iPhone|iPod/i.test(ua) ||
+    (typeof navigator !== "undefined" &&
+      navigator.platform === "MacIntel" &&
+      (navigator.maxTouchPoints || 0) > 1);
+  const isAndroid = /Android/i.test(ua);
+  const isMobile =
+    isIOS ||
+    isAndroid ||
+    /Mobile|webOS|BlackBerry|IEMobile|Opera Mini/i.test(ua);
+  const isSafari = /^((?!chrome|android).)*safari/i.test(ua);
+  const supportsMic =
     typeof navigator !== "undefined" &&
-    typeof navigator.mediaDevices?.getDisplayMedia === "function"
-  );
+    typeof navigator.mediaDevices?.getUserMedia === "function";
+  const supportsTabAudio =
+    !isMobile &&
+    typeof navigator !== "undefined" &&
+    typeof navigator.mediaDevices?.getDisplayMedia === "function";
+  const supportsMediaRecorder = typeof MediaRecorder !== "undefined";
+  const supportsAudioWorklet =
+    typeof AudioWorkletNode !== "undefined" && typeof Blob !== "undefined";
+
+  return {
+    isMobile,
+    isIOS,
+    isAndroid,
+    isSafari,
+    supportsMic,
+    supportsTabAudio,
+    supportsMediaRecorder,
+    supportsAudioWorklet,
+  };
+}
+
+export function isTabAudioCaptureSupported(): boolean {
+  return detectPlatformCapabilities().supportsTabAudio;
 }
 
 export function isMicCaptureSupported(): boolean {
-  return (
-    typeof navigator !== "undefined" &&
-    typeof navigator.mediaDevices?.getUserMedia === "function"
-  );
+  return detectPlatformCapabilities().supportsMic;
+}
+
+/**
+ * Must be invoked synchronously inside a user gesture (click/tap) before any awaits
+ * so iOS Safari and mobile browsers unlock AudioContext playback/capture.
+ */
+export function unlockAudioContextSync(): AudioContext | null {
+  if (typeof window === "undefined") return null;
+  const AudioContextClass =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext?: typeof AudioContext })
+      .webkitAudioContext;
+  if (!AudioContextClass) return null;
+  try {
+    const ctx = new AudioContextClass();
+    if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
+      ctx.resume().catch(() => {});
+    }
+    return ctx;
+  } catch {
+    return null;
+  }
 }
 
 export async function queryMicrophonePermission(): Promise<MicPermissionState> {
@@ -49,7 +157,11 @@ export async function queryMicrophonePermission(): Promise<MicPermissionState> {
     const status = await navigator.permissions.query({
       name: "microphone" as PermissionName,
     });
-    if (status.state === "granted" || status.state === "denied" || status.state === "prompt") {
+    if (
+      status.state === "granted" ||
+      status.state === "denied" ||
+      status.state === "prompt"
+    ) {
       return status.state;
     }
     return "unknown";
@@ -67,6 +179,7 @@ export async function listAudioInputDevices(): Promise<AudioInputDeviceOption[]>
       .map((d, idx) => ({
         deviceId: d.deviceId,
         label: d.label?.trim() || `Microphone ${idx + 1}`,
+        groupId: d.groupId,
       }));
   } catch {
     return [];
@@ -118,7 +231,7 @@ export function mapMediaError(err: any, source: CaptureSource): string {
   if (name === "NotReadableError" || name === "TrackStartError") {
     return source === "tab"
       ? "Unable to read audio from the selected browser tab. Close conflicting capture apps and try again."
-      : "Your microphone is currently in use by another application or could not be opened.";
+      : "Your microphone is currently in use by another application or phone call, or could not be opened.";
   }
   if (name === "OverconstrainedError") {
     return "The selected microphone is no longer available. Choose another input device and try again.";
@@ -126,15 +239,23 @@ export function mapMediaError(err: any, source: CaptureSource): string {
   if (name === "AbortError") {
     return "Audio capture was interrupted before it started.";
   }
+  if (name === "SecurityError") {
+    return "Audio capture requires a secure HTTPS connection.";
+  }
   return err?.message || "Failed to initialize audio capture.";
 }
 
 export async function acquireTabAudioStream(): Promise<AcquiredCaptureStream> {
-  if (!isTabAudioCaptureSupported()) {
+  const caps = detectPlatformCapabilities();
+  if (!caps.supportsTabAudio) {
     throw new Error(
-      "Browser tab audio capture (getDisplayMedia) is not supported in this browser. Use a desktop Chromium browser (Chrome or Edge), or select Microphone recording."
+      caps.isMobile
+        ? "Browser tab audio sharing is not supported on mobile browsers. Please use Microphone recording on mobile."
+        : "Browser tab audio capture (getDisplayMedia) is not supported in this browser. Use desktop Chrome or Edge, or select Microphone recording."
     );
   }
+
+  stopAllActiveCaptureStreams();
 
   let stream: MediaStream;
   try {
@@ -163,16 +284,25 @@ export async function acquireTabAudioStream(): Promise<AcquiredCaptureStream> {
 
   const audioTracks = stream.getAudioTracks();
   if (audioTracks.length === 0) {
-    stream.getTracks().forEach((t) => t.stop());
+    stopStreamTracks(stream);
     throw new Error(
-      "Tab was shared without audio. Please select your meeting tab again and enable the 'Also share tab audio' switch."
+      "Tab was shared without audio. Please select your meeting tab again and enable 'Also share tab audio'."
     );
   }
 
-  // Only keep audio tracks for streaming; stop video track only if separate, or keep reference for onended.
-  // Note: stopping display video track in some Chromium builds stops the whole share, so we hold fullStream until stop().
-  const audioStream = new MediaStream(audioTracks);
-  const label = audioTracks[0].label?.trim() || "Shared Browser Tab Audio";
+  const liveAudioTracks = audioTracks.filter((t) => t.readyState === "live");
+  if (liveAudioTracks.length === 0) {
+    stopStreamTracks(stream);
+    throw new Error("Shared tab audio track is not live.");
+  }
+
+  liveAudioTracks.forEach((t) => {
+    t.enabled = true;
+  });
+
+  registerActiveCaptureStream(stream);
+  const audioStream = new MediaStream(liveAudioTracks);
+  const label = liveAudioTracks[0].label?.trim() || "Shared Browser Tab Audio";
 
   return {
     fullStream: stream,
@@ -190,32 +320,36 @@ export async function acquireMicrophoneStream(
     );
   }
 
+  stopAllActiveCaptureStreams();
+
+  const buildConstraints = (targetId?: string): MediaTrackConstraints => ({
+    ...(targetId ? { deviceId: { exact: targetId } } : {}),
+    echoCancellation: true,
+    noiseSuppression: true,
+    autoGainControl: true,
+    channelCount: 1,
+  });
+
   let stream: MediaStream;
   try {
     stream = await navigator.mediaDevices.getUserMedia({
-      audio: deviceId
-        ? {
-            deviceId: { exact: deviceId },
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          }
-        : {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+      audio: buildConstraints(deviceId),
     });
   } catch (err: any) {
-    if (deviceId && (err?.name === "OverconstrainedError" || err?.name === "NotFoundError")) {
+    if (
+      deviceId &&
+      (err?.name === "OverconstrainedError" || err?.name === "NotFoundError")
+    ) {
       try {
         stream = await navigator.mediaDevices.getUserMedia({
-          audio: {
-            echoCancellation: true,
-            noiseSuppression: true,
-            autoGainControl: true,
-          },
+          audio: buildConstraints(undefined),
         });
+      } catch (fallbackErr: any) {
+        throw new Error(mapMediaError(fallbackErr, "microphone"));
+      }
+    } else if (err?.name === "OverconstrainedError" || err?.name === "TypeError") {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
       } catch (fallbackErr: any) {
         throw new Error(mapMediaError(fallbackErr, "microphone"));
       }
@@ -226,29 +360,43 @@ export async function acquireMicrophoneStream(
 
   const audioTracks = stream.getAudioTracks();
   if (audioTracks.length === 0) {
-    stream.getTracks().forEach((t) => t.stop());
-    throw new Error("No active audio track returned by microphone.");
+    stopStreamTracks(stream);
+    throw new Error("No audio track returned by microphone.");
   }
+
+  const primaryTrack = audioTracks[0];
+  if (primaryTrack.readyState !== "live") {
+    stopStreamTracks(stream);
+    throw new Error("Microphone audio track is unavailable or ended.");
+  }
+  primaryTrack.enabled = true;
+
+  registerActiveCaptureStream(stream);
+  const settings = primaryTrack.getSettings?.() || {};
+  const label = primaryTrack.label?.trim() || "Default Microphone";
 
   return {
     fullStream: stream,
     audioStream: stream,
-    sourceLabel: audioTracks[0].label?.trim() || "Microphone",
+    sourceLabel: label,
+    deviceId: settings.deviceId || deviceId,
   };
 }
 
 // Lightweight live microphone tester for Settings -> Microphone Settings
 export async function startMicrophoneInputTest(options: {
   deviceId?: string;
+  audioContext?: AudioContext | null;
   onLevel: (rms: number) => void;
   onSpectrum: (bins: number[]) => void;
 }): Promise<() => Promise<void>> {
+  const ctx = options.audioContext || unlockAudioContextSync();
   const acquired = await acquireMicrophoneStream(options.deviceId);
-  const AudioContextClass =
-    window.AudioContext ||
-    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
-  const ctx = new AudioContextClass();
-  if (ctx.state === "suspended") {
+  if (!ctx) {
+    stopStreamTracks(acquired.fullStream);
+    throw new Error("Web Audio API is not supported in this browser.");
+  }
+  if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
     await ctx.resume().catch(() => {});
   }
 
@@ -296,79 +444,10 @@ export async function startMicrophoneInputTest(options: {
     if (ctx.state !== "closed") {
       await ctx.close().catch(() => {});
     }
-    acquired.fullStream.getTracks().forEach((t) => t.stop());
+    stopStreamTracks(acquired.fullStream);
     options.onLevel(0);
     options.onSpectrum(EMPTY_SPECTRUM_BINS);
   };
-}
-
-// --- 16kHz Mono WAV Chunk Encoder ---
-
-function downsampleTo16k(input: Float32Array, inputRate: number): Int16Array {
-  const targetRate = 16000;
-  if (inputRate === targetRate) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const clamped = Math.max(-1, Math.min(1, input[i]));
-      out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-    }
-    return out;
-  }
-
-  const ratio = inputRate / targetRate;
-  const newLength = Math.max(1, Math.floor(input.length / ratio));
-  const out = new Int16Array(newLength);
-  for (let i = 0; i < newLength; i++) {
-    const pos = i * ratio;
-    const idx = Math.floor(pos);
-    const frac = pos - idx;
-    const s0 = input[idx] ?? 0;
-    const s1 = input[Math.min(idx + 1, input.length - 1)] ?? s0;
-    const sample = s0 + (s1 - s0) * frac;
-    const clamped = Math.max(-1, Math.min(1, sample));
-    out[i] = clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff;
-  }
-  return out;
-}
-
-function encodeWavBase64(pcm: Int16Array, sampleRate = 16000): string {
-  const byteLength = pcm.length * 2;
-  const buffer = new ArrayBuffer(44 + byteLength);
-  const view = new DataView(buffer);
-
-  const writeStr = (offset: number, str: string) => {
-    for (let i = 0; i < str.length; i++) {
-      view.setUint8(offset + i, str.charCodeAt(i));
-    }
-  };
-
-  writeStr(0, "RIFF");
-  view.setUint32(4, 36 + byteLength, true);
-  writeStr(8, "WAVE");
-  writeStr(12, "fmt ");
-  view.setUint32(16, 16, true);
-  view.setUint16(20, 1, true);
-  view.setUint16(22, 1, true);
-  view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true);
-  view.setUint16(32, 2, true);
-  view.setUint16(34, 16, true);
-  writeStr(36, "data");
-  view.setUint32(40, byteLength, true);
-
-  let offset = 44;
-  for (let i = 0; i < pcm.length; i++) {
-    view.setInt16(offset, pcm[i], true);
-    offset += 2;
-  }
-
-  const bytes = new Uint8Array(buffer);
-  let binary = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
 }
 
 export interface AudioChunkPayload {
@@ -376,6 +455,7 @@ export interface AudioChunkPayload {
   timestamp: string;
   mimeType: string;
   audioBase64: string;
+  acousticFeatures: AcousticFeatures;
 }
 
 export interface RecordedAudioResult {
@@ -383,66 +463,169 @@ export interface RecordedAudioResult {
   mimeType: string;
 }
 
+const WORKLET_PROCESSOR_CODE = `
+class VinxaPcmProcessor extends AudioWorkletProcessor {
+  process(inputs) {
+    const input = inputs[0];
+    if (input && input[0] && input[0].length > 0) {
+      const channel = input[0];
+      const copy = new Float32Array(channel.length);
+      copy.set(channel);
+      this.port.postMessage(copy, [copy.buffer]);
+    }
+    return true;
+  }
+}
+registerProcessor('vinxa-pcm-processor', VinxaPcmProcessor);
+`;
+
+const MAX_FALLBACK_WAV_SAMPLES = SAMPLE_RATE_16K * 60 * 12; // ~12 min (~23MB) safety cap
+
 export class AudioCapturePipeline {
   private fullStream: MediaStream;
   private audioStream: MediaStream;
+  private activeDeviceId?: string;
+  private sourceLabel: string;
+  private preUnlockedCtx: AudioContext | null;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
   private analyserNode: AnalyserNode | null = null;
+  private workletNode: AudioWorkletNode | null = null;
+  private workletUrl: string | null = null;
   private processorNode: ScriptProcessorNode | null = null;
   private silenceGain: GainNode | null = null;
   private spectrumRafId: number | null = null;
   private mediaRecorder: MediaRecorder | null = null;
   private recordedChunks: Blob[] = [];
-  private recordedMimeType = "audio/webm";
+  private recordedMimeType = "";
+  private fallbackPcmArchive: Int16Array[] = [];
+  private fallbackPcmArchiveSamples = 0;
 
-  private pcmChunks: Int16Array[] = [];
-  private accumulatedSamples = 0;
-  private peakRmsInWindow = 0;
+  private segmenter = new VadChunkSegmenter();
   private seqCounter = 1;
   private paused = false;
   private muted = false;
+  private interrupted = false;
   private stopped = false;
+
+  private visibilityHandler: (() => void) | null = null;
+  private deviceChangeHandler: (() => void) | null = null;
 
   private onChunk: (chunk: AudioChunkPayload) => void;
   private onLevel?: (rms: number, isActive: boolean) => void;
   private onSpectrum?: (bins: number[]) => void;
   private onStreamEnded?: (reason: string) => void;
-
-  // Low-latency 1.5s chunks at 16kHz (< 2s streaming cadence)
-  private readonly TARGET_SAMPLES = 16000 * 1.5;
-  private readonly MIN_FLUSH_SAMPLES = 16000 * 0.35;
-  private readonly SPEECH_RMS_THRESHOLD = 0.008;
+  private onInterruptionChange?: (interrupted: boolean, reason: string) => void;
+  private onDeviceChange?: (newLabel: string) => void;
 
   constructor(options: {
     acquired: AcquiredCaptureStream;
+    audioContext?: AudioContext | null;
     onChunk: (chunk: AudioChunkPayload) => void;
     onLevel?: (rms: number, isActive: boolean) => void;
     onSpectrum?: (bins: number[]) => void;
     onStreamEnded?: (reason: string) => void;
+    onInterruptionChange?: (interrupted: boolean, reason: string) => void;
+    onDeviceChange?: (newLabel: string) => void;
   }) {
     this.fullStream = options.acquired.fullStream;
     this.audioStream = options.acquired.audioStream;
+    this.activeDeviceId = options.acquired.deviceId;
+    this.sourceLabel = options.acquired.sourceLabel;
+    this.preUnlockedCtx = options.audioContext || null;
     this.onChunk = options.onChunk;
     this.onLevel = options.onLevel;
     this.onSpectrum = options.onSpectrum;
     this.onStreamEnded = options.onStreamEnded;
+    this.onInterruptionChange = options.onInterruptionChange;
+    this.onDeviceChange = options.onDeviceChange;
+  }
+
+  private handleIncomingFloatFrame(input: Float32Array, sampleRate: number) {
+    if (this.stopped || this.paused || this.muted || this.interrupted) {
+      this.onLevel?.(0, false);
+      return;
+    }
+
+    let sumSq = 0;
+    for (let i = 0; i < input.length; i++) {
+      sumSq += input[i] * input[i];
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+    const isActive = rms >= this.segmenter.getDynamicThreshold();
+    this.onLevel?.(rms, isActive);
+
+    const resampled = downsampleTo16k(input, sampleRate);
+    if (
+      !this.mediaRecorder &&
+      this.fallbackPcmArchiveSamples < MAX_FALLBACK_WAV_SAMPLES
+    ) {
+      this.fallbackPcmArchive.push(resampled);
+      this.fallbackPcmArchiveSamples += resampled.length;
+    }
+
+    const segments = this.segmenter.pushFrame(resampled, rms);
+    for (const seg of segments) {
+      this.dispatchSegment(seg.pcm16, seg.acousticFeatures);
+    }
+  }
+
+  private dispatchSegment(pcm16: Int16Array, acousticFeatures: AcousticFeatures) {
+    const audioBase64 = encodeWavBase64(pcm16, SAMPLE_RATE_16K);
+    const seq = this.seqCounter++;
+    const timestamp = new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+    this.onChunk({
+      seq,
+      timestamp,
+      mimeType: "audio/wav",
+      audioBase64,
+      acousticFeatures,
+    });
+  }
+
+  private flushPendingSpeech(forceMinOverride: boolean) {
+    const seg = this.segmenter.flush(forceMinOverride);
+    if (seg) {
+      this.dispatchSegment(seg.pcm16, seg.acousticFeatures);
+    }
   }
 
   async start(): Promise<void> {
-    const AudioContextClass =
-      window.AudioContext ||
-      (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+    const audioTracks = this.audioStream.getAudioTracks();
+    if (audioTracks.length === 0 || audioTracks.every((t) => t.readyState !== "live")) {
+      throw new Error("No live audio track available for capture.");
+    }
 
-    const ctx = new AudioContextClass();
+    const ctx = this.preUnlockedCtx || unlockAudioContextSync();
+    if (!ctx) {
+      throw new Error("Web Audio API is unavailable in this browser.");
+    }
     this.audioCtx = ctx;
-    if (ctx.state === "suspended") {
+
+    if (ctx.state === "suspended" || (ctx.state as string) === "interrupted") {
       await ctx.resume().catch(() => {});
     }
 
     ctx.onstatechange = () => {
-      if (!this.stopped && !this.paused && ctx.state === "suspended") {
+      if (this.stopped) return;
+      const stateStr = ctx.state as string;
+      if (stateStr === "interrupted") {
+        this.interrupted = true;
+        this.flushPendingSpeech(true);
+        this.onInterruptionChange?.(
+          true,
+          "Browser paused audio capture (app backgrounded or OS audio interruption)."
+        );
+      } else if (stateStr === "suspended" && !this.paused) {
         ctx.resume().catch(() => {});
+      } else if (stateStr === "running" && this.interrupted) {
+        this.interrupted = false;
+        this.onInterruptionChange?.(false, "");
       }
     };
 
@@ -450,47 +633,54 @@ export class AudioCapturePipeline {
     const analyser = ctx.createAnalyser();
     analyser.fftSize = 128;
     analyser.smoothingTimeConstant = 0.78;
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
     const silence = ctx.createGain();
     silence.gain.value = 0;
 
     this.sourceNode = source;
     this.analyserNode = analyser;
-    this.processorNode = processor;
     this.silenceGain = silence;
 
-    processor.onaudioprocess = (event: AudioProcessingEvent) => {
-      if (this.stopped || this.paused || this.muted) {
-        this.onLevel?.(0, false);
-        return;
-      }
-
-      const input = event.inputBuffer.getChannelData(0);
-      let sumSq = 0;
-      for (let i = 0; i < input.length; i++) {
-        sumSq += input[i] * input[i];
-      }
-      const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-      const isActive = rms >= this.SPEECH_RMS_THRESHOLD;
-      if (rms > this.peakRmsInWindow) {
-        this.peakRmsInWindow = rms;
-      }
-      this.onLevel?.(rms, isActive);
-
-      const resampled = downsampleTo16k(input, ctx.sampleRate);
-      this.pcmChunks.push(resampled);
-      this.accumulatedSamples += resampled.length;
-
-      if (this.accumulatedSamples >= this.TARGET_SAMPLES) {
-        this.emitBufferedChunk(false);
-      }
-    };
-
-    // Single AudioContext graph handles both capture & spectrum metering cleanly
     source.connect(analyser);
-    source.connect(processor);
-    processor.connect(silence);
-    silence.connect(ctx.destination);
+
+    let usingWorklet = false;
+    if (typeof AudioWorkletNode !== "undefined" && ctx.audioWorklet) {
+      try {
+        const blob = new Blob([WORKLET_PROCESSOR_CODE], {
+          type: "application/javascript",
+        });
+        const workletUrl = URL.createObjectURL(blob);
+        this.workletUrl = workletUrl;
+        await ctx.audioWorklet.addModule(workletUrl);
+        const worklet = new AudioWorkletNode(ctx, "vinxa-pcm-processor");
+        worklet.port.onmessage = (event: MessageEvent<Float32Array>) => {
+          if (event.data instanceof Float32Array) {
+            this.handleIncomingFloatFrame(event.data, ctx.sampleRate);
+          }
+        };
+        source.connect(worklet);
+        worklet.connect(silence);
+        silence.connect(ctx.destination);
+        this.workletNode = worklet;
+        usingWorklet = true;
+      } catch {
+        if (this.workletUrl) {
+          URL.revokeObjectURL(this.workletUrl);
+          this.workletUrl = null;
+        }
+      }
+    }
+
+    if (!usingWorklet) {
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      processor.onaudioprocess = (event: AudioProcessingEvent) => {
+        const input = event.inputBuffer.getChannelData(0);
+        this.handleIncomingFloatFrame(input, ctx.sampleRate);
+      };
+      source.connect(processor);
+      processor.connect(silence);
+      silence.connect(ctx.destination);
+      this.processorNode = processor;
+    }
 
     if (this.onSpectrum) {
       const freqData = new Uint8Array(analyser.frequencyBinCount);
@@ -499,7 +689,7 @@ export class AudioCapturePipeline {
         if (this.stopped) return;
         if (now - lastEmit >= 45) {
           lastEmit = now;
-          if (this.paused || this.muted) {
+          if (this.paused || this.muted || this.interrupted) {
             this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
           } else {
             analyser.getByteFrequencyData(freqData);
@@ -517,15 +707,12 @@ export class AudioCapturePipeline {
       this.spectrumRafId = requestAnimationFrame(updateSpectrum);
     }
 
-    // Start single-stream MediaRecorder for optional encrypted user Storage archive
+    // Dynamic MediaRecorder MIME selection for full-session recording archive
     if (typeof MediaRecorder !== "undefined") {
       try {
-        const preferredTypes = [
-          "audio/webm;codecs=opus",
-          "audio/webm",
-          "audio/mp4",
-        ];
-        const chosenType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+        const chosenType = pickSupportedRecordingMimeType((t) =>
+          MediaRecorder.isTypeSupported(t)
+        );
         const recorder = chosenType
           ? new MediaRecorder(this.audioStream, { mimeType: chosenType })
           : new MediaRecorder(this.audioStream);
@@ -543,24 +730,101 @@ export class AudioCapturePipeline {
       }
     }
 
-    // Watch for browser stopping capture (user stops sharing or unplugs mic)
+    // Handle returning from background / screen lock on mobile browsers
+    if (typeof document !== "undefined") {
+      this.visibilityHandler = () => {
+        if (
+          document.visibilityState === "visible" &&
+          !this.stopped &&
+          !this.paused &&
+          this.audioCtx &&
+          (this.audioCtx.state === "suspended" ||
+            (this.audioCtx.state as string) === "interrupted")
+        ) {
+          this.audioCtx.resume().catch(() => {});
+        }
+      };
+      document.addEventListener("visibilitychange", this.visibilityHandler);
+    }
+
+    // Handle microphone hardware changes/disconnects
+    if (typeof navigator !== "undefined" && navigator.mediaDevices?.addEventListener) {
+      this.deviceChangeHandler = async () => {
+        if (this.stopped) return;
+        const tracks = this.audioStream.getAudioTracks();
+        if (tracks.some((t) => t.readyState === "ended")) {
+          this.flushPendingSpeech(true);
+          this.onStreamEnded?.("Audio input device was disconnected.");
+          return;
+        }
+        const activeTrack = tracks[0];
+        const nextLabel = activeTrack?.label?.trim();
+        if (nextLabel && nextLabel !== this.sourceLabel) {
+          this.sourceLabel = nextLabel;
+          this.onDeviceChange?.(nextLabel);
+        } else if (this.activeDeviceId) {
+          const devices = await listAudioInputDevices();
+          if (
+            devices.length > 0 &&
+            !devices.some((d) => d.deviceId === this.activeDeviceId)
+          ) {
+            const fallbackLabel = devices[0]?.label || nextLabel;
+            if (fallbackLabel) {
+              this.onDeviceChange?.(fallbackLabel);
+            }
+          }
+        }
+      };
+      navigator.mediaDevices.addEventListener(
+        "devicechange",
+        this.deviceChangeHandler
+      );
+    }
+
+    // Watch track ended / mobile mute interruptions
     for (const track of this.fullStream.getTracks()) {
       track.addEventListener("ended", () => {
         if (!this.stopped) {
-          this.emitBufferedChunk(true);
+          this.flushPendingSpeech(true);
           this.onStreamEnded?.(
             track.kind === "video" || track.label.toLowerCase().includes("tab")
               ? "Tab sharing ended."
-              : "Audio input stream ended."
+              : "Audio input stream ended or microphone was unplugged."
           );
         }
       });
+
+      if (track.kind === "audio") {
+        track.addEventListener("mute", () => {
+          if (!this.stopped && !this.muted) {
+            this.interrupted = true;
+            this.flushPendingSpeech(true);
+            this.onInterruptionChange?.(
+              true,
+              "Microphone audio was muted or interrupted by the system."
+            );
+          }
+        });
+        track.addEventListener("unmute", () => {
+          if (!this.stopped && this.interrupted) {
+            this.interrupted = false;
+            if (
+              this.audioCtx &&
+              (this.audioCtx.state === "suspended" ||
+                (this.audioCtx.state as string) === "interrupted")
+            ) {
+              this.audioCtx.resume().catch(() => {});
+            }
+            this.onInterruptionChange?.(false, "");
+          }
+        });
+      }
     }
   }
 
   setPaused(paused: boolean) {
     if (paused && !this.paused) {
-      this.emitBufferedChunk(true);
+      this.flushPendingSpeech(true);
       this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
       this.onLevel?.(0, false);
       if (this.mediaRecorder && this.mediaRecorder.state === "recording") {
@@ -569,6 +833,13 @@ export class AudioCapturePipeline {
         } catch {}
       }
     } else if (!paused && this.paused) {
+      if (
+        this.audioCtx &&
+        (this.audioCtx.state === "suspended" ||
+          (this.audioCtx.state as string) === "interrupted")
+      ) {
+        this.audioCtx.resume().catch(() => {});
+      }
       if (this.mediaRecorder && this.mediaRecorder.state === "paused") {
         try {
           this.mediaRecorder.resume();
@@ -580,7 +851,7 @@ export class AudioCapturePipeline {
 
   setMuted(muted: boolean) {
     if (muted && !this.muted) {
-      this.emitBufferedChunk(true);
+      this.flushPendingSpeech(true);
       this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
       this.onLevel?.(0, false);
     }
@@ -590,48 +861,26 @@ export class AudioCapturePipeline {
     }
   }
 
-  private emitBufferedChunk(isFlush: boolean) {
-    const minSamples = isFlush ? this.MIN_FLUSH_SAMPLES : this.TARGET_SAMPLES;
-    const total = this.accumulatedSamples;
-    const peakRms = this.peakRmsInWindow;
-
-    if (total === 0) return;
-
-    const merged = new Int16Array(total);
-    let offset = 0;
-    for (const part of this.pcmChunks) {
-      merged.set(part, offset);
-      offset += part.length;
-    }
-
-    this.pcmChunks = [];
-    this.accumulatedSamples = 0;
-    this.peakRmsInWindow = 0;
-
-    if (total < minSamples || peakRms < this.SPEECH_RMS_THRESHOLD) {
-      return;
-    }
-
-    const audioBase64 = encodeWavBase64(merged, 16000);
-    const seq = this.seqCounter++;
-    const timestamp = new Date().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-    });
-
-    this.onChunk({
-      seq,
-      timestamp,
-      mimeType: "audio/wav",
-      audioBase64,
-    });
-  }
-
   async stop(): Promise<RecordedAudioResult | null> {
     if (this.stopped) return null;
     this.stopped = true;
-    this.emitBufferedChunk(true);
+    this.flushPendingSpeech(true);
+
+    if (this.visibilityHandler && typeof document !== "undefined") {
+      document.removeEventListener("visibilitychange", this.visibilityHandler);
+      this.visibilityHandler = null;
+    }
+    if (
+      this.deviceChangeHandler &&
+      typeof navigator !== "undefined" &&
+      navigator.mediaDevices?.removeEventListener
+    ) {
+      navigator.mediaDevices.removeEventListener(
+        "devicechange",
+        this.deviceChangeHandler
+      );
+      this.deviceChangeHandler = null;
+    }
 
     let recordedResult: RecordedAudioResult | null = null;
     if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
@@ -639,21 +888,29 @@ export class AudioCapturePipeline {
       recordedResult = await new Promise<RecordedAudioResult | null>((resolve) => {
         const timer = setTimeout(() => {
           if (this.recordedChunks.length > 0) {
-            resolve({
-              blob: new Blob(this.recordedChunks, { type: this.recordedMimeType }),
-              mimeType: this.recordedMimeType,
+            const blob = new Blob(this.recordedChunks, {
+              type: this.recordedMimeType || "audio/webm",
             });
+            resolve(
+              blob.size > 0
+                ? { blob, mimeType: blob.type || this.recordedMimeType }
+                : null
+            );
           } else {
             resolve(null);
           }
-        }, 1200);
+        }, 1400);
         rec.onstop = () => {
           clearTimeout(timer);
           if (this.recordedChunks.length > 0) {
-            resolve({
-              blob: new Blob(this.recordedChunks, { type: this.recordedMimeType }),
-              mimeType: this.recordedMimeType,
+            const blob = new Blob(this.recordedChunks, {
+              type: this.recordedMimeType || "audio/webm",
             });
+            resolve(
+              blob.size > 0
+                ? { blob, mimeType: blob.type || this.recordedMimeType }
+                : null
+            );
           } else {
             resolve(null);
           }
@@ -669,6 +926,27 @@ export class AudioCapturePipeline {
     this.mediaRecorder = null;
     this.recordedChunks = [];
 
+    // WAV fallback if MediaRecorder wasn't supported or produced 0 bytes
+    if (!recordedResult && this.fallbackPcmArchiveSamples > 0) {
+      const merged = new Int16Array(this.fallbackPcmArchiveSamples);
+      let offset = 0;
+      for (const part of this.fallbackPcmArchive) {
+        merged.set(part, offset);
+        offset += part.length;
+      }
+      const wavBytes = encodeWavBytes(merged, SAMPLE_RATE_16K);
+      const wavBuffer = wavBytes.buffer.slice(
+        wavBytes.byteOffset,
+        wavBytes.byteOffset + wavBytes.byteLength
+      ) as ArrayBuffer;
+      recordedResult = {
+        blob: new Blob([wavBuffer], { type: "audio/wav" }),
+        mimeType: "audio/wav",
+      };
+    }
+    this.fallbackPcmArchive = [];
+    this.fallbackPcmArchiveSamples = 0;
+
     if (this.spectrumRafId !== null) {
       cancelAnimationFrame(this.spectrumRafId);
       this.spectrumRafId = null;
@@ -676,6 +954,13 @@ export class AudioCapturePipeline {
     this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
     this.onLevel?.(0, false);
 
+    try {
+      this.workletNode?.disconnect();
+    } catch {}
+    if (this.workletUrl) {
+      URL.revokeObjectURL(this.workletUrl);
+      this.workletUrl = null;
+    }
     try {
       this.processorNode?.disconnect();
     } catch {}
@@ -689,6 +974,7 @@ export class AudioCapturePipeline {
       this.silenceGain?.disconnect();
     } catch {}
 
+    this.workletNode = null;
     this.processorNode = null;
     this.analyserNode = null;
     this.sourceNode = null;
@@ -700,8 +986,8 @@ export class AudioCapturePipeline {
       this.audioCtx = null;
     }
 
-    this.fullStream.getTracks().forEach((t) => t.stop());
-    this.audioStream.getTracks().forEach((t) => t.stop());
+    stopStreamTracks(this.fullStream);
+    stopStreamTracks(this.audioStream);
 
     return recordedResult;
   }
@@ -731,6 +1017,7 @@ export class MeetingCaptureSocket {
     source: CaptureSource;
     transcript: TranscriptItem[];
     speakers: string[];
+    speakerAliases?: Record<string, string>;
     lastSeq: number;
   };
   private getAuthToken?: () => Promise<string | undefined>;
@@ -746,6 +1033,7 @@ export class MeetingCaptureSocket {
       source: CaptureSource;
       transcript: TranscriptItem[];
       speakers: string[];
+      speakerAliases?: Record<string, string>;
       lastSeq: number;
     };
     getAuthToken?: () => Promise<string | undefined>;
@@ -822,7 +1110,8 @@ export class MeetingCaptureSocket {
     if (this.closedByClient) return;
     if (
       this.ws &&
-      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+      (this.ws.readyState === WebSocket.OPEN ||
+        this.ws.readyState === WebSocket.CONNECTING)
     ) {
       return;
     }
@@ -879,6 +1168,7 @@ export class MeetingCaptureSocket {
             title: sync.title,
             source: sync.source,
             authToken,
+            speakerAliases: sync.speakerAliases,
           } satisfies ClientWsMessage)
         );
       } else {
@@ -892,6 +1182,7 @@ export class MeetingCaptureSocket {
             speakers: sync.speakers,
             lastSeq: sync.lastSeq,
             authToken,
+            speakerAliases: sync.speakerAliases,
           } satisfies ClientWsMessage)
         );
       }
@@ -938,7 +1229,7 @@ export class MeetingCaptureSocket {
         this.outboundQueue = [];
         this.setState("failed", this.reconnectAttempt);
         this.onReconnectExhausted?.(
-          "Lost connection to the live transcription stream after 5 attempts. Your audio capture and existing transcript remain safe."
+          "Live WebSocket stream disconnected; switched to HTTP chunked transcription fallback."
         );
         return;
       }
@@ -965,7 +1256,11 @@ export class MeetingCaptureSocket {
   }
 
   send(msg: ClientWsMessage) {
-    if (this.closedByClient || this.currentState === "failed" || this.currentState === "closed") {
+    if (
+      this.closedByClient ||
+      this.currentState === "failed" ||
+      this.currentState === "closed"
+    ) {
       return;
     }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {

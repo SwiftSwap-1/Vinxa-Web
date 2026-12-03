@@ -12,15 +12,26 @@ export type RecordingLifecycleState =
   | "completed"
   | "error";
 
+export interface AcousticFeatures {
+  rmsAvg: number;
+  rmsPeak: number;
+  estimatedPitchHz?: number;
+  spectralCentroidHz?: number;
+  durationMs: number;
+}
+
 export interface TranscriptItem {
   id: string;
   speaker: string;
+  speakerId?: string;
   text: string;
   timestamp: string;
   chunkSeq?: number;
   isSystemNote?: boolean;
   isFinal?: boolean;
   highlighted?: boolean;
+  uncertainSpeaker?: boolean;
+  speakerConfidence?: "high" | "medium" | "low";
 }
 
 export interface InterimTranscriptState {
@@ -28,6 +39,7 @@ export interface InterimTranscriptState {
   speaker: string;
   text: string;
   timestamp: string;
+  uncertainSpeaker?: boolean;
 }
 
 export interface ActionItem {
@@ -71,6 +83,8 @@ export interface MeetingSummaryReport {
   sentiment: string;
 }
 
+export type MeetingProcessingStatus = "processing" | "completed" | "partial" | "failed";
+
 export interface MeetingRecord {
   id: string;
   title: string;
@@ -87,7 +101,9 @@ export interface MeetingRecord {
   keyPoints?: string[];
   unresolvedQuestions?: string[];
   uncertainties?: string[];
-  status?: "completed" | "partial";
+  status?: MeetingProcessingStatus;
+  processingError?: string;
+  speakerMappings?: Record<string, string>;
   shareEnabled?: boolean;
   shareToken?: string;
   sharedAt?: string;
@@ -142,6 +158,7 @@ export type ServerWsMessage =
       speaker: string;
       text: string;
       timestamp: string;
+      uncertainSpeaker?: boolean;
     }
   | {
       type: "transcript:append";
@@ -164,6 +181,7 @@ export type ServerWsMessage =
       transcript: TranscriptItem[];
       speakers: string[];
       report: MeetingSummaryReport;
+      reportError?: string;
     }
   | {
       type: "error";
@@ -179,6 +197,7 @@ export type ClientWsMessage =
       title: string;
       source: CaptureSource;
       authToken?: string;
+      speakerAliases?: Record<string, string>;
     }
   | {
       type: "session:ping";
@@ -194,6 +213,7 @@ export type ClientWsMessage =
       speakers: string[];
       lastSeq: number;
       authToken?: string;
+      speakerAliases?: Record<string, string>;
     }
   | {
       type: "audio:chunk";
@@ -202,6 +222,7 @@ export type ClientWsMessage =
       timestamp: string;
       mimeType: string;
       audioBase64: string;
+      acousticFeatures?: AcousticFeatures;
     }
   | {
       type: "session:title";

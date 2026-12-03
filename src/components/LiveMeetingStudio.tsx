@@ -43,6 +43,7 @@ interface LiveMeetingStudioProps {
   recordingState: RecordingLifecycleState;
   isMuted: boolean;
   streamEndedReason: string;
+  interruptionReason?: string;
   recordingSeconds: number;
   wsState: WsConnectionState;
   wsReconnectAttempt: number;
@@ -90,6 +91,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   recordingState,
   isMuted,
   streamEndedReason,
+  interruptionReason,
   recordingSeconds,
   wsState,
   wsReconnectAttempt,
@@ -127,7 +129,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   const spokenTranscript = transcript.filter((t) => !t.isSystemNote);
   const lastSpokenItem = spokenTranscript[spokenTranscript.length - 1];
   const activeSpeakerName = lastSpokenItem?.speaker || "";
-  const isSoundActive = !isPaused && !isMuted && hasActiveAudio && liveRmsLevel >= 0.008;
+  const isSoundActive = !isPaused && !isMuted && hasActiveAudio && liveRmsLevel >= 0.0028;
 
   useEffect(() => {
     if (!manualSpeaker && speakers.length > 0) {
@@ -284,13 +286,13 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             )}
             <span>
               {wsState === "connected"
-                ? "Stream Connected"
+                ? "Near-Real-Time Stream"
                 : wsState === "reconnecting"
-                ? `Reconnecting (${wsReconnectAttempt}/5)`
+                ? `Reconnecting (${wsReconnectAttempt}/5) · HTTP Fallback`
                 : wsState === "connecting"
-                ? "Connecting..."
+                ? "Connecting Stream..."
                 : wsState === "failed"
-                ? "Stream Disconnected"
+                ? "HTTP Chunked Mode"
                 : "Offline"}
             </span>
           </span>
@@ -405,6 +407,16 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         </div>
       )}
 
+      {interruptionReason && !streamEndedReason && (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-800 dark:text-indigo-200 text-xs flex items-center gap-2.5"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{interruptionReason} Capture will resume automatically when your device returns audio focus.</span>
+        </div>
+      )}
+
       {(studioError || wsState === "failed") && (
         <div
           role="alert"
@@ -414,7 +426,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>
               {studioError ||
-                "Live transcription stream disconnected. Reconnect to resume real-time transcription or stop to save your captured notes."}
+                "WebSocket stream unavailable — using HTTP chunked transcription fallback. Reconnect Stream to restore streaming interim captions."}
             </span>
           </div>
           {wsState === "failed" && !isFinalizing && (
@@ -606,13 +618,23 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                     } space-y-1.5`}
                   >
                     <div className="flex items-center justify-between gap-2">
-                      <SpeakerPill
-                        speaker={item.speaker}
-                        editable={!item.isSystemNote && !isFinalizing}
-                        onRename={(oldName, newName, scope) =>
-                          onRenameSpeaker(item.id, oldName, newName, scope)
-                        }
-                      />
+                      <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                        <SpeakerPill
+                          speaker={item.speaker}
+                          editable={!item.isSystemNote && !isFinalizing}
+                          onRename={(oldName, newName, scope) =>
+                            onRenameSpeaker(item.id, oldName, newName, scope)
+                          }
+                        />
+                        {item.uncertainSpeaker && !item.isSystemNote && (
+                          <span
+                            title="Overlapping or ambiguous speaker — click speaker label to assign"
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300"
+                          >
+                            Uncertain speaker
+                          </span>
+                        )}
+                      </div>
                       <div className="flex items-center gap-2 shrink-0">
                         {!item.isSystemNote && (
                           <button
@@ -655,7 +677,8 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                   <div className="rounded-lg p-3 border border-dashed border-indigo-500/40 bg-indigo-500/[0.05] space-y-1">
                     <div className="flex items-center justify-between gap-2 text-[11px]">
                       <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                        {interimTranscript.speaker} · Streaming...
+                        {interimTranscript.speaker}
+                        {interimTranscript.uncertainSpeaker ? " (Uncertain)" : ""} · Streaming...
                       </span>
                       <span className="font-mono tabular-nums text-zinc-400">
                         {interimTranscript.timestamp}

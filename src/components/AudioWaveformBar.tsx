@@ -25,7 +25,7 @@ export const AudioWaveformBar: React.FC<AudioWaveformBarProps> = ({
   const isFlowActive = isRecording && !isMuted && !isPaused && hasActiveAudio;
   const levels = isFlowActive ? spectrumBins : EMPTY_SPECTRUM_BINS;
 
-  const soundDetected = isFlowActive && liveRmsLevel >= 0.008;
+  const soundDetected = isFlowActive && liveRmsLevel >= 0.0028;
   const statusLabel = isPaused
     ? "Paused"
     : isMuted

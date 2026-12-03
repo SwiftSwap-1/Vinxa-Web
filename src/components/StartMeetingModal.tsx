@@ -11,8 +11,8 @@ import {
   X,
 } from "lucide-react";
 import {
+  detectPlatformCapabilities,
   isMicCaptureSupported,
-  isTabAudioCaptureSupported,
   listAudioInputDevices,
   queryMicrophonePermission,
   requestMicAccessForDeviceList,
@@ -57,7 +57,8 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
   const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
   const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
-  const tabSupported = isTabAudioCaptureSupported();
+  const platformCaps = detectPlatformCapabilities();
+  const tabSupported = platformCaps.supportsTabAudio;
   const micSupported = isMicCaptureSupported();
 
   useEffect(() => {
@@ -85,8 +86,16 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
       }
     };
     loadMicState();
+
+    const handleDeviceChange = async () => {
+      const devices = await listAudioInputDevices();
+      if (active) setMicDevices(devices);
+    };
+    navigator.mediaDevices?.addEventListener?.("devicechange", handleDeviceChange);
+
     return () => {
       active = false;
+      navigator.mediaDevices?.removeEventListener?.("devicechange", handleDeviceChange);
     };
   }, [isOpen, initialTitle, defaultMicDeviceId]);
 
@@ -329,7 +338,9 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
               <div className="space-y-2 pt-1">
                 {!tabSupported && (
                   <p className="text-[11px] text-amber-600 dark:text-amber-400">
-                    Tab audio sharing is unavailable in this browser. Use desktop Chrome or Edge.
+                    {platformCaps.isMobile
+                      ? "Browser tab audio sharing is unavailable on mobile browsers. Use Microphone capture on mobile phones."
+                      : "Tab audio sharing is unavailable in this browser. Use desktop Chrome or Edge."}
                   </p>
                 )}
                 <button

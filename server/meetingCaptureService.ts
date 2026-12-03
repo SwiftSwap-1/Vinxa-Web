@@ -1,6 +1,7 @@
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 import type { WebSocket, WebSocketServer } from "ws";
 import type {
+  AcousticFeatures,
   CaptureSource,
   ClientWsMessage,
   LiveIntelligence,
@@ -10,6 +11,13 @@ import type {
 } from "../src/types/meeting";
 import { getFirebaseAuthApiKey, verifyFirebaseBearerToken } from "./meetingsStore";
 
+export interface SpeakerVoiceProfile {
+  label: string;
+  pitchSamples: number[];
+  centroidSamples: number[];
+  turnCount: number;
+}
+
 interface CaptureSessionState {
   sessionId: string;
   ownerId?: string;
@@ -18,6 +26,7 @@ interface CaptureSessionState {
   transcript: TranscriptItem[];
   speakers: string[];
   speakerAliases: Map<string, string>;
+  voiceProfiles: Map<string, SpeakerVoiceProfile>;
   processedSeqs: Set<number>;
   lastSeq: number;
   inFlightChunks: number;
@@ -29,8 +38,29 @@ interface CaptureSessionState {
   stopped: boolean;
 }
 
+export interface ParsedDiarizedUtterance {
+  speaker: string;
+  speakerId: string;
+  text: string;
+  uncertainSpeaker: boolean;
+  speakerConfidence: "high" | "medium" | "low";
+}
+
 const sessions = new Map<string, CaptureSessionState>();
-const STT_CHUNK_TIMEOUT_MS = 15000;
+const httpDiarizationSessions = new Map<
+  string,
+  {
+    speakers: string[];
+    voiceProfiles: Map<string, SpeakerVoiceProfile>;
+    speakerAliases: Map<string, string>;
+    updatedAt: number;
+  }
+>();
+
+const STT_CHUNK_TIMEOUT_MS = 18000;
+const PRIMARY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
+const PRIMARY_REASONING_MODEL = "gemini-4-hydrogen";
+const FALLBACK_REASONING_MODEL = "gemini-3.1-flash-lite";
 
 function createEmptyIntelligence(): LiveIntelligence {
   return {
@@ -88,8 +118,67 @@ export function extractGeminiErrorMessage(err: any): {
       ? "AUTH_ERROR"
       : err?.code === "STT_TIMEOUT"
       ? "STT_TIMEOUT"
+      : status === 429
+      ? "RATE_LIMITED"
       : "GEMINI_ERROR";
   return { message, code, status };
+}
+
+function isRetryableStatus(err: any): boolean {
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    status === 429 ||
+    status === 503 ||
+    status === 502 ||
+    msg.includes("resource exhausted") ||
+    msg.includes("temporarily unavailable") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnreset")
+  );
+}
+
+function isModelNotFoundError(err: any): boolean {
+  const status = Number(err?.status || 0);
+  const msg = String(err?.message || "").toLowerCase();
+  return (
+    status === 404 ||
+    msg.includes("not found") ||
+    msg.includes("not supported for generatecontent")
+  );
+}
+
+async function withGeminiRetry<T>(
+  fn: (modelName: string) => Promise<T>,
+  primaryModel: string,
+  fallbackModel?: string,
+  maxRetries = 2
+): Promise<T> {
+  let activeModel = primaryModel;
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn(activeModel);
+    } catch (err: any) {
+      lastErr = err;
+      if (fallbackModel && activeModel !== fallbackModel && isModelNotFoundError(err)) {
+        activeModel = fallbackModel;
+        continue;
+      }
+      if (attempt < maxRetries && isRetryableStatus(err)) {
+        const delayMs = 350 * Math.pow(2, attempt);
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      if (fallbackModel && activeModel !== fallbackModel && isRetryableStatus(err)) {
+        activeModel = fallbackModel;
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
 }
 
 function sendWs(ws: WebSocket, payload: ServerWsMessage) {
@@ -98,7 +187,7 @@ function sendWs(ws: WebSocket, payload: ServerWsMessage) {
   }
 }
 
-function isSilenceMarker(text: string): boolean {
+export function isSilenceMarker(text: string): boolean {
   const norm = text.trim().toLowerCase();
   if (!norm) return true;
   return [
@@ -107,11 +196,13 @@ function isSilenceMarker(text: string): boolean {
     "silence",
     "no speech",
     "[no speech]",
+    "(no speech)",
     "[inaudible]",
     "(inaudible)",
     "[music]",
     "[noise]",
     "[background noise]",
+    "[blank_audio]",
     "none",
   ].includes(norm);
 }
@@ -140,26 +231,107 @@ function parseJsonObject(raw: string): any {
   }
 }
 
-function parseDiarizedLines(
-  rawText: string
-): Array<{ speaker: string; text: string }> {
-  const utterances: Array<{ speaker: string; text: string }> = [];
+function isUncertainSpeakerLabel(label: string): boolean {
+  const lower = label.trim().toLowerCase();
+  return (
+    !lower ||
+    lower === "unknown" ||
+    lower === "unknown speaker" ||
+    lower === "uncertain" ||
+    lower === "uncertain speaker" ||
+    lower.includes("uncertain") ||
+    lower.includes("overlap") ||
+    lower.includes("multiple speaker") ||
+    lower.includes("speaker ?") ||
+    lower === "?"
+  );
+}
+
+function normalizeSpeakerId(rawLabel: string): {
+  speakerId: string;
+  uncertain: boolean;
+  confidence: "high" | "medium" | "low";
+} {
+  const clean = rawLabel
+    .replace(/^[\[\(]+|[\]\)]+$/g, "")
+    .trim();
+
+  if (isUncertainSpeakerLabel(clean)) {
+    return {
+      speakerId: "Uncertain Speaker",
+      uncertain: true,
+      confidence: "low",
+    };
+  }
+
+  const numbered = clean.match(/^speaker[\s_-]*(\d+)$/i);
+  if (numbered) {
+    return {
+      speakerId: `Speaker ${numbered[1]}`,
+      uncertain: false,
+      confidence: "high",
+    };
+  }
+
+  return {
+    speakerId: clean,
+    uncertain: false,
+    confidence: "medium",
+  };
+}
+
+function resolveAlias(
+  speakerId: string,
+  speakerAliases?: Map<string, string> | Record<string, string>
+): string {
+  if (!speakerAliases) return speakerId;
+  if (speakerAliases instanceof Map) {
+    return speakerAliases.get(speakerId) || speakerId;
+  }
+  return speakerAliases[speakerId] || speakerId;
+}
+
+/**
+ * Pure parser for diarized transcription outputs (supports JSON utterances or `Speaker N: text` lines).
+ * Preserves speaker IDs, flags uncertain/overlapping attribution rather than silently assigning Speaker 1,
+ * and filters out silence markers.
+ */
+export function parseDiarizedTranscriptionOutput(
+  rawText: string,
+  speakerAliases?: Map<string, string> | Record<string, string>
+): ParsedDiarizedUtterance[] {
+  const utterances: ParsedDiarizedUtterance[] = [];
   const trimmed = (rawText || "").trim();
   if (!trimmed || isSilenceMarker(trimmed)) return utterances;
 
-  // Accept accidental JSON wrapper gracefully
-  if (trimmed.startsWith("{")) {
+  // Support structured JSON wrapper when model returns JSON
+  if (trimmed.startsWith("{") || trimmed.startsWith("```json")) {
     try {
       const parsed = parseJsonObject(trimmed);
       if (Array.isArray(parsed?.utterances)) {
         for (const u of parsed.utterances) {
-          const t = String(u?.text || "").trim();
-          if (t && !isSilenceMarker(t)) {
-            utterances.push({
-              speaker: String(u?.speaker || "Speaker 1").trim() || "Speaker 1",
-              text: t,
-            });
-          }
+          const text = String(u?.text || "").trim();
+          if (!text || isSilenceMarker(text)) continue;
+
+          const rawSpeaker = String(u?.speaker || "").trim();
+          const norm = normalizeSpeakerId(rawSpeaker || "Uncertain Speaker");
+          const flaggedUncertain = Boolean(u?.uncertain) || norm.uncertain;
+          const speakerId = flaggedUncertain && norm.uncertain
+            ? "Uncertain Speaker"
+            : norm.speakerId;
+          const resolvedSpeaker = flaggedUncertain && norm.uncertain
+            ? "Uncertain Speaker"
+            : resolveAlias(speakerId, speakerAliases);
+
+          utterances.push({
+            speaker: resolvedSpeaker,
+            speakerId,
+            text,
+            uncertainSpeaker: flaggedUncertain,
+            speakerConfidence: flaggedUncertain
+              ? "low"
+              : (u?.confidence as "high" | "medium" | "low") || norm.confidence,
+          });
         }
         return utterances;
       }
@@ -174,18 +346,310 @@ function parseDiarizedLines(
     .filter(Boolean);
 
   for (const line of lines) {
-    const match = line.match(/^(Speaker\s+\d+|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/);
+    if (isSilenceMarker(line)) continue;
+
+    // Match formats: "Speaker 1: text", "[Uncertain Speaker]: text", "Speaker ? (overlapping): text", "Ayush: text"
+    const match = line.match(
+      /^(\[?Uncertain(?:\s+Speaker)?\]?|\[?Overlapping(?:\s+Speech)?\]?|Speaker\s+\d+|Speaker\s+\?|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/i
+    );
+
     if (match) {
-      const spk = match[1].trim();
+      const rawSpeaker = match[1].trim();
       const txt = match[2].trim();
-      if (txt && !isSilenceMarker(txt)) {
-        utterances.push({ speaker: spk, text: txt });
-      }
-    } else if (!isSilenceMarker(line)) {
-      utterances.push({ speaker: "Speaker 1", text: line });
+      if (!txt || isSilenceMarker(txt)) continue;
+
+      const norm = normalizeSpeakerId(rawSpeaker);
+      const resolvedSpeaker = norm.uncertain
+        ? "Uncertain Speaker"
+        : resolveAlias(norm.speakerId, speakerAliases);
+
+      utterances.push({
+        speaker: resolvedSpeaker,
+        speakerId: norm.speakerId,
+        text: txt,
+        uncertainSpeaker: norm.uncertain,
+        speakerConfidence: norm.confidence,
+      });
+    } else {
+      // No speaker prefix returned: mark speaker attribution as uncertain rather than guessing Speaker 1
+      utterances.push({
+        speaker: "Uncertain Speaker",
+        speakerId: "Uncertain Speaker",
+        text: line,
+        uncertainSpeaker: true,
+        speakerConfidence: "low",
+      });
     }
   }
+
   return utterances;
+}
+
+function formatVoiceProfileSummary(
+  profiles: Map<string, SpeakerVoiceProfile>,
+  speakerAliases?: Map<string, string> | Record<string, string>
+): string {
+  if (profiles.size === 0) return "";
+  const lines: string[] = [];
+  for (const [id, profile] of profiles.entries()) {
+    if (id === "Uncertain Speaker") continue;
+    const display = resolveAlias(id, speakerAliases);
+    const avgPitch =
+      profile.pitchSamples.length > 0
+        ? Math.round(
+            profile.pitchSamples.reduce((a, b) => a + b, 0) /
+              profile.pitchSamples.length
+          )
+        : undefined;
+    const avgCentroid =
+      profile.centroidSamples.length > 0
+        ? Math.round(
+            profile.centroidSamples.reduce((a, b) => a + b, 0) /
+              profile.centroidSamples.length
+          )
+        : undefined;
+    const cues: string[] = [`${profile.turnCount} turns`];
+    if (avgPitch) cues.push(`~${avgPitch} Hz fundamental pitch`);
+    if (avgCentroid) cues.push(`~${avgCentroid} Hz brightness`);
+    lines.push(`- ${id}${display !== id ? ` (named "${display}")` : ""}: ${cues.join(", ")}`);
+  }
+  return lines.join("\n");
+}
+
+function updateVoiceProfiles(
+  profiles: Map<string, SpeakerVoiceProfile>,
+  utterances: ParsedDiarizedUtterance[],
+  acousticFeatures?: AcousticFeatures
+) {
+  const uniqueSpeakers = new Set(
+    utterances.filter((u) => !u.uncertainSpeaker).map((u) => u.speakerId)
+  );
+  const singleClearSpeaker = uniqueSpeakers.size === 1;
+
+  for (const u of utterances) {
+    if (u.uncertainSpeaker || u.speakerId === "Uncertain Speaker") continue;
+    let profile = profiles.get(u.speakerId);
+    if (!profile) {
+      profile = {
+        label: u.speakerId,
+        pitchSamples: [],
+        centroidSamples: [],
+        turnCount: 0,
+      };
+      profiles.set(u.speakerId, profile);
+    }
+    profile.turnCount += 1;
+
+    // Only attribute chunk-level acoustic averages to a profile if one clear speaker spoke in the chunk
+    if (singleClearSpeaker && acousticFeatures) {
+      if (
+        typeof acousticFeatures.estimatedPitchHz === "number" &&
+        acousticFeatures.estimatedPitchHz >= 70 &&
+        acousticFeatures.estimatedPitchHz <= 350
+      ) {
+        profile.pitchSamples.push(acousticFeatures.estimatedPitchHz);
+        if (profile.pitchSamples.length > 20) profile.pitchSamples.shift();
+      }
+      if (
+        typeof acousticFeatures.spectralCentroidHz === "number" &&
+        acousticFeatures.spectralCentroidHz > 0
+      ) {
+        profile.centroidSamples.push(acousticFeatures.spectralCentroidHz);
+        if (profile.centroidSamples.length > 20) profile.centroidSamples.shift();
+      }
+    }
+  }
+}
+
+function buildDiarizationPrompt(params: {
+  knownSpeakers: string[];
+  recentLines: string[];
+  voiceProfileSummary: string;
+  acousticFeatures?: AcousticFeatures;
+}): string {
+  const known =
+    params.knownSpeakers.length > 0
+      ? params.knownSpeakers.join(", ")
+      : "None established yet (start with Speaker 1, Speaker 2, etc.)";
+
+  const chunkAcousticHint = params.acousticFeatures
+    ? [
+        params.acousticFeatures.estimatedPitchHz
+          ? `estimated pitch ~${Math.round(params.acousticFeatures.estimatedPitchHz)} Hz`
+          : null,
+        params.acousticFeatures.spectralCentroidHz
+          ? `spectral brightness ~${Math.round(params.acousticFeatures.spectralCentroidHz)} Hz`
+          : null,
+        `duration ${Math.round(params.acousticFeatures.durationMs)} ms`,
+      ]
+        .filter(Boolean)
+        .join(", ")
+    : "";
+
+  return `Transcribe ONLY clear spoken words from this audio segment verbatim and perform careful speaker diarization.
+
+Rules:
+1. Do NOT invent, guess, or hallucinate speech. If the audio contains only silence, breathing, clicks, music, or unintelligible noise, output [SILENCE] and nothing else.
+2. Output plain lines only, one speaker turn per line using the exact format:
+Speaker 1: spoken words
+3. Keep speaker IDs ("Speaker 1", "Speaker 2", "Speaker 3", ...) consistent across turns and across audio chunks based on vocal timbre and pitch. Do NOT assign every voice to Speaker 1.
+4. When a second distinct voice speaks, label them "Speaker 2" (and "Speaker 3", etc. for additional distinct voices). If two voices overlap or speaker identity is genuinely ambiguous/uncertain, use:
+Uncertain Speaker: spoken words
+5. Previously detected speakers: ${known}
+${params.voiceProfileSummary ? `Speaker acoustic profiles from earlier in this meeting:\n${params.voiceProfileSummary}\n` : ""}${chunkAcousticHint ? `Current chunk acoustic cues: ${chunkAcousticHint}\n` : ""}${params.recentLines.length > 0 ? `Recent conversation context:\n${params.recentLines.slice(-6).join("\n")}\n` : ""}`;
+}
+
+function nextAutoId(prefix: string, seq: number, index: number): string {
+  return `${prefix}-${seq}-${index}-${Date.now()}`;
+}
+
+export async function transcribeDiarizedHttpSegment(params: {
+  audioBase64: string;
+  mimeType: string;
+  sessionId?: string;
+  timestamp?: string;
+  knownSpeakers?: string[];
+  speakerAliases?: Record<string, string>;
+  recentTranscript?: Array<{ speaker: string; text: string }>;
+  acousticFeatures?: AcousticFeatures;
+}): Promise<{
+  utterances: TranscriptItem[];
+  speakers: string[];
+  text: string;
+}> {
+  const ai = getServerGenAIClient();
+  const timestamp =
+    params.timestamp ||
+    new Date().toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+
+  const sessionKey = params.sessionId || "default-http";
+  let httpState = httpDiarizationSessions.get(sessionKey);
+  if (!httpState) {
+    httpState = {
+      speakers: [...(params.knownSpeakers || [])],
+      voiceProfiles: new Map(),
+      speakerAliases: new Map(Object.entries(params.speakerAliases || {})),
+      updatedAt: Date.now(),
+    };
+    httpDiarizationSessions.set(sessionKey, httpState);
+    if (httpDiarizationSessions.size > 200) {
+      const cutoff = Date.now() - 3600_000;
+      for (const [k, v] of httpDiarizationSessions.entries()) {
+        if (v.updatedAt < cutoff) httpDiarizationSessions.delete(k);
+      }
+    }
+  } else {
+    httpState.updatedAt = Date.now();
+    if (params.speakerAliases) {
+      for (const [k, v] of Object.entries(params.speakerAliases)) {
+        httpState.speakerAliases.set(k, v);
+      }
+    }
+    if (Array.isArray(params.knownSpeakers)) {
+      for (const s of params.knownSpeakers) {
+        if (s && s !== "Uncertain Speaker" && !httpState.speakers.includes(s)) {
+          httpState.speakers.push(s);
+        }
+      }
+    }
+  }
+
+  const knownIdList = Array.from(
+    new Set([
+      ...httpState.speakers,
+      ...Array.from(httpState.voiceProfiles.keys()),
+    ])
+  ).filter((s) => s !== "Uncertain Speaker");
+
+  const recentLines = (params.recentTranscript || [])
+    .slice(-6)
+    .map((t) => `${t.speaker}: ${t.text}`);
+
+  const prompt = buildDiarizationPrompt({
+    knownSpeakers: knownIdList,
+    recentLines,
+    voiceProfileSummary: formatVoiceProfileSummary(
+      httpState.voiceProfiles,
+      httpState.speakerAliases
+    ),
+    acousticFeatures: params.acousticFeatures,
+  });
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      const err = new Error(
+        "Audio transcription timed out for a segment; continuing live capture."
+      ) as Error & { code?: string; status?: number };
+      err.code = "STT_TIMEOUT";
+      err.status = 504;
+      reject(err);
+    }, STT_CHUNK_TIMEOUT_MS);
+  });
+
+  const response = await Promise.race([
+    withGeminiRetry(
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.mimeType || "audio/wav",
+                  data: params.audioBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+        }),
+      PRIMARY_TRANSCRIBE_MODEL,
+      PRIMARY_REASONING_MODEL
+    ),
+    timeoutPromise,
+  ]);
+
+  const rawText = (response.text || "").trim();
+  if (!rawText || isSilenceMarker(rawText)) {
+    return { utterances: [], speakers: [...httpState.speakers], text: "" };
+  }
+
+  const parsed = parseDiarizedTranscriptionOutput(rawText, httpState.speakerAliases);
+  if (parsed.length === 0) {
+    return { utterances: [], speakers: [...httpState.speakers], text: "" };
+  }
+
+  updateVoiceProfiles(httpState.voiceProfiles, parsed, params.acousticFeatures);
+
+  const utterances: TranscriptItem[] = [];
+  const seq = Date.now();
+  for (let i = 0; i < parsed.length; i++) {
+    const u = parsed[i];
+    if (!u.uncertainSpeaker && !httpState.speakers.includes(u.speaker)) {
+      httpState.speakers.push(u.speaker);
+    }
+    utterances.push({
+      id: nextAutoId("utt-http", seq, i),
+      speaker: u.speaker,
+      speakerId: u.speakerId,
+      text: u.text,
+      timestamp,
+      isFinal: true,
+      highlighted: false,
+      uncertainSpeaker: u.uncertainSpeaker,
+      speakerConfidence: u.speakerConfidence,
+    });
+  }
+
+  return {
+    utterances,
+    speakers: [...httpState.speakers],
+    text: utterances.map((u) => u.text).join(" "),
+  };
 }
 
 async function transcribeAudioChunkStreaming(
@@ -194,41 +658,53 @@ async function transcribeAudioChunkStreaming(
   audioBase64: string,
   mimeType: string,
   timestamp: string,
-  seq: number
+  seq: number,
+  acousticFeatures?: AcousticFeatures
 ): Promise<TranscriptItem[]> {
   const ai = getServerGenAIClient();
 
-  const knownSpeakers =
-    session.speakers.length > 0 ? session.speakers.join(", ") : "Speaker 1, Speaker 2";
+  const knownIdList = Array.from(
+    new Set([
+      ...Array.from(session.voiceProfiles.keys()),
+      ...session.speakers,
+    ])
+  ).filter((s) => s !== "Uncertain Speaker");
+
   const recentLines = session.transcript
     .filter((t) => !t.isSystemNote)
-    .slice(-5)
-    .map((t) => `${t.speaker}: ${t.text}`)
-    .join("\n");
+    .slice(-6)
+    .map((t) => `${t.speaker}: ${t.text}`);
 
-  const prompt = `Transcribe ONLY clear spoken words from this audio segment verbatim.
-Rules:
-1. Do NOT invent, guess, or hallucinate speech. If the audio contains only silence, breathing, clicks, music, or unintelligible noise, output [SILENCE] and nothing else.
-2. Output plain lines only, one speaker turn per line using the exact format:
-Speaker 1: spoken words
-3. Known speaker labels in this session: ${knownSpeakers}. Reuse matching labels consistently or introduce the next label ("Speaker 1", "Speaker 2", "Speaker 3", ...) for a distinct voice.
-${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}`;
+  const prompt = buildDiarizationPrompt({
+    knownSpeakers: knownIdList,
+    recentLines,
+    voiceProfileSummary: formatVoiceProfileSummary(
+      session.voiceProfiles,
+      session.speakerAliases
+    ),
+    acousticFeatures,
+  });
 
   const runStream = async (): Promise<string> => {
-    const streamResult = await ai.models.generateContentStream({
-      model: "gemini-3.5-transcribe",
-      contents: {
-        parts: [
-          {
-            inlineData: {
-              mimeType: mimeType || "audio/wav",
-              data: audioBase64,
-            },
+    const streamResult = await withGeminiRetry(
+      (model) =>
+        ai.models.generateContentStream({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || "audio/wav",
+                  data: audioBase64,
+                },
+              },
+              { text: prompt },
+            ],
           },
-          { text: prompt },
-        ],
-      },
-    });
+        }),
+      PRIMARY_TRANSCRIBE_MODEL,
+      PRIMARY_REASONING_MODEL
+    );
 
     let accumulated = "";
     let lastInterimSent = "";
@@ -238,20 +714,22 @@ ${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}`;
       if (!piece) continue;
       accumulated += piece;
 
-      const parsedSoFar = parseDiarizedLines(accumulated);
+      const parsedSoFar = parseDiarizedTranscriptionOutput(
+        accumulated,
+        session.speakerAliases
+      );
       if (parsedSoFar.length > 0) {
         const latest = parsedSoFar[parsedSoFar.length - 1];
-        const resolvedSpeaker =
-          session.speakerAliases.get(latest.speaker) || latest.speaker;
-        const previewKey = `${resolvedSpeaker}:${latest.text}`;
+        const previewKey = `${latest.speaker}:${latest.text}`;
         if (previewKey !== lastInterimSent && latest.text.length >= 2) {
           lastInterimSent = previewKey;
           sendWs(ws, {
             type: "transcript:interim",
             seq,
-            speaker: resolvedSpeaker,
+            speaker: latest.speaker,
             text: latest.text,
             timestamp,
+            uncertainSpeaker: latest.uncertainSpeaker,
           });
         }
       }
@@ -275,29 +753,34 @@ ${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}`;
     return [];
   }
 
-  const rawUtterances = parseDiarizedLines(rawText);
+  const parsedUtterances = parseDiarizedTranscriptionOutput(
+    rawText,
+    session.speakerAliases
+  );
+  if (parsedUtterances.length === 0) {
+    return [];
+  }
+
+  updateVoiceProfiles(session.voiceProfiles, parsedUtterances, acousticFeatures);
+
   const results: TranscriptItem[] = [];
-
-  for (let i = 0; i < rawUtterances.length; i++) {
-    const u = rawUtterances[i];
-    const cleanText = u.text.trim();
-    if (!cleanText || isSilenceMarker(cleanText)) continue;
-
-    const baseSpeaker = u.speaker || "Speaker 1";
-    const resolvedSpeaker = session.speakerAliases.get(baseSpeaker) || baseSpeaker;
-
-    if (!session.speakers.includes(resolvedSpeaker)) {
-      session.speakers.push(resolvedSpeaker);
+  for (let i = 0; i < parsedUtterances.length; i++) {
+    const u = parsedUtterances[i];
+    if (!u.uncertainSpeaker && !session.speakers.includes(u.speaker)) {
+      session.speakers.push(u.speaker);
     }
 
     results.push({
-      id: `utt-${seq}-${i}-${Date.now()}`,
-      speaker: resolvedSpeaker,
-      text: cleanText,
+      id: nextAutoId("utt", seq, i),
+      speaker: u.speaker,
+      speakerId: u.speakerId,
+      text: u.text,
       timestamp,
       chunkSeq: seq,
       isFinal: true,
       highlighted: false,
+      uncertainSpeaker: u.uncertainSpeaker,
+      speakerConfidence: u.speakerConfidence,
     });
   }
 
@@ -332,44 +815,49 @@ Strict Grounding Rules:
 - Only include a decision if speakers clearly agreed or decided on it.
 - For emergingActionItems: if no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
-    contents: prompt,
-    config: {
-      systemInstruction:
-        "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, deadlines, or decisions not grounded in the transcript.",
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-          topics: { type: Type.ARRAY, items: { type: Type.STRING } },
-          decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
-          unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-          emergingActionItems: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                task: { type: Type.STRING },
-                assignee: { type: Type.STRING },
-                deadline: { type: Type.STRING },
-                uncertain: { type: Type.BOOLEAN },
+  const response = await withGeminiRetry(
+    (model) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, deadlines, or decisions not grounded in the transcript.",
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+              topics: { type: Type.ARRAY, items: { type: Type.STRING } },
+              decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              emergingActionItems: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    task: { type: Type.STRING },
+                    assignee: { type: Type.STRING },
+                    deadline: { type: Type.STRING },
+                    uncertain: { type: Type.BOOLEAN },
+                  },
+                  required: ["task", "assignee", "deadline", "uncertain"],
+                },
               },
-              required: ["task", "assignee", "deadline", "uncertain"],
             },
+            required: [
+              "keyPoints",
+              "topics",
+              "decisions",
+              "unresolvedQuestions",
+              "emergingActionItems",
+            ],
           },
         },
-        required: [
-          "keyPoints",
-          "topics",
-          "decisions",
-          "unresolvedQuestions",
-          "emergingActionItems",
-        ],
-      },
-    },
-  });
+      }),
+    PRIMARY_REASONING_MODEL,
+    FALLBACK_REASONING_MODEL
+  );
 
   const parsed = parseJsonObject(response.text || "{}");
   return {
@@ -422,9 +910,9 @@ export async function generateFinalMeetingReport(params: {
   const transcriptText = spoken
     .map(
       (item) =>
-        `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""} ${
-          item.speaker
-        }: ${item.text}`
+        `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
+          item.uncertainSpeaker ? " [UNCERTAIN SPEAKER]" : ""
+        } ${item.speaker}: ${item.text}`
     )
     .join("\n");
 
@@ -444,55 +932,60 @@ Strict Grounding Rules:
 3. Key Decisions: ONLY include decisions clearly agreed upon or confirmed in the transcript. If none were explicitly decided, return an empty array [].
 4. Unresolved Questions: Open questions or unresolved points raised during the discussion.
 5. Action Items: Only tasks mentioned or committed to in the transcript.
-   - assignee: Name the responsible person ONLY if clearly supported by the transcript; otherwise set "Unassigned (not specified)" and mark uncertain=true.
+   - assignee: Name the responsible speaker/person ONLY if clearly supported by the transcript; otherwise set "Unassigned (not specified)" and mark uncertain=true.
    - deadline: State the mentioned deadline ONLY if explicitly stated in the transcript; otherwise set "Not specified" and mark uncertain=true.
-6. Uncertainties: Explicitly note any unclear task ownership, unmentioned deadlines, tentative proposals, or ambiguous details so readers know what needs confirmation.
+6. Uncertainties: Explicitly note any unclear task ownership, unmentioned deadlines, tentative proposals, [UNCERTAIN SPEAKER] segments, or ambiguous details so readers know what needs confirmation.
 7. Sentiment: One word such as Productive, Strategic, Technical, Collaborative, Exploratory, or Urgent.`;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
-    contents: prompt,
-    config: {
-      systemInstruction:
-        "You are an expert meeting analyst. Never invent decisions, task owners, or deadlines that are not supported by the transcript. Mark uncertain information explicitly.",
-      responseMimeType: "application/json",
-      responseSchema: {
-        type: Type.OBJECT,
-        properties: {
-          summary: { type: Type.STRING },
-          keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
-          keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-          decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
-          unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-          actionItems: {
-            type: Type.ARRAY,
-            items: {
-              type: Type.OBJECT,
-              properties: {
-                task: { type: Type.STRING },
-                assignee: { type: Type.STRING },
-                deadline: { type: Type.STRING },
-                uncertain: { type: Type.BOOLEAN },
+  const response = await withGeminiRetry(
+    (model) =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          systemInstruction:
+            "You are an expert meeting analyst. Never invent decisions, task owners, or deadlines that are not supported by the transcript. Mark uncertain information explicitly.",
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              summary: { type: Type.STRING },
+              keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+              decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+              actionItems: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    task: { type: Type.STRING },
+                    assignee: { type: Type.STRING },
+                    deadline: { type: Type.STRING },
+                    uncertain: { type: Type.BOOLEAN },
+                  },
+                  required: ["task", "assignee", "deadline", "uncertain"],
+                },
               },
-              required: ["task", "assignee", "deadline", "uncertain"],
+              uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
+              sentiment: { type: Type.STRING },
             },
+            required: [
+              "summary",
+              "keyTopics",
+              "keyPoints",
+              "decisions",
+              "unresolvedQuestions",
+              "actionItems",
+              "uncertainties",
+              "sentiment",
+            ],
           },
-          uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
-          sentiment: { type: Type.STRING },
         },
-        required: [
-          "summary",
-          "keyTopics",
-          "keyPoints",
-          "decisions",
-          "unresolvedQuestions",
-          "actionItems",
-          "uncertainties",
-          "sentiment",
-        ],
-      },
-    },
-  });
+      }),
+    PRIMARY_REASONING_MODEL,
+    FALLBACK_REASONING_MODEL
+  );
 
   const parsed = parseJsonObject(response.text || "{}");
   return {
@@ -530,6 +1023,7 @@ function getOrCreateSession(
       transcript: [],
       speakers: [],
       speakerAliases: new Map(),
+      voiceProfiles: new Map(),
       processedSeqs: new Set(),
       lastSeq: 0,
       inFlightChunks: 0,
@@ -587,27 +1081,30 @@ function maybeTriggerIntelligence(session: CaptureSessionState, ws: WebSocket) {
 }
 
 export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
-  wss.on("connection", async (ws, req) => {
+  wss.on("connection", (ws, req) => {
     let authenticatedUid: string | null = null;
     const authRequired = Boolean(getFirebaseAuthApiKey());
 
-    try {
-      const reqUrl = new URL(req.url || "/", "http://localhost");
-      const queryToken = reqUrl.searchParams.get("token");
-      if (queryToken) {
-        const identity = await verifyFirebaseBearerToken(`Bearer ${queryToken}`);
-        if (identity) {
-          authenticatedUid = identity.uid;
+    const initialAuthPromise = (async () => {
+      try {
+        const reqUrl = new URL(req.url || "/", "http://localhost");
+        const queryToken = reqUrl.searchParams.get("token");
+        if (queryToken) {
+          const identity = await verifyFirebaseBearerToken(`Bearer ${queryToken}`);
+          if (identity) {
+            authenticatedUid = identity.uid;
+          }
         }
+      } catch {
+        // Ignore malformed query string
       }
-    } catch {
-      // Ignore malformed query string
-    }
+    })();
 
     const ensureAuthorizedForSession = async (
       authToken?: string,
       session?: CaptureSessionState
     ): Promise<boolean> => {
+      await initialAuthPromise;
       if (!authenticatedUid && authToken) {
         const identity = await verifyFirebaseBearerToken(`Bearer ${authToken}`);
         if (identity) {
@@ -635,7 +1132,9 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
       return true;
     };
 
-    ws.on("message", async (rawData) => {
+    let messageQueue: Promise<void> = Promise.resolve();
+
+    ws.on("message", (rawData) => {
       let msg: ClientWsMessage;
       try {
         msg = JSON.parse(rawData.toString()) as ClientWsMessage;
@@ -648,6 +1147,9 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         });
         return;
       }
+
+      messageQueue = messageQueue.then(async () => {
+        await initialAuthPromise;
 
       if (msg.type === "session:ping") {
         sendWs(ws, {
@@ -667,6 +1169,11 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         session.title = msg.title || session.title;
         session.source = msg.source;
         session.stopped = false;
+        if (msg.speakerAliases) {
+          for (const [k, v] of Object.entries(msg.speakerAliases)) {
+            session.speakerAliases.set(k, v);
+          }
+        }
         const apiConfigured = Boolean(
           (process.env.API_KEY || process.env.GEMINI_API_KEY || "").trim()
         );
@@ -695,6 +1202,11 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           session.ownerId = authenticatedUid;
         }
         session.title = msg.title || session.title;
+        if (msg.speakerAliases) {
+          for (const [k, v] of Object.entries(msg.speakerAliases)) {
+            session.speakerAliases.set(k, v);
+          }
+        }
         if (
           session.transcript.length === 0 &&
           Array.isArray(msg.transcript) &&
@@ -748,6 +1260,7 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         session.transcript.push({ ...msg.utterance, isFinal: true });
         if (
           !msg.utterance.isSystemNote &&
+          msg.utterance.speaker !== "Uncertain Speaker" &&
           !session.speakers.includes(msg.utterance.speaker)
         ) {
           session.speakers.push(msg.utterance.speaker);
@@ -765,17 +1278,32 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
 
         session.transcript = session.transcript.map((item) => {
           if (msg.scope === "all" ? item.speaker === msg.oldName : item.id === msg.itemId) {
-            return { ...item, speaker: cleanNew };
+            return {
+              ...item,
+              speaker: cleanNew,
+              uncertainSpeaker:
+                cleanNew === "Uncertain Speaker" ? item.uncertainSpeaker : false,
+            };
           }
           return item;
         });
 
         if (msg.scope === "all") {
-          session.speakerAliases.set(msg.oldName, cleanNew);
+          for (const [origKey, mappedVal] of session.speakerAliases.entries()) {
+            if (mappedVal === msg.oldName) {
+              session.speakerAliases.set(origKey, cleanNew);
+            }
+          }
+          if (msg.oldName !== "Uncertain Speaker") {
+            session.speakerAliases.set(msg.oldName, cleanNew);
+          }
           session.speakers = Array.from(
             new Set(session.speakers.map((s) => (s === msg.oldName ? cleanNew : s)))
-          );
-        } else if (!session.speakers.includes(cleanNew)) {
+          ).filter((s) => s !== "Uncertain Speaker");
+        } else if (
+          cleanNew !== "Uncertain Speaker" &&
+          !session.speakers.includes(cleanNew)
+        ) {
           session.speakers.push(cleanNew);
         }
 
@@ -811,7 +1339,8 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
               msg.audioBase64,
               msg.mimeType,
               msg.timestamp,
-              msg.seq
+              msg.seq,
+              msg.acousticFeatures
             );
             if (utterances.length > 0) {
               session.transcript.push(...utterances);
@@ -860,6 +1389,8 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         await session.queue;
 
         let report: MeetingSummaryReport;
+        let reportError: string | undefined;
+
         if (!msg.autoSummarize) {
           report = {
             summary:
@@ -883,6 +1414,7 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
             });
           } catch (err) {
             const info = extractGeminiErrorMessage(err);
+            reportError = info.message;
             sendWs(ws, {
               type: "error",
               code: info.code,
@@ -890,7 +1422,7 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
               recoverable: false,
             });
             report = {
-              summary: `AI summary could not be generated: ${info.message}`,
+              summary: `AI summary generation failed: ${info.message}`,
               keyTopics: session.intelligence.topics,
               keyPoints: session.intelligence.keyPoints,
               decisions: session.intelligence.decisions,
@@ -908,12 +1440,16 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           transcript: session.transcript,
           speakers: session.speakers,
           report,
+          ...(reportError ? { reportError } : {}),
         });
 
         setTimeout(() => {
           sessions.delete(session.sessionId);
-        }, 60_000);
+        }, 60_000).unref();
       }
+      }).catch((err) => {
+        console.error("WS message handler error:", err);
+      });
     });
   });
 }
