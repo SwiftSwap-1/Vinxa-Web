@@ -244,6 +244,12 @@ export default {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
             apiKey
           )}`;
+          const genConfig = {
+            ...(model === "gemini-4-hydrogen" ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+            ...(responseSchema
+              ? { responseMimeType: "application/json", responseSchema }
+              : {}),
+          };
           const payload = {
             contents:
               typeof contents === "string"
@@ -252,9 +258,7 @@ export default {
             ...(systemInstruction
               ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
               : {}),
-            ...(responseSchema
-              ? { generationConfig: { responseMimeType: "application/json", responseSchema } }
-              : {}),
+            ...(Object.keys(genConfig).length > 0 ? { generationConfig: genConfig } : {}),
           };
 
           const res = await fetch(endpoint, {

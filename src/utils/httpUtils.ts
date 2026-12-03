@@ -112,10 +112,18 @@ export async function postGeminiApi<T = any>(
     primaryError = err instanceof Error ? err : new Error(msg || fallbackError);
   }
 
-  const workerRes = await fetch(`${workerBaseUrl}${normalizedPath}`, {
+  let workerRes = await fetch(`${workerBaseUrl}${normalizedPath}`, {
     method: "POST",
     headers,
     body: serializedBody,
   });
+  if (workerRes.status === 503 || workerRes.status === 429) {
+    await new Promise((r) => setTimeout(r, 1200));
+    workerRes = await fetch(`${workerBaseUrl}${normalizedPath}`, {
+      method: "POST",
+      headers,
+      body: serializedBody,
+    });
+  }
   return parseJsonResponse<T>(workerRes, primaryError?.message || fallbackError);
 }
