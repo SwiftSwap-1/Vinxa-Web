@@ -652,29 +652,33 @@ export async function uploadMeetingRecordingToStorage(
     ? "ogg"
     : "webm";
   const recordingPath = `recordings/${uid}/${meetingId}/recording.${ext}`;
-  const storageRef = ref(storage, recordingPath);
+  try {
+    const storageRef = ref(storage, recordingPath);
+    await uploadBytes(storageRef, blob, {
+      contentType: cleanMime || "audio/webm",
+      customMetadata: {
+        ownerId: uid,
+        meetingId,
+      },
+    });
 
-  await uploadBytes(storageRef, blob, {
-    contentType: cleanMime || "audio/webm",
-    customMetadata: {
-      ownerId: uid,
-      meetingId,
-    },
-  });
+    const db = requireFirestoreInstance();
+    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+      recordingPath,
+      recordingMimeType: cleanMime,
+      recordingSizeBytes: blob.size,
+      updatedAt: serverTimestamp(),
+    }).catch(() => {});
 
-  const db = requireFirestoreInstance();
-  await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
-    recordingPath,
-    recordingMimeType: cleanMime,
-    recordingSizeBytes: blob.size,
-    updatedAt: serverTimestamp(),
-  }).catch(() => {});
-
-  return {
-    recordingPath,
-    recordingMimeType: cleanMime,
-    recordingSizeBytes: blob.size,
-  };
+    return {
+      recordingPath,
+      recordingMimeType: cleanMime,
+      recordingSizeBytes: blob.size,
+    };
+  } catch (err) {
+    // Gracefully handle Firebase Storage CORS / network preflight blocks on custom domains
+    return null;
+  }
 }
 
 export async function getMeetingRecordingDownloadUrl(
