@@ -370,7 +370,7 @@ ${transcriptText}
 User Question: ${question.trim()}`;
 
       const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
+        model: "gemini-1.5-flash",
         contents: prompt,
         config: {
           systemInstruction:
@@ -399,7 +399,7 @@ User Question: ${question.trim()}`;
       }
 
       const response = await ai.models.generateContent({
-        model: "gemini-3.5-transcribe",
+        model: "gemini-1.5-flash",
         contents: {
           parts: [
             {

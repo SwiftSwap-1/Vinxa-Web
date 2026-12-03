@@ -33,9 +33,9 @@ export default {
         );
       }
 
-      // Helper to call Gemini REST API directly
-      const callGeminiRest = async (modelName, contents, systemInstruction, responseSchema) => {
-        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`;
+      // Helper to call Gemini REST API directly using gemini-1.5-flash
+      const callGeminiRest = async (contents, systemInstruction, responseSchema) => {
+        const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/gemini-1.5-flash:generateContent?key=${apiKey}`;
         const payload = {
           contents: typeof contents === "string" ? [{ role: "user", parts: [{ text: contents }] }] : contents,
           ...(systemInstruction ? { systemInstruction: { parts: [{ text: systemInstruction }] } } : {}),
@@ -122,7 +122,6 @@ Extract:
         };
 
         const rawText = await callGeminiRest(
-          "gemini-2.5-flash",
           prompt,
           "You are Vinxa AI, an expert meeting analyst. Never fabricate facts.",
           schema
@@ -155,7 +154,7 @@ Extract:
           },
         ];
 
-        const rawText = await callGeminiRest("gemini-2.5-flash", contents, null, null);
+        const rawText = await callGeminiRest(contents, null, null);
         const text = rawText.trim();
         const lower = text.toLowerCase();
         if (
@@ -186,7 +185,6 @@ Extract:
         const prompt = `Based strictly on the meeting summary and transcript below, answer the user's question accurately as Vinxa AI. If the answer is not in the transcript, say so.\nSummary: ${summary || "N/A"}\nTranscript:\n${transcriptText}\nQuestion: ${question}`;
 
         const answer = await callGeminiRest(
-          "gemini-2.5-flash",
           prompt,
           "You are Vinxa AI, a grounded meeting analyst.",
           null
@@ -213,7 +211,6 @@ Extract:
         const prompt = `You are Vinxa AI, answering user questions across their entire meeting archive.\nSaved Meetings Archive:\n${meetingsContext}\n\nUser Question: ${question}\n\nProvide a comprehensive, accurate answer citing specific meeting titles and dates.`;
 
         const answer = await callGeminiRest(
-          "gemini-2.5-flash",
           prompt,
           "You are Vinxa AI cross-meeting intelligence assistant.",
           null

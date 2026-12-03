@@ -191,7 +191,7 @@ Follow these strict rules without exception:
   let response;
   try {
     response = await ai.models.generateContent({
-      model: "gemini-3.8-flash",
+      model: "gemini-1.5-flash",
       contents: prompt,
       config: requestConfig,
     });
@@ -208,7 +208,7 @@ Follow these strict rules without exception:
     if (shouldFallback) {
       try {
         response = await ai.models.generateContent({
-          model: "gemini-4-hydrogen",
+          model: "gemini-1.5-pro",
           contents: prompt,
           config: requestConfig,
         });

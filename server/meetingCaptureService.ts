@@ -203,7 +203,7 @@ ${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}`;
 
   const runStream = async (): Promise<string> => {
     const streamResult = await ai.models.generateContentStream({
-      model: "gemini-3.5-transcribe",
+      model: "gemini-1.5-flash",
       contents: {
         parts: [
           {
@@ -320,7 +320,7 @@ Strict Grounding Rules:
 - For emergingActionItems: if no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
 
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-1.5-flash",
     contents: prompt,
     config: {
       systemInstruction:
@@ -438,7 +438,7 @@ Strict Grounding Rules:
 7. Sentiment: One word such as Productive, Strategic, Technical, Collaborative, Exploratory, or Urgent.`;
 
   const response = await ai.models.generateContent({
-    model: "gemini-4-hydrogen",
+    model: "gemini-1.5-flash",
     contents: prompt,
     config: {
       systemInstruction:
