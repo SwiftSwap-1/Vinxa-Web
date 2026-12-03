@@ -343,12 +343,52 @@ const RevealBlock: React.FC<{
   );
 };
 
+const PAGE_SEO_META: Record<
+  CompanyPageId,
+  { title: string; description: string; path: string }
+> = {
+  overview: {
+    title: "Vinxa Live — AI Meeting Capture, Notes & Transcripts",
+    description:
+      "AI-powered online live meetings, audio capture, real-time transcription, speaker identification, and automated meeting intelligence.",
+    path: "/",
+  },
+  product: {
+    title: "Product & Live Studio — Vinxa Live",
+    description:
+      "Explore browser tab audio capture, microphone recording, real-time speaker attribution, and automated meeting notes in Vinxa Live.",
+    path: "/product",
+  },
+  security: {
+    title: "Security & Data Architecture — Vinxa Live",
+    description:
+      "Learn how Vinxa Live protects meeting transcripts, audio recordings, and shared links with per-user authentication and isolated storage.",
+    path: "/security",
+  },
+  company: {
+    title: "About EVOCS & FAQ — Vinxa Live",
+    description:
+      "Meet EVOCS, the team behind Vinxa Live, read answers to common capture questions, or send an enterprise team inquiry.",
+    path: "/company",
+  },
+};
+
+function getPageFromPathname(pathname: string): CompanyPageId {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/product") return "product";
+  if (clean === "/security") return "security";
+  if (clean === "/company") return "company";
+  return "overview";
+}
+
 export const LandingPage: React.FC<LandingPageProps> = ({
   onOpenAuth,
   darkMode,
   onToggleDarkMode,
 }) => {
-  const [activePage, setActivePage] = useState<CompanyPageId>("overview");
+  const [activePage, setActivePage] = useState<CompanyPageId>(() =>
+    typeof window !== "undefined" ? getPageFromPathname(window.location.pathname) : "overview"
+  );
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [heroImgFailed, setHeroImgFailed] = useState(false);
   const [studioImgFailed, setStudioImgFailed] = useState(false);
@@ -372,9 +412,42 @@ export const LandingPage: React.FC<LandingPageProps> = ({
       ? FEATURES_CATALOG
       : FEATURES_CATALOG.filter((f) => f.category === activeFeatureCategory);
 
+  useEffect(() => {
+    const meta = PAGE_SEO_META[activePage];
+    document.title = meta.title;
+    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+    let canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonicalEl) {
+      canonicalEl = document.createElement("link");
+      canonicalEl.rel = "canonical";
+      document.head.appendChild(canonicalEl);
+    }
+    canonicalEl.href = canonicalUrl;
+    const descEl = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+    if (descEl) descEl.content = meta.description;
+    const ogTitleEl = document.querySelector<HTMLMetaElement>('meta[property="og:title"]');
+    if (ogTitleEl) ogTitleEl.content = meta.title;
+    const ogDescEl = document.querySelector<HTMLMetaElement>('meta[property="og:description"]');
+    if (ogDescEl) ogDescEl.content = meta.description;
+    const ogUrlEl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrlEl) ogUrlEl.content = canonicalUrl;
+  }, [activePage]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActivePage(getPageFromPathname(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
   const navigateToPage = (page: CompanyPageId, anchorId?: string) => {
     setActivePage(page);
     setMobileNavOpen(false);
+    const targetPath = PAGE_SEO_META[page].path;
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({}, "", targetPath);
+    }
     if (anchorId) {
       requestAnimationFrame(() => {
         const el = document.getElementById(anchorId);

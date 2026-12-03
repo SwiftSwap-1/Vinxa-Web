@@ -1,4 +1,5 @@
 import http from "http";
+import fs from "fs/promises";
 import express, { type NextFunction, type Request, type Response } from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
@@ -6,6 +7,7 @@ import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
 import { ThinkingLevel } from "@google/genai";
+import type { MeetingRecord } from "./src/types/meeting";
 import { askAcrossMeetings } from "./server/askMeetingsService";
 import {
   attachMeetingCaptureWebSocket,
@@ -85,6 +87,111 @@ function createRateLimiter(options: {
     existing.count += 1;
     return next();
   };
+}
+
+function resolvePublicOrigin(req: Request): string {
+  const configured = process.env.APP_URL?.trim().replace(/\/+$/, "");
+  if (configured && /^https?:\/\//i.test(configured)) {
+    return configured;
+  }
+  const forwardedProto = (req.headers["x-forwarded-proto"] as string)
+    ?.split(",")[0]
+    ?.trim();
+  const protocol = forwardedProto || req.protocol || "https";
+  const forwardedHost = (req.headers["x-forwarded-host"] as string)
+    ?.split(",")[0]
+    ?.trim();
+  const host = forwardedHost || req.get("host") || "localhost:3000";
+  return `${protocol}://${host}`;
+}
+
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
+
+function truncateText(text: string, maxLen: number): string {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length <= maxLen) return clean;
+  return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+}
+
+function injectSeoMeta(
+  html: string,
+  origin: string,
+  requestPath: string,
+  options?: { sharedMeeting?: MeetingRecord | null; isSharedRoute?: boolean }
+): string {
+  const normalizedPath = requestPath.startsWith("/") ? requestPath : `/${requestPath}`;
+  const canonicalUrl = `${origin}${normalizedPath}`;
+  const ogImageUrl = `${origin}/og-preview.png`;
+  const logoUrl = `${origin}/logo-512.png`;
+
+  let output = html
+    .replace(
+      /<!--\s*canonical-url-placeholder\s*-->|<link rel="canonical" href="[^"]*"\s*\/?>/i,
+      `<link rel="canonical" href="${escapeHtmlAttr(canonicalUrl)}" />`
+    )
+    .replace(/<meta property="og:url" content="[^"]*"\s*\/?>/i, `<meta property="og:url" content="${escapeHtmlAttr(canonicalUrl)}" />`)
+    .replace(/<meta property="og:image" content="[^"]*"\s*\/?>/i, `<meta property="og:image" content="${escapeHtmlAttr(ogImageUrl)}" />`)
+    .replace(/<meta property="og:image:secure_url" content="[^"]*"\s*\/?>/i, `<meta property="og:image:secure_url" content="${escapeHtmlAttr(ogImageUrl)}" />`)
+    .replace(/<meta property="og:logo" content="[^"]*"\s*\/?>/i, `<meta property="og:logo" content="${escapeHtmlAttr(logoUrl)}" />`)
+    .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${escapeHtmlAttr(ogImageUrl)}" />`)
+    .replace(/"url":\s*"\/"/g, `"url": ${JSON.stringify(origin + "/")}`)
+    .replace(/"image":\s*"\/og-preview\.png"/g, `"image": ${JSON.stringify(ogImageUrl)}`)
+    .replace(/"screenshot":\s*"\/og-preview\.png"/g, `"screenshot": ${JSON.stringify(ogImageUrl)}`)
+    .replace(/"logo":\s*"\/logo-512\.png"/g, `"logo": ${JSON.stringify(logoUrl)}`);
+
+  let pageTitle = "Vinxa Live — AI Meeting Capture, Notes & Transcripts";
+  let pageDescription =
+    "AI-powered online live meetings, audio capture, real-time transcription, speaker identification, and automated meeting intelligence.";
+
+  if (options?.isSharedRoute) {
+    const m = options.sharedMeeting;
+    if (m) {
+      pageTitle = `${truncateText(m.title || "Shared Meeting Notes", 44)} — Vinxa Live`;
+      const summaryExcerpt = m.summary
+        ? truncateText(m.summary, 155)
+        : `Shared meeting report (${m.duration}, ${m.participants.length} speakers) captured with Vinxa Live.`;
+      pageDescription = summaryExcerpt;
+    } else {
+      pageTitle = "Shared Meeting Notes — Vinxa Live";
+      pageDescription =
+        "View structured meeting summaries, key decisions, action items, and speaker-attributed transcripts captured with Vinxa Live.";
+    }
+    output = output.replace(
+      /<meta property="og:type" content="[^"]*"\s*\/?>/i,
+      `<meta property="og:type" content="article" />`
+    );
+  } else if (normalizedPath === "/product") {
+    pageTitle = "Product & Live Studio — Vinxa Live";
+    pageDescription =
+      "Explore browser tab audio capture, microphone recording, real-time speaker attribution, and automated meeting notes in Vinxa Live.";
+  } else if (normalizedPath === "/security") {
+    pageTitle = "Security & Data Architecture — Vinxa Live";
+    pageDescription =
+      "Learn how Vinxa Live protects meeting transcripts, audio recordings, and shared links with per-user authentication and isolated storage.";
+  } else if (normalizedPath === "/company") {
+    pageTitle = "About EVOCS & FAQ — Vinxa Live";
+    pageDescription =
+      "Meet EVOCS, the team behind Vinxa Live, read answers to common capture questions, or send an enterprise team inquiry.";
+  }
+
+  const safeTitle = escapeHtmlAttr(pageTitle);
+  const safeDesc = escapeHtmlAttr(pageDescription);
+
+  output = output
+    .replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`)
+    .replace(/<meta\s+name="description"\s+content="[^"]*"\s*\/?>/i, `<meta name="description" content="${safeDesc}" />`)
+    .replace(/<meta\s+property="og:title"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:title" content="${safeTitle}" />`)
+    .replace(/<meta\s+property="og:description"\s+content="[^"]*"\s*\/?>/i, `<meta property="og:description" content="${safeDesc}" />`)
+    .replace(/<meta\s+name="twitter:title"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:title" content="${safeTitle}" />`)
+    .replace(/<meta\s+name="twitter:description"\s+content="[^"]*"\s*\/?>/i, `<meta name="twitter:description" content="${safeDesc}" />`);
+
+  return output;
 }
 
 async function startServer() {
@@ -343,18 +450,115 @@ User Question: ${question.trim()}`;
     }
   });
 
+  // --- Search Engine Discovery & Social Crawler Routes ---
+  app.get("/robots.txt", (req, res) => {
+    const origin = resolvePublicOrigin(req);
+    res.type("text/plain").send(
+      [
+        "User-agent: *",
+        "Allow: /",
+        "Allow: /product",
+        "Allow: /security",
+        "Allow: /company",
+        "Allow: /shared/",
+        "Disallow: /api/",
+        "Disallow: /ws/",
+        "",
+        `Sitemap: ${origin}/sitemap.xml`,
+      ].join("\n")
+    );
+  });
+
+  app.get("/sitemap.xml", (req, res) => {
+    const origin = resolvePublicOrigin(req);
+    const today = new Date().toISOString().split("T")[0];
+    const urls = [
+      { path: "/", priority: "1.0", changefreq: "weekly" },
+      { path: "/product", priority: "0.9", changefreq: "weekly" },
+      { path: "/security", priority: "0.8", changefreq: "monthly" },
+      { path: "/company", priority: "0.8", changefreq: "monthly" },
+    ];
+    const xml = `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+${urls
+  .map(
+    (entry) => `  <url>
+    <loc>${escapeHtmlAttr(origin + entry.path)}</loc>
+    <lastmod>${today}</lastmod>
+    <changefreq>${entry.changefreq}</changefreq>
+    <priority>${entry.priority}</priority>
+  </url>`
+  )
+  .join("\n")}
+</urlset>`;
+    res.type("application/xml").send(xml);
+  });
+
+  // Serve public brand assets (OG preview PNG, icons, manifest) before SPA handlers
+  app.use(
+    express.static(path.resolve(__dirname, "public"), {
+      maxAge: "1h",
+    })
+  );
+
   // Vite middleware for development, static serving in production
   if (process.env.NODE_ENV !== "production") {
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: "spa",
     });
+
+    app.get(
+      ["/", "/product", "/security", "/company", "/shared/:token", "/meeting/:token"],
+      async (req, res, next) => {
+        try {
+          const origin = resolvePublicOrigin(req);
+          const rawHtml = await fs.readFile(
+            path.resolve(__dirname, "index.html"),
+            "utf-8"
+          );
+          const transformed = await vite.transformIndexHtml(
+            req.originalUrl,
+            rawHtml
+          );
+          const token = req.params?.token;
+          const isSharedRoute = Boolean(token);
+          const sharedMeeting = token ? getSharedMeetingByToken(token) : null;
+          const finalHtml = injectSeoMeta(transformed, origin, req.path, {
+            sharedMeeting,
+            isSharedRoute,
+          });
+          res.status(200).set({ "Content-Type": "text/html" }).end(finalHtml);
+        } catch (err) {
+          vite.ssrFixStacktrace(err as Error);
+          next(err);
+        }
+      }
+    );
+
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(__dirname, "dist");
-    app.use(express.static(distPath));
-    app.get("*", (_req, res) => {
-      res.sendFile(path.join(distPath, "index.html"));
+    app.use(express.static(distPath, { index: false }));
+    app.get("*", async (req, res) => {
+      try {
+        const origin = resolvePublicOrigin(req);
+        const rawHtml = await fs.readFile(
+          path.join(distPath, "index.html"),
+          "utf-8"
+        );
+        const sharedMatch = req.path.match(/^\/(?:shared|meeting)\/([^/]+)$/);
+        const token = sharedMatch?.[1];
+        const isSharedRoute = Boolean(token);
+        const sharedMeeting = token ? getSharedMeetingByToken(token) : null;
+        const finalHtml = injectSeoMeta(rawHtml, origin, req.path, {
+          sharedMeeting,
+          isSharedRoute,
+        });
+        res.status(200).set({ "Content-Type": "text/html" }).end(finalHtml);
+      } catch (err) {
+        res.sendFile(path.join(distPath, "index.html"));
+      }
     });
   }
 

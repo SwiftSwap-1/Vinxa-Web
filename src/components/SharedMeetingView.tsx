@@ -70,6 +70,34 @@ export const SharedMeetingView: React.FC<SharedMeetingViewProps> = ({
     };
   }, [token]);
 
+  useEffect(() => {
+    const canonicalUrl = `${window.location.origin}${window.location.pathname}`;
+    let canonicalEl = document.querySelector<HTMLLinkElement>('link[rel="canonical"]');
+    if (!canonicalEl) {
+      canonicalEl = document.createElement("link");
+      canonicalEl.rel = "canonical";
+      document.head.appendChild(canonicalEl);
+    }
+    canonicalEl.href = canonicalUrl;
+    const ogUrlEl = document.querySelector<HTMLMetaElement>('meta[property="og:url"]');
+    if (ogUrlEl) ogUrlEl.content = canonicalUrl;
+    if (meeting) {
+      const title = `${meeting.title} — Vinxa Live`;
+      document.title = title;
+      const desc =
+        meeting.summary?.slice(0, 155) ||
+        "Shared meeting notes, decisions, and transcript captured with Vinxa Live.";
+      const descEl = document.querySelector<HTMLMetaElement>('meta[name="description"]');
+      if (descEl) descEl.content = desc;
+      const ogTitleEl = document.querySelector<HTMLMetaElement>('meta[property="og:title"]');
+      if (ogTitleEl) ogTitleEl.content = title;
+      const ogDescEl = document.querySelector<HTMLMetaElement>('meta[property="og:description"]');
+      if (ogDescEl) ogDescEl.content = desc;
+    } else {
+      document.title = "Shared Meeting Notes — Vinxa Live";
+    }
+  }, [meeting]);
+
   const handleExportMd = (m: MeetingRecord) => {
     const md = `# ${m.title}
 **Date:** ${m.date} | **Duration:** ${m.duration} | **Tone:** ${m.sentiment}
