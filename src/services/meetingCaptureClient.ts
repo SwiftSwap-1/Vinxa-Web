@@ -2252,8 +2252,15 @@ export class MeetingCaptureSocket {
         this.outboundQueue = [];
         this.setState("failed", this.reconnectAttempt);
         this.onReconnectExhausted?.(
-          "Live WebSocket stream disconnected; switched to HTTP chunked transcription fallback."
+          "Live WebSocket stream disconnected; switched to HTTP chunked transcription fallback. Auto-retrying connection in background..."
         );
+        // Continuous background auto-retry every 10 seconds so it auto-reconnects smoothly
+        this.reconnectTimer = setTimeout(() => {
+          if (!this.closedByClient) {
+            this.reconnectAttempt = 0;
+            this.openSocket();
+          }
+        }, 10000);
         return;
       }
 
