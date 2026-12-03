@@ -530,14 +530,22 @@ export async function publishSharedMeetingSnapshot(
   };
 
   try {
-    const existingSnap = await getDoc(shareRef);
-    if (existingSnap.exists()) {
+    const existingSnap = await getDoc(shareRef).catch(() => null);
+    if (existingSnap && existingSnap.exists()) {
       await updateDoc(shareRef, snapshotBody);
     } else {
-      await setDoc(shareRef, {
-        ...snapshotBody,
-        createdAt: serverTimestamp(),
-      });
+      try {
+        await setDoc(shareRef, {
+          ...snapshotBody,
+          createdAt: serverTimestamp(),
+        });
+      } catch (createErr: any) {
+        if (createErr?.code === "permission-denied") {
+          await updateDoc(shareRef, snapshotBody);
+        } else {
+          throw createErr;
+        }
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, path);
@@ -545,10 +553,16 @@ export async function publishSharedMeetingSnapshot(
 }
 
 export async function revokeSharedMeetingSnapshot(shareToken: string): Promise<void> {
+  if (!shareToken) return;
   const db = requireFirestoreInstance();
   const path = `sharedMeetings/${shareToken}`;
+  const shareRef = doc(db, "sharedMeetings", shareToken);
   try {
-    await deleteDoc(doc(db, "sharedMeetings", shareToken));
+    const existingSnap = await getDoc(shareRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      return;
+    }
+    await deleteDoc(shareRef);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, path);
   }
@@ -646,7 +660,7 @@ export async function deleteMeetingFromFirestore(
   }
 
   if (meeting.shareToken) {
-    await deleteDoc(doc(db, "sharedMeetings", meeting.shareToken)).catch(() => {});
+    await revokeSharedMeetingSnapshot(meeting.shareToken).catch(() => {});
   }
 
   if (meeting.transcriptInSubcollection) {

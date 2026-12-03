@@ -353,7 +353,7 @@ service cloud.firestore {
     match /sharedMeetings/{shareToken} {
       allow get: if isValidId(shareToken)
         && shareToken.size() >= 16
-        && resource.data.shareEnabled == true;
+        && ((resource == null && isSignedIn()) || (resource != null && resource.data.shareEnabled == true));
       allow list: if false;
       allow create: if isSignedIn()
         && isValidId(shareToken)
@@ -371,7 +371,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt;
       allow delete: if isSignedIn()
         && isValidId(shareToken)
-        && existing().ownerId == request.auth.uid;
+        && (resource == null || existing().ownerId == request.auth.uid);
     }
   }
 }
