@@ -3,10 +3,8 @@ import {
   AlertCircle,
   ArrowUpRight,
   Calendar,
-  Check,
   CheckCircle2,
   Clock,
-  Copy,
   ExternalLink,
   FileText,
   HelpCircle,
@@ -126,15 +124,6 @@ function getMeetingTimeMs(m: SavedMeeting): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
-function buildAbsoluteUrl(rawUrl?: string): string {
-  if (!rawUrl) return "";
-  if (/^https?:\/\//i.test(rawUrl)) return rawUrl;
-  if (typeof window !== "undefined") {
-    return `${window.location.origin}${rawUrl.startsWith("/") ? rawUrl : `/${rawUrl}`}`;
-  }
-  return rawUrl;
-}
-
 export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   isOpen,
   onClose,
@@ -148,7 +137,6 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   const [scope, setScope] = useState<ArchiveScope>("all");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
-  const [copiedKey, setCopiedKey] = useState<string>("");
   const endRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -188,20 +176,6 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   );
 
   if (!isOpen) return null;
-
-  const handleCopyUrl = async (key: string, rawUrl?: string) => {
-    const full = buildAbsoluteUrl(rawUrl);
-    if (!full) return;
-    try {
-      await navigator.clipboard.writeText(full);
-      setCopiedKey(key);
-      setTimeout(() => {
-        setCopiedKey((prev) => (prev === key ? "" : prev));
-      }, 1800);
-    } catch {
-      // Ignore clipboard failures
-    }
-  };
 
   const handleInlineLinkClick = (rawHref: string) => {
     try {
@@ -380,7 +354,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
       />
 
       <aside
-        aria-label="Ask Your Meetings"
+        aria-label="Vinxa AI"
         className="relative z-10 w-full max-w-xl h-full bg-white dark:bg-[#111114] border-l border-zinc-200 dark:border-zinc-800 flex flex-col shadow-2xl"
       >
         {/* Header */}
@@ -392,7 +366,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
               </span>
               <div className="min-w-0">
                 <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                  Ask Your Meetings Copilot
+                  Vinxa AI
                 </h2>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums truncate">
                   {meetings.length} {meetings.length === 1 ? "meeting" : "meetings"} ·{" "}
@@ -420,7 +394,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                 type="button"
                 onClick={onClose}
                 className="p-2 rounded-lg text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-                aria-label="Close Ask Your Meetings drawer"
+                aria-label="Close Vinxa AI drawer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -467,7 +441,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                   No saved meetings yet
                 </p>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                  Record a live meeting first so AI can explain any topic, highlight exact moments, answer by date/time, and share direct links.
+                  Record a live meeting first so Vinxa AI can explain any topic, highlight exact moments, answer by date/time, and open direct meeting links.
                 </p>
               </div>
               <button
@@ -511,7 +485,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                     <span>Full Archive Access + Highlighted Explanations + Direct Links</span>
                   </p>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
-                    Ask about any meeting, specific day or time (e.g. &ldquo;aaj 1 baje kya discuss hua?&rdquo; or &ldquo;Monday decisions&rdquo;), starred quotes, action items, or live rooms. Every answer highlights key moments and gives one-click jump &amp; share links.
+                    Ask about any meeting, specific day or time (e.g. &ldquo;aaj 1 baje kya discuss hua?&rdquo; or &ldquo;Monday decisions&rdquo;), starred quotes, action items, or live rooms. Every answer highlights key moments and gives one-click jump &amp; open links.
                   </p>
                 </div>
               )}
@@ -616,24 +590,6 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                                         </span>
                                         <ArrowUpRight className="w-3 h-3" />
                                       </button>
-                                      <button
-                                        type="button"
-                                        onClick={() => handleCopyUrl(copyId, h.url)}
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300 transition-colors"
-                                        title="Copy direct link"
-                                      >
-                                        {copiedKey === copyId ? (
-                                          <>
-                                            <Check className="w-3 h-3 text-emerald-500" />
-                                            <span>Copied</span>
-                                          </>
-                                        ) : (
-                                          <>
-                                            <Copy className="w-3 h-3" />
-                                            <span>Link</span>
-                                          </>
-                                        )}
-                                      </button>
                                     </div>
                                   </div>
                                 </div>
@@ -652,89 +608,64 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                             Referenced Meetings &amp; Links
                           </p>
                           <div className="flex flex-col gap-1.5">
-                            {msg.referencedMeetings.map((ref) => {
-                              const refCopyKey = `${msg.id}-ref-${ref.id}`;
-                              const refUrl =
-                                ref.url ||
-                                (ref.isLiveRoom
-                                  ? `/room/${encodeURIComponent(ref.id)}`
-                                  : `/review/${encodeURIComponent(ref.id)}`);
-                              return (
-                                <div
-                                  key={ref.id}
-                                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] dark:bg-indigo-500/10"
+                            {msg.referencedMeetings.map((ref) => (
+                              <div
+                                key={ref.id}
+                                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg border border-indigo-500/25 bg-indigo-500/[0.06] dark:bg-indigo-500/10"
+                              >
+                                <button
+                                  type="button"
+                                  onClick={() => onOpenMeeting(ref.id)}
+                                  className="flex items-center gap-2 min-w-0 text-left group"
+                                  title={`Open ${ref.title}`}
                                 >
+                                  {ref.isLiveRoom ? (
+                                    <Radio className="w-3.5 h-3.5 text-rose-500 shrink-0 animate-pulse" />
+                                  ) : (
+                                    <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                                  )}
+                                  <div className="min-w-0">
+                                    <div className="text-xs font-medium text-indigo-700 dark:text-indigo-300 group-hover:underline truncate max-w-[230px]">
+                                      {ref.title}
+                                    </div>
+                                    <div className="flex items-center gap-2 text-[10px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
+                                      <span className="inline-flex items-center gap-0.5">
+                                        <Calendar className="w-2.5 h-2.5" />
+                                        {ref.date}
+                                      </span>
+                                      {ref.duration && (
+                                        <span className="inline-flex items-center gap-0.5">
+                                          <Clock className="w-2.5 h-2.5" />
+                                          {ref.duration}
+                                        </span>
+                                      )}
+                                    </div>
+                                  </div>
+                                </button>
+
+                                <div className="flex items-center gap-1.5 shrink-0">
                                   <button
                                     type="button"
                                     onClick={() => onOpenMeeting(ref.id)}
-                                    className="flex items-center gap-2 min-w-0 text-left group"
-                                    title={`Open ${ref.title}`}
+                                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors"
                                   >
-                                    {ref.isLiveRoom ? (
-                                      <Radio className="w-3.5 h-3.5 text-rose-500 shrink-0 animate-pulse" />
-                                    ) : (
-                                      <FileText className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-                                    )}
-                                    <div className="min-w-0">
-                                      <div className="text-xs font-medium text-indigo-700 dark:text-indigo-300 group-hover:underline truncate max-w-[230px]">
-                                        {ref.title}
-                                      </div>
-                                      <div className="flex items-center gap-2 text-[10px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-                                        <span className="inline-flex items-center gap-0.5">
-                                          <Calendar className="w-2.5 h-2.5" />
-                                          {ref.date}
-                                        </span>
-                                        {ref.duration && (
-                                          <span className="inline-flex items-center gap-0.5">
-                                            <Clock className="w-2.5 h-2.5" />
-                                            {ref.duration}
-                                          </span>
-                                        )}
-                                      </div>
-                                    </div>
+                                    <span>{ref.isLiveRoom ? "Open Room" : "Open"}</span>
+                                    <ArrowUpRight className="w-3 h-3" />
                                   </button>
-
-                                  <div className="flex items-center gap-1.5 shrink-0">
+                                  {ref.shareUrl && (
                                     <button
                                       type="button"
-                                      onClick={() => onOpenMeeting(ref.id)}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-medium transition-colors"
+                                      onClick={() => handleInlineLinkClick(ref.shareUrl!)}
+                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] text-emerald-700 dark:text-emerald-300 transition-colors"
+                                      title="Open public shared note"
                                     >
-                                      <span>{ref.isLiveRoom ? "Open Room" : "Open"}</span>
-                                      <ArrowUpRight className="w-3 h-3" />
+                                      <ExternalLink className="w-3 h-3" />
+                                      <span>Shared</span>
                                     </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handleCopyUrl(refCopyKey, refUrl)}
-                                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[11px] text-zinc-600 dark:text-zinc-300 transition-colors"
-                                      title="Copy meeting link"
-                                    >
-                                      {copiedKey === refCopyKey ? (
-                                        <Check className="w-3 h-3 text-emerald-500" />
-                                      ) : (
-                                        <Copy className="w-3 h-3" />
-                                      )}
-                                    </button>
-                                    {ref.shareUrl && (
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          handleCopyUrl(`${refCopyKey}-pub`, ref.shareUrl)
-                                        }
-                                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-emerald-500/30 bg-emerald-500/10 hover:bg-emerald-500/20 text-[11px] text-emerald-700 dark:text-emerald-300 transition-colors"
-                                        title="Copy public share link"
-                                      >
-                                        {copiedKey === `${refCopyKey}-pub` ? (
-                                          <Check className="w-3 h-3" />
-                                        ) : (
-                                          <ExternalLink className="w-3 h-3" />
-                                        )}
-                                      </button>
-                                    )}
-                                  </div>
+                                  )}
                                 </div>
-                              );
-                            })}
+                              </div>
+                            ))}
                           </div>
                         </div>
                       )}

@@ -710,7 +710,7 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
           PRIMARY_REASONING_MODEL,
           FALLBACK_REASONING_MODELS,
           prompt,
-          "You are Vinxa Live Meeting Intelligence Copilot with full access to all meeting summaries, dates, timestamps, highlights, decisions, tasks, and links. Only state facts explicitly present in the provided meetings.",
+          "You are Vinxa AI with full access to all meeting summaries, dates, timestamps, highlights, decisions, tasks, and links. Only state facts explicitly present in the provided meetings.",
           schema
         );
 

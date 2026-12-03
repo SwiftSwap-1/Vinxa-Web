@@ -4106,7 +4106,7 @@ ${
     { id: "shared", label: "Shared Notes", icon: Share2, badge: sharedMeetings.length },
     {
       id: "ask_meetings",
-      label: "Ask Meetings",
+      label: "Vinxa AI",
       icon: MessageSquare,
       onClick: () => setShowAskMeetingsDrawer(true),
     },
@@ -4305,7 +4305,7 @@ ${
                 className="px-2.5 py-1.5 rounded-md text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <MessageSquare className="w-3.5 h-3.5" />
-                <span>Ask</span>
+                <span>Vinxa AI</span>
               </button>
             </nav>
           </div>
@@ -4368,7 +4368,7 @@ ${
             { id: "history" as WorkspaceView, label: "Meetings", icon: History, onClick: () => navigateToView("history") },
             { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => navigateToView("search") },
             { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => navigateToView("tasks") },
-            { id: "ask", label: "Ask AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
+            { id: "ask", label: "Vinxa AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
             { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => navigateToView("settings") },
           ].map((tab) => {
             const IconComp = tab.icon;
@@ -4489,7 +4489,7 @@ ${
                     className="px-4 py-2.5 border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-300 text-sm font-medium rounded-lg transition-colors flex items-center justify-center gap-2 whitespace-nowrap shrink-0"
                   >
                     <MessageSquare className="w-4 h-4 text-indigo-500" />
-                    <span>Ask Meetings</span>
+                    <span>Vinxa AI</span>
                   </button>
                 </div>
               </section>
