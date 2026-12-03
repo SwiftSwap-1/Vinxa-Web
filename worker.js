@@ -5,8 +5,17 @@
  */
 
 const PRIMARY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
-const PRIMARY_REASONING_MODEL = "gemini-4-hydrogen";
-const FALLBACK_REASONING_MODEL = "gemini-3.1-flash-lite";
+const PRIMARY_REASONING_MODEL = "gemini-2.5-flash";
+const FALLBACK_REASONING_MODELS = [
+  "gemini-2.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+];
+const TRANSCRIBE_MODELS = [
+  PRIMARY_TRANSCRIBE_MODEL,
+  "gemini-2.5-flash",
+  "gemini-2.5-flash-lite",
+];
 const MAX_REQUEST_BYTES = 15 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX = 30;
@@ -200,11 +209,10 @@ export default {
         return jsonResponse({
           status: "ok",
           service: "Vinxa Live Cloudflare Worker",
-          version: "2026-12-03-r2",
+          version: "2026-12-03-r3",
           models: {
-            transcribe: PRIMARY_TRANSCRIBE_MODEL,
-            primaryReasoning: PRIMARY_REASONING_MODEL,
-            fallbackReasoning: FALLBACK_REASONING_MODEL,
+            transcribe: TRANSCRIBE_MODELS,
+            reasoning: [PRIMARY_REASONING_MODEL, ...FALLBACK_REASONING_MODELS],
           },
         });
       }
@@ -239,17 +247,21 @@ export default {
       }
 
       const callGeminiRest = async (
-        primaryModel,
+        modelChainInput,
         fallbackModel,
         contents,
         systemInstruction,
         responseSchema
       ) => {
-        let model = primaryModel;
+        const rawChain = Array.isArray(modelChainInput)
+          ? modelChainInput
+          : [modelChainInput, ...(Array.isArray(fallbackModel) ? fallbackModel : fallbackModel ? [fallbackModel] : [])];
+        const models = Array.from(new Set(rawChain.filter(Boolean)));
         let lastError = "Gemini API error";
         let lastStatus = 502;
 
-        for (let attempt = 0; attempt < 4; attempt++) {
+        for (let idx = 0; idx < models.length; idx++) {
+          const model = models[idx];
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
             apiKey
           )}`;
@@ -280,7 +292,7 @@ export default {
               },
               body: JSON.stringify(payload),
               ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-                ? { signal: AbortSignal.timeout(15000) }
+                ? { signal: AbortSignal.timeout(12000) }
                 : {}),
             };
             res = await fetch(endpoint, fetchInit);
@@ -290,13 +302,7 @@ export default {
               fetchErr?.name === "TimeoutError" || fetchErr?.name === "AbortError"
                 ? `Upstream model ${model} timed out.`
                 : fetchErr?.message || "Failed to reach Gemini API.";
-            if (fallbackModel && model !== fallbackModel) {
-              model = fallbackModel;
-              continue;
-            }
-            if (attempt < 3) {
-              model = primaryModel;
-              await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+            if (idx < models.length - 1) {
               continue;
             }
             const err = new Error(lastError);
@@ -314,22 +320,13 @@ export default {
           const isTransient =
             res.status === 404 ||
             res.status === 429 ||
+            res.status === 500 ||
             res.status === 502 ||
             res.status === 503 ||
             res.status === 504 ||
             res.status === 524;
 
-          if (fallbackModel && model !== fallbackModel && isTransient) {
-            model = fallbackModel;
-            await new Promise((r) => setTimeout(r, 150));
-            continue;
-          }
-          if (attempt < 3 && (res.status === 429 || res.status >= 500)) {
-            if (fallbackModel && model === fallbackModel && attempt === 1) {
-              model = primaryModel;
-            }
-            const delayMs = 350 * (attempt + 1) + Math.floor(Math.random() * 150);
-            await new Promise((r) => setTimeout(r, delayMs));
+          if (idx < models.length - 1 && isTransient) {
             continue;
           }
           const err = new Error(lastError);
@@ -414,7 +411,7 @@ Extract:
 
         const rawText = await callGeminiRest(
           PRIMARY_REASONING_MODEL,
-          FALLBACK_REASONING_MODEL,
+          FALLBACK_REASONING_MODELS,
           prompt,
           "You are Vinxa Live, an expert meeting analyst. Never fabricate facts.",
           schema
@@ -497,8 +494,8 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
         ];
 
         const rawText = await callGeminiRest(
-          PRIMARY_TRANSCRIBE_MODEL,
-          PRIMARY_REASONING_MODEL,
+          TRANSCRIBE_MODELS,
+          null,
           contents,
           null,
           null
@@ -562,7 +559,7 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
 
         const answer = await callGeminiRest(
           PRIMARY_REASONING_MODEL,
-          FALLBACK_REASONING_MODEL,
+          FALLBACK_REASONING_MODELS,
           prompt,
           "You are a grounded meeting analyst. Never invent facts.",
           null
@@ -624,7 +621,7 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
 
         const raw = await callGeminiRest(
           PRIMARY_REASONING_MODEL,
-          FALLBACK_REASONING_MODEL,
+          FALLBACK_REASONING_MODELS,
           prompt,
           "You are a grounded cross-meeting intelligence analyst. Only state facts explicitly present in the provided meetings.",
           schema

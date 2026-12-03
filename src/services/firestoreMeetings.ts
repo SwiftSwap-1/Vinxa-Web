@@ -482,7 +482,8 @@ export async function updateMeetingShareInFirestore(
   meetingId: string,
   shareEnabled: boolean,
   shareToken: string,
-  sharedAt: string
+  sharedAt: string,
+  fallbackMeeting?: MeetingRecord
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meetingId}`;
@@ -493,7 +494,16 @@ export async function updateMeetingShareInFirestore(
       sharedAt,
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === "not-found" && fallbackMeeting) {
+      await saveMeetingToFirestore(uid, {
+        ...fallbackMeeting,
+        shareEnabled,
+        shareToken,
+        sharedAt,
+      });
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }

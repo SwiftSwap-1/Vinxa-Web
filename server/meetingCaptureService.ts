@@ -59,8 +59,12 @@ const httpDiarizationSessions = new Map<
 
 const STT_CHUNK_TIMEOUT_MS = 18000;
 const PRIMARY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
-const PRIMARY_REASONING_MODEL = "gemini-4-hydrogen";
-const FALLBACK_REASONING_MODEL = "gemini-3.1-flash-lite";
+const PRIMARY_REASONING_MODEL = "gemini-2.5-flash";
+const FALLBACK_REASONING_MODEL = [
+  "gemini-2.5-flash-lite",
+  "gemini-3.1-flash-lite",
+  "gemini-4-hydrogen",
+];
 
 function createEmptyIntelligence(): LiveIntelligence {
   return {
@@ -155,28 +159,31 @@ function isModelNotFoundError(err: any): boolean {
 async function withGeminiRetry<T>(
   fn: (modelName: string) => Promise<T>,
   primaryModel: string,
-  fallbackModel?: string,
+  fallbackModel?: string | string[],
   maxRetries = 2
 ): Promise<T> {
-  let activeModel = primaryModel;
+  const fallbacks = Array.isArray(fallbackModel)
+    ? fallbackModel
+    : fallbackModel
+    ? [fallbackModel]
+    : [];
+  const models = Array.from(new Set([primaryModel, ...fallbacks].filter(Boolean)));
+  let modelIdx = 0;
   let lastErr: unknown;
 
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries + models.length; attempt++) {
+    const activeModel = models[modelIdx];
     try {
       return await fn(activeModel);
     } catch (err: any) {
       lastErr = err;
-      if (fallbackModel && activeModel !== fallbackModel && isModelNotFoundError(err)) {
-        activeModel = fallbackModel;
+      if (modelIdx < models.length - 1 && (isModelNotFoundError(err) || isRetryableStatus(err))) {
+        modelIdx += 1;
         continue;
       }
       if (attempt < maxRetries && isRetryableStatus(err)) {
         const delayMs = 350 * Math.pow(2, attempt);
         await new Promise((r) => setTimeout(r, delayMs));
-        continue;
-      }
-      if (fallbackModel && activeModel !== fallbackModel && isRetryableStatus(err)) {
-        activeModel = fallbackModel;
         continue;
       }
       throw err;

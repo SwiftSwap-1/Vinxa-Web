@@ -187,48 +187,59 @@ Follow these strict rules without exception:
     },
   };
 
-  let response;
-  try {
-    response = await ai.models.generateContent({
-      model: "gemini-4-hydrogen",
-      contents: prompt,
-      config: {
-        ...requestConfig,
-        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-      },
-    });
-  } catch (err: any) {
-    const status = err?.status || err?.code;
-    const message = String(err?.message || "");
-    const shouldFallback =
-      status === 404 ||
-      status === 429 ||
-      status === 502 ||
-      status === 503 ||
-      status === 504 ||
-      message.includes("NOT_FOUND") ||
-      message.includes("not found") ||
-      message.includes("UNAVAILABLE") ||
-      message.includes("high demand");
-    if (shouldFallback) {
-      try {
-        response = await ai.models.generateContent({
-          model: "gemini-3.1-flash-lite",
-          contents: prompt,
-          config: requestConfig,
-        });
-      } catch (fallbackErr: any) {
-        const cleanMsg = extractReadableError(fallbackErr);
+  const reasoningModels = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-4-hydrogen",
+  ];
+
+  let response: any;
+  let lastErr: any;
+  for (let i = 0; i < reasoningModels.length; i++) {
+    const model = reasoningModels[i];
+    try {
+      response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config:
+          model === "gemini-4-hydrogen"
+            ? {
+                ...requestConfig,
+                thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+              }
+            : requestConfig,
+      });
+      lastErr = null;
+      break;
+    } catch (err: any) {
+      lastErr = err;
+      const status = err?.status || err?.code;
+      const message = String(err?.message || "");
+      const shouldFallback =
+        status === 404 ||
+        status === 429 ||
+        status === 500 ||
+        status === 502 ||
+        status === 503 ||
+        status === 504 ||
+        message.includes("NOT_FOUND") ||
+        message.includes("not found") ||
+        message.includes("UNAVAILABLE") ||
+        message.includes("high demand");
+      if (!shouldFallback || i === reasoningModels.length - 1) {
+        const cleanMsg = extractReadableError(err);
         const wrapped = new Error(cleanMsg) as Error & { status?: number };
-        wrapped.status = fallbackErr?.status || 503;
+        wrapped.status = err?.status || 503;
         throw wrapped;
       }
-    } else {
-      const cleanMsg = extractReadableError(err);
-      const wrapped = new Error(cleanMsg) as Error & { status?: number };
-      wrapped.status = err?.status || 500;
-      throw wrapped;
     }
+  }
+  if (!response && lastErr) {
+    const cleanMsg = extractReadableError(lastErr);
+    const wrapped = new Error(cleanMsg) as Error & { status?: number };
+    wrapped.status = lastErr?.status || 503;
+    throw wrapped;
   }
 
   const rawText = (response.text || "{}").trim();

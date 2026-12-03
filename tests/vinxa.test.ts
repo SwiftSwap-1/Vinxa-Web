@@ -669,28 +669,28 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
     );
     assert.equal(sumRes.status, 200);
     assert.ok(calledModels.includes("gemini-3.5-transcribe"));
-    assert.ok(calledModels.includes("gemini-4-hydrogen"));
+    assert.ok(calledModels.includes("gemini-2.5-flash"));
     assert.ok(!calledModels.some((m) => m.includes("1.5")));
   } finally {
     globalThis.fetch = realFetch;
   }
 });
 
-test("Worker failover & client 405 static-host fallback: fails over to gemini-3.1-flash-lite on 503 and recovers from HTTP 405", async () => {
+test("Worker failover & client 405 static-host fallback: fails over to gemini-2.5-flash-lite on 503 and recovers from HTTP 405", async () => {
   const realFetch = globalThis.fetch;
   const workerCalls: string[] = [];
 
   globalThis.fetch = (async (input: RequestInfo | URL) => {
     const url = String(input);
-    if (url.includes("/models/gemini-4-hydrogen:generateContent")) {
-      workerCalls.push("gemini-4-hydrogen");
+    if (url.includes("/models/gemini-2.5-flash:generateContent")) {
+      workerCalls.push("gemini-2.5-flash");
       return new Response(
         JSON.stringify({ error: { message: "This model is currently experiencing high demand." } }),
         { status: 503 }
       );
     }
-    if (url.includes("/models/gemini-3.1-flash-lite:generateContent")) {
-      workerCalls.push("gemini-3.1-flash-lite");
+    if (url.includes("/models/gemini-2.5-flash-lite:generateContent")) {
+      workerCalls.push("gemini-2.5-flash-lite");
       return new Response(
         JSON.stringify({
           candidates: [{ content: { parts: [{ text: "Fallback answer from flash-lite." }] } }],
@@ -720,7 +720,7 @@ test("Worker failover & client 405 static-host fallback: fails over to gemini-3.
     assert.equal(qaRes.status, 200);
     const qaJson = (await qaRes.json()) as any;
     assert.equal(qaJson.answer, "Fallback answer from flash-lite.");
-    assert.deepEqual(workerCalls, ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]);
+    assert.deepEqual(workerCalls, ["gemini-2.5-flash", "gemini-2.5-flash-lite"]);
 
     const clientData = await postGeminiApi<{ answer: string }>(
       "/api/gemini/qa",

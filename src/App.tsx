@@ -2225,7 +2225,8 @@ ${
             updated.id,
             true,
             res.token,
-            res.sharedAt
+            res.sharedAt,
+            snapshotSource
           );
           await publishSharedMeetingSnapshot(
             currentUser.uid,
@@ -2239,7 +2240,8 @@ ${
             updated.id,
             true,
             res.token,
-            res.sharedAt
+            res.sharedAt,
+            snapshotSource
           ).catch(() => {});
           await publishSharedMeetingSnapshot(
             currentUser.uid,

@@ -375,28 +375,36 @@ ${transcriptText}
 
 User Question: ${question.trim()}`;
 
-      let response;
-      try {
-        response = await ai.models.generateContent({
-          model: "gemini-4-hydrogen",
-          contents: prompt,
-          config: {
-            systemInstruction:
-              "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
-          },
-        });
-      } catch (err: any) {
-        if (err?.status === 404 || err?.status === 429 || err?.status === 503) {
+      const qaModels = [
+        "gemini-2.5-flash",
+        "gemini-2.5-flash-lite",
+        "gemini-3.1-flash-lite",
+        "gemini-4-hydrogen",
+      ];
+      let response: any;
+      for (let i = 0; i < qaModels.length; i++) {
+        try {
           response = await ai.models.generateContent({
-            model: "gemini-3.1-flash-lite",
+            model: qaModels[i],
             contents: prompt,
             config: {
               systemInstruction:
                 "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
             },
           });
-        } else {
-          throw err;
+          break;
+        } catch (err: any) {
+          const isLast = i === qaModels.length - 1;
+          const retryable =
+            err?.status === 404 ||
+            err?.status === 429 ||
+            err?.status === 500 ||
+            err?.status === 502 ||
+            err?.status === 503 ||
+            err?.status === 504;
+          if (isLast || !retryable) {
+            throw err;
+          }
         }
       }
 

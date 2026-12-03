@@ -1,4 +1,4 @@
-import { auth } from "../lib/firebase";
+import { auth, db } from "../lib/firebase";
 import { fetchSharedMeetingFromFirestore } from "./firestoreMeetings";
 import {
   isStaticBackendHost,
@@ -217,6 +217,27 @@ export async function enableMeetingShareApi(
     };
   };
 
+  // Database-first when Firestore is configured: never block on /api/* HTTP 405
+  if (db && auth?.currentUser) {
+    const result = buildClientShareResult();
+    if (!isStaticBackendHost()) {
+      void getFirebaseAuthHeaders()
+        .then((headers) =>
+          fetch(`/api/meetings/${encodeURIComponent(meeting.id)}/share`, {
+            method: "POST",
+            headers,
+            body: JSON.stringify({ meeting: result.meeting }),
+          }).then((res) => {
+            if (res.status === 405 || res.status === 404) {
+              markStaticBackendHost();
+            }
+          })
+        )
+        .catch(() => {});
+    }
+    return result;
+  }
+
   if (isStaticBackendHost()) {
     return buildClientShareResult();
   }
@@ -275,6 +296,26 @@ export async function revokeMeetingShareApi(
       sharedAt: "",
     } as MeetingRecord,
   });
+
+  // Database-first when Firestore is configured: never block on /api/* HTTP 405
+  if (db && auth?.currentUser) {
+    const result = buildClientRevokeResult();
+    if (!isStaticBackendHost()) {
+      void getFirebaseAuthHeaders()
+        .then((headers) =>
+          fetch(`/api/meetings/${encodeURIComponent(meetingId)}/share`, {
+            method: "DELETE",
+            headers,
+          }).then((res) => {
+            if (res.status === 405 || res.status === 404) {
+              markStaticBackendHost();
+            }
+          })
+        )
+        .catch(() => {});
+    }
+    return result;
+  }
 
   if (isStaticBackendHost()) {
     return buildClientRevokeResult();
