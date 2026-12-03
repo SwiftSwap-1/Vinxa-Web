@@ -1,0 +1,13 @@
+# Dependencies & build output
+node_modules/
+dist/
+
+# Environment files containing credentials or local config
+.env
+.env.local
+.env.*.local
+
+# Local runtime storage & caches
+.data/
+.vite/
+*.log

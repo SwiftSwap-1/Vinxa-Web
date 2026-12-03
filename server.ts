@@ -46,8 +46,50 @@ async function requireAuth(
   return next();
 }
 
+interface RateBucket {
+  count: number;
+  resetAtMs: number;
+}
+
+function createRateLimiter(options: {
+  windowMs: number;
+  max: number;
+  message: string;
+}) {
+  const buckets = new Map<string, RateBucket>();
+  return (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const key =
+      req.authUser?.uid ||
+      (req.headers["x-forwarded-for"] as string)?.split(",")[0]?.trim() ||
+      req.ip ||
+      "anonymous";
+    const now = Date.now();
+    const existing = buckets.get(key);
+
+    if (!existing || existing.resetAtMs <= now) {
+      buckets.set(key, { count: 1, resetAtMs: now + options.windowMs });
+      if (buckets.size > 2000) {
+        for (const [k, v] of buckets.entries()) {
+          if (v.resetAtMs <= now) buckets.delete(k);
+        }
+      }
+      return next();
+    }
+
+    if (existing.count >= options.max) {
+      const retryAfterSec = Math.max(1, Math.ceil((existing.resetAtMs - now) / 1000));
+      res.setHeader("Retry-After", String(retryAfterSec));
+      return res.status(429).json({ error: options.message });
+    }
+
+    existing.count += 1;
+    return next();
+  };
+}
+
 async function startServer() {
   const app = express();
+  app.set("trust proxy", 1);
   const httpServer = http.createServer(app);
   const wss = new WebSocketServer({
     server: httpServer,
@@ -55,7 +97,37 @@ async function startServer() {
   });
   attachMeetingCaptureWebSocket(wss);
 
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
+    res.setHeader(
+      "Permissions-Policy",
+      "microphone=(self), display-capture=(self), camera=(), geolocation=()"
+    );
+    next();
+  });
+
   app.use(express.json({ limit: "15mb" }));
+
+  const meetingsRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    max: 120,
+    message: "Too many meeting requests. Please wait a moment and try again.",
+  });
+
+  const aiRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    max: 30,
+    message: "AI request rate limit reached. Please wait a minute before trying again.",
+  });
+
+  const sharedRateLimit = createRateLimiter({
+    windowMs: 60_000,
+    max: 60,
+    message: "Too many shared link requests. Please try again shortly.",
+  });
+
+  app.use("/api/meetings", meetingsRateLimit);
 
   // --- Authenticated Meeting Archive, Search, Sharing & Deletion APIs ---
 
@@ -128,7 +200,7 @@ async function startServer() {
   });
 
   // --- Public Read-Only Shared Meeting Endpoint ---
-  app.get("/api/shared/:token", (req, res) => {
+  app.get("/api/shared/:token", sharedRateLimit, (req, res) => {
     const meeting = getSharedMeetingByToken(req.params.token);
     if (!meeting) {
       return res.status(404).json({
@@ -139,9 +211,9 @@ async function startServer() {
     return res.json({ meeting });
   });
 
-  // --- Gemini Meeting Intelligence Endpoints (No Mock Fallbacks) ---
+  // --- Authenticated Gemini Meeting Intelligence Endpoints (No Mock Fallbacks) ---
 
-  app.post("/api/gemini/summarize", async (req, res) => {
+  app.post("/api/gemini/summarize", requireAuth, aiRateLimit, async (req, res) => {
     try {
       const { title, transcript, participants } = req.body;
       if (!transcript || !Array.isArray(transcript) || transcript.length === 0) {
@@ -162,7 +234,7 @@ async function startServer() {
     }
   });
 
-  app.post("/api/gemini/qa", async (req, res) => {
+  app.post("/api/gemini/qa", requireAuth, aiRateLimit, async (req, res) => {
     try {
       const ai = getServerGenAIClient();
       const { question, transcript, summary } = req.body;
@@ -207,7 +279,7 @@ User Question: ${question.trim()}`;
     }
   });
 
-  app.post("/api/gemini/transcribe", async (req, res) => {
+  app.post("/api/gemini/transcribe", requireAuth, aiRateLimit, async (req, res) => {
     try {
       const ai = getServerGenAIClient();
       const { audioBase64, mimeType } = req.body;
@@ -253,7 +325,7 @@ User Question: ${question.trim()}`;
     }
   });
 
-  app.post("/api/gemini/ask-meetings", async (req, res) => {
+  app.post("/api/gemini/ask-meetings", requireAuth, aiRateLimit, async (req, res) => {
     try {
       const { question, meetings, history } = req.body;
       const result = await askAcrossMeetings(

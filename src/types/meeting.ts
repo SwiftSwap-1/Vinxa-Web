@@ -91,6 +91,12 @@ export interface MeetingRecord {
   shareEnabled?: boolean;
   shareToken?: string;
   sharedAt?: string;
+  recordingPath?: string;
+  recordingMimeType?: string;
+  recordingSizeBytes?: number;
+  transcriptInSubcollection?: boolean;
+  transcriptSegmentCount?: number;
+  searchKeywords?: string[];
   createdAtMs?: number;
 }
 
@@ -172,6 +178,7 @@ export type ClientWsMessage =
       sessionId: string;
       title: string;
       source: CaptureSource;
+      authToken?: string;
     }
   | {
       type: "session:ping";
@@ -186,6 +193,7 @@ export type ClientWsMessage =
       transcript: TranscriptItem[];
       speakers: string[];
       lastSeq: number;
+      authToken?: string;
     }
   | {
       type: "audio:chunk";

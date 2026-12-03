@@ -1,3 +1,5 @@
+import { getFirebaseAuthHeaders } from "./meetingsApi";
+
 export interface SavedMeeting {
   id: string;
   title: string;
@@ -43,9 +45,10 @@ export async function askAcrossMeetingsClient(
   meetings: SavedMeeting[],
   history: AskMeetingsTurn[] = []
 ): Promise<AskAcrossMeetingsResponse> {
+  const headers = await getFirebaseAuthHeaders();
   const res = await fetch("/api/gemini/ask-meetings", {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify({ question, meetings, history }),
   });
 

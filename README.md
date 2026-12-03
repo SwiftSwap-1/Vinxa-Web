@@ -35,12 +35,16 @@
    ```
 2. Configure environment variables in `.env` (see `.env.example`):
    - `GEMINI_API_KEY` (required on the server for speech-to-text transcription, summaries, and meeting Q&A)
-3. Start the development server:
+   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
+   - `FIREBASE_WEB_API_KEY` (server-side token verification key matching your Firebase Web API key)
+3. Deploy Firestore rules, composite indexes, and Storage rules (`firestore.rules`, `firestore.indexes.json`, `storage.rules`) to your Firebase project.
+4. Start the development server:
    ```bash
    npm run dev
    ```
-4. Build for production:
+5. Build for production:
    ```bash
    npm run build
    npm start
    ```
+

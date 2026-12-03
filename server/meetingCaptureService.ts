@@ -8,9 +8,11 @@ import type {
   ServerWsMessage,
   TranscriptItem,
 } from "../src/types/meeting";
+import { getFirebaseAuthApiKey, verifyFirebaseBearerToken } from "./meetingsStore";
 
 interface CaptureSessionState {
   sessionId: string;
+  ownerId?: string;
   title: string;
   source: CaptureSource;
   transcript: TranscriptItem[];
@@ -574,7 +576,54 @@ function maybeTriggerIntelligence(session: CaptureSessionState, ws: WebSocket) {
 }
 
 export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
-  wss.on("connection", (ws) => {
+  wss.on("connection", async (ws, req) => {
+    let authenticatedUid: string | null = null;
+    const authRequired = Boolean(getFirebaseAuthApiKey());
+
+    try {
+      const reqUrl = new URL(req.url || "/", "http://localhost");
+      const queryToken = reqUrl.searchParams.get("token");
+      if (queryToken) {
+        const identity = await verifyFirebaseBearerToken(`Bearer ${queryToken}`);
+        if (identity) {
+          authenticatedUid = identity.uid;
+        }
+      }
+    } catch {
+      // Ignore malformed query string
+    }
+
+    const ensureAuthorizedForSession = async (
+      authToken?: string,
+      session?: CaptureSessionState
+    ): Promise<boolean> => {
+      if (!authenticatedUid && authToken) {
+        const identity = await verifyFirebaseBearerToken(`Bearer ${authToken}`);
+        if (identity) {
+          authenticatedUid = identity.uid;
+        }
+      }
+      if (authRequired && !authenticatedUid) {
+        sendWs(ws, {
+          type: "error",
+          code: "AUTH_REQUIRED",
+          message: "Authentication required for live capture.",
+          recoverable: false,
+        });
+        return false;
+      }
+      if (session?.ownerId && authenticatedUid && session.ownerId !== authenticatedUid) {
+        sendWs(ws, {
+          type: "error",
+          code: "FORBIDDEN",
+          message: "You do not have permission to access this capture session.",
+          recoverable: false,
+        });
+        return false;
+      }
+      return true;
+    };
+
     ws.on("message", async (rawData) => {
       let msg: ClientWsMessage;
       try {
@@ -598,7 +647,12 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
       }
 
       if (msg.type === "session:start") {
+        const existing = sessions.get(msg.sessionId);
+        if (!(await ensureAuthorizedForSession(msg.authToken, existing))) return;
         const session = getOrCreateSession(msg.sessionId, msg.title, msg.source);
+        if (authenticatedUid && !session.ownerId) {
+          session.ownerId = authenticatedUid;
+        }
         session.title = msg.title || session.title;
         session.source = msg.source;
         session.stopped = false;
@@ -623,7 +677,12 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
       }
 
       if (msg.type === "session:sync") {
+        const existing = sessions.get(msg.sessionId);
+        if (!(await ensureAuthorizedForSession(msg.authToken, existing))) return;
         const session = getOrCreateSession(msg.sessionId, msg.title, msg.source);
+        if (authenticatedUid && !session.ownerId) {
+          session.ownerId = authenticatedUid;
+        }
         session.title = msg.title || session.title;
         if (
           session.transcript.length === 0 &&
@@ -641,6 +700,16 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           transcript: session.transcript,
           speakers: session.speakers,
           intelligence: session.intelligence,
+        });
+        return;
+      }
+
+      if (authRequired && !authenticatedUid) {
+        sendWs(ws, {
+          type: "error",
+          code: "AUTH_REQUIRED",
+          message: "Authentication required for live capture.",
+          recoverable: false,
         });
         return;
       }

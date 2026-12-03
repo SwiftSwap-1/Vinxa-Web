@@ -1,8 +1,9 @@
-import { auth } from "../firebase";
+import { auth } from "../lib/firebase";
+import { fetchSharedMeetingFromFirestore } from "./firestoreMeetings";
 import type { MeetingRecord, SearchResultItem } from "../types/meeting";
 
-async function authHeaders(): Promise<Record<string, string>> {
-  const user = auth.currentUser;
+export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> {
+  const user = auth?.currentUser;
   if (!user) {
     throw new Error("Sign in required.");
   }
@@ -14,9 +15,9 @@ async function authHeaders(): Promise<Record<string, string>> {
 }
 
 export async function syncMeetingsToServer(meetings: MeetingRecord[]): Promise<void> {
-  if (!auth.currentUser || meetings.length === 0) return;
+  if (!auth?.currentUser || meetings.length === 0) return;
   try {
-    const headers = await authHeaders();
+    const headers = await getFirebaseAuthHeaders();
     await fetch("/api/meetings/sync", {
       method: "POST",
       headers,
@@ -31,7 +32,7 @@ export async function searchMeetingsApi(
   query: string,
   sentiment = "All"
 ): Promise<SearchResultItem[]> {
-  const headers = await authHeaders();
+  const headers = await getFirebaseAuthHeaders();
   const params = new URLSearchParams({
     q: query,
     sentiment,
@@ -48,7 +49,7 @@ export async function searchMeetingsApi(
 }
 
 export async function listSharedMeetingsApi(): Promise<MeetingRecord[]> {
-  const headers = await authHeaders();
+  const headers = await getFirebaseAuthHeaders();
   const res = await fetch("/api/meetings/shared", {
     method: "GET",
     headers,
@@ -63,7 +64,7 @@ export async function listSharedMeetingsApi(): Promise<MeetingRecord[]> {
 export async function enableMeetingShareApi(
   meeting: MeetingRecord
 ): Promise<{ token: string; sharedAt: string; meeting: MeetingRecord }> {
-  const headers = await authHeaders();
+  const headers = await getFirebaseAuthHeaders();
   const res = await fetch(`/api/meetings/${encodeURIComponent(meeting.id)}/share`, {
     method: "POST",
     headers,
@@ -79,7 +80,7 @@ export async function enableMeetingShareApi(
 export async function revokeMeetingShareApi(
   meetingId: string
 ): Promise<{ meeting: MeetingRecord }> {
-  const headers = await authHeaders();
+  const headers = await getFirebaseAuthHeaders();
   const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}/share`, {
     method: "DELETE",
     headers,
@@ -92,8 +93,8 @@ export async function revokeMeetingShareApi(
 }
 
 export async function deleteMeetingServerApi(meetingId: string): Promise<void> {
-  if (!auth.currentUser) return;
-  const headers = await authHeaders();
+  if (!auth?.currentUser) return;
+  const headers = await getFirebaseAuthHeaders();
   await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
     method: "DELETE",
     headers,
@@ -101,8 +102,8 @@ export async function deleteMeetingServerApi(meetingId: string): Promise<void> {
 }
 
 export async function deleteAllMeetingsServerApi(): Promise<void> {
-  if (!auth.currentUser) return;
-  const headers = await authHeaders();
+  if (!auth?.currentUser) return;
+  const headers = await getFirebaseAuthHeaders();
   await fetch("/api/meetings", {
     method: "DELETE",
     headers,
@@ -112,6 +113,11 @@ export async function deleteAllMeetingsServerApi(): Promise<void> {
 export async function fetchSharedMeetingByTokenApi(
   token: string
 ): Promise<MeetingRecord> {
+  const fsMeeting = await fetchSharedMeetingFromFirestore(token);
+  if (fsMeeting) {
+    return fsMeeting;
+  }
+
   const res = await fetch(`/api/shared/${encodeURIComponent(token)}`);
   const data = await res.json();
   if (!res.ok || !data?.meeting) {

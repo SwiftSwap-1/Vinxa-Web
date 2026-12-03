@@ -45,6 +45,7 @@ import {
   createUserWithEmailAndPassword,
   signInWithPopup,
   signOut,
+  sendPasswordResetEmail,
   updateProfile,
   updatePassword,
   EmailAuthProvider,
@@ -52,13 +53,12 @@ import {
 } from "firebase/auth";
 import {
   collection,
-  doc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
+  limit,
+  orderBy,
   query,
-  where,
   onSnapshot,
+  type DocumentData,
+  type QueryDocumentSnapshot,
 } from "firebase/firestore";
 import { logEvent } from "firebase/analytics";
 import {
@@ -66,9 +66,11 @@ import {
   db,
   googleProvider,
   getFirebaseAnalytics,
+  isFirebaseConfigured,
+  firebaseInitError,
   OperationType,
   handleFirestoreError,
-} from "./firebase";
+} from "./lib/firebase";
 import { SpeakerPill } from "./components/SpeakerPill";
 import { SummarySkeleton } from "./components/SummarySkeleton";
 import { BrandMark } from "./components/BrandMark";
@@ -91,16 +93,33 @@ import {
   type AcquiredCaptureStream,
   type AudioInputDeviceOption,
   type MicPermissionState,
+  type RecordedAudioResult,
   type WsConnectionState,
 } from "./services/meetingCaptureClient";
 import {
   deleteAllMeetingsServerApi,
   deleteMeetingServerApi,
   enableMeetingShareApi,
+  getFirebaseAuthHeaders,
   revokeMeetingShareApi,
   searchMeetingsApi,
   syncMeetingsToServer,
 } from "./services/meetingsApi";
+import {
+  deleteMeetingFromFirestore,
+  fetchMeetingsPageFromFirestore,
+  getMeetingRecordingDownloadUrl,
+  loadFullMeetingTranscript,
+  mapFirestoreDocToMeeting,
+  publishSharedMeetingSnapshot,
+  revokeSharedMeetingSnapshot,
+  saveMeetingToFirestore,
+  syncUserProfileToFirestore,
+  updateMeetingActionItemsInFirestore,
+  updateMeetingShareInFirestore,
+  updateMeetingTranscriptAndSpeakersInFirestore,
+  uploadMeetingRecordingToStorage,
+} from "./services/firestoreMeetings";
 import type {
   CaptureSource,
   InterimTranscriptState,
@@ -206,7 +225,7 @@ function VinxaApp() {
   const [authReady, setAuthReady] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
 
-  const [authMode, setAuthMode] = useState<"login" | "signup">("login");
+  const [authMode, setAuthMode] = useState<"login" | "signup" | "reset">("login");
   const [showAuthPortal, setShowAuthPortal] = useState(false);
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -214,6 +233,8 @@ function VinxaApp() {
   const [signupEmail, setSignupEmail] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
   const [signupConfirm, setSignupConfirm] = useState("");
+  const [resetEmail, setResetEmail] = useState("");
+  const [resetSuccess, setResetSuccess] = useState("");
   const [authError, setAuthError] = useState("");
 
   // Workspace Preferences & Settings state
@@ -276,10 +297,24 @@ function VinxaApp() {
   // Navigation & Meeting Archive State
   const [currentView, setCurrentView] = useState<WorkspaceView>("dashboard");
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
+  const [meetingsLoading, setMeetingsLoading] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [taskFilter, setTaskFilter] = useState<"all" | "open" | "completed">("all");
+
+  // Paginated Meeting History State (cursor-based Firestore pagination)
+  const [historyPages, setHistoryPages] = useState<MeetingRecord[]>([]);
+  const [historyCursor, setHistoryCursor] =
+    useState<QueryDocumentSnapshot<DocumentData> | null>(null);
+  const [historyHasMore, setHistoryHasMore] = useState(false);
+  const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+
+  // Authenticated Storage Recording Playback State
+  const [recordingAudioUrl, setRecordingAudioUrl] = useState<string>("");
+  const [recordingAudioLoading, setRecordingAudioLoading] = useState(false);
+  const [recordingAudioError, setRecordingAudioError] = useState("");
 
   // Search Page State (server-backed)
   const [dedicatedSearchQuery, setDedicatedSearchQuery] = useState("");
@@ -411,6 +446,12 @@ function VinxaApp() {
   }, [currentView]);
 
   useEffect(() => {
+    if (!auth || !isFirebaseConfigured) {
+      setCurrentUser(null);
+      setAuthReady(true);
+      return;
+    }
+
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
         const displayUsername =
@@ -428,19 +469,14 @@ function VinxaApp() {
         setUpdateUsername(account.username);
 
         try {
-          await setDoc(
-            doc(db, "users", fbUser.uid),
-            {
-              uid: fbUser.uid,
-              username: displayUsername,
-              email: fbUser.email || "",
-              updatedAt: new Date().toISOString(),
-            },
-            { merge: true }
-          );
+          await syncUserProfileToFirestore(fbUser, {
+            username: displayUsername,
+            autoSummarize,
+            defaultCaptureSource,
+          });
           setSyncNotice("");
         } catch (error) {
-          console.warn("Unable to sync profile:", error);
+          console.warn("Unable to sync user profile:", error);
         }
       } else {
         setCurrentUser(null);
@@ -451,62 +487,49 @@ function VinxaApp() {
   }, []);
 
   useEffect(() => {
-    if (!authReady || !currentUser) {
+    if (!authReady || !currentUser || !db) {
       setMeetings([]);
+      setMeetingsLoading(false);
       return;
     }
 
+    setMeetingsLoading(true);
     const meetingsQuery = query(
-      collection(db, "meetings"),
-      where("ownerId", "==", currentUser.uid)
+      collection(db, "users", currentUser.uid, "meetings"),
+      orderBy("createdAtMs", "desc"),
+      limit(100)
     );
 
     const unsubscribe = onSnapshot(
       meetingsQuery,
       (snapshot) => {
-        const docs: MeetingRecord[] = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            id: d.id,
-            title: data.title || "Untitled Meeting",
-            date: data.date || "",
-            duration: data.duration || "00:00",
-            participants: Array.isArray(data.participants) ? data.participants : [],
-            transcript: Array.isArray(data.transcript) ? data.transcript : [],
-            summary: data.summary || "",
-            keyTopics: Array.isArray(data.keyTopics) ? data.keyTopics : [],
-            decisions: Array.isArray(data.decisions) ? data.decisions : [],
-            actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
-            sentiment: data.sentiment || "Productive",
-            captureSource: data.captureSource,
-            keyPoints: Array.isArray(data.keyPoints) ? data.keyPoints : [],
-            unresolvedQuestions: Array.isArray(data.unresolvedQuestions)
-              ? data.unresolvedQuestions
-              : [],
-            uncertainties: Array.isArray(data.uncertainties) ? data.uncertainties : [],
-            status: data.status || "completed",
-            shareEnabled: Boolean(data.shareEnabled),
-            shareToken: data.shareToken || undefined,
-            sharedAt: data.sharedAt || undefined,
-            createdAtMs: typeof data.createdAtMs === "number" ? data.createdAtMs : 0,
-          };
-        });
-        docs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+        const docs: MeetingRecord[] = snapshot.docs.map((d) =>
+          mapFirestoreDocToMeeting(d.id, d.data())
+        );
         setMeetings(docs);
+        setMeetingsLoading(false);
         setSelectedMeeting((prev) => {
           if (!prev) return null;
           const updated = docs.find((m) => m.id === prev.id);
-          return updated || prev;
+          if (!updated) return prev;
+          return prev.transcript.length > updated.transcript.length && updated.transcriptInSubcollection
+            ? { ...updated, transcript: prev.transcript }
+            : updated;
         });
         setSyncNotice("");
         syncMeetingsToServer(docs);
       },
       (error) => {
+        setMeetingsLoading(false);
         try {
-          handleFirestoreError(error, OperationType.LIST, "meetings");
+          handleFirestoreError(
+            error,
+            OperationType.LIST,
+            `users/${currentUser.uid}/meetings`
+          );
         } catch {
           setSyncNotice(
-            "Cloud sync is currently restricted for this account. Session changes remain active locally."
+            "Unable to load cloud meetings right now. Check your Firestore rules or connection."
           );
         }
       }
@@ -514,6 +537,95 @@ function VinxaApp() {
 
     return () => unsubscribe();
   }, [authReady, currentUser]);
+
+  // Paginated Firestore fetch when Meetings Archive opens
+  useEffect(() => {
+    if (currentView !== "history" || !currentUser || !db) return;
+    let active = true;
+    setHistoryLoading(true);
+    setHistoryError("");
+    fetchMeetingsPageFromFirestore(currentUser.uid, null, 10)
+      .then((res) => {
+        if (!active) return;
+        setHistoryPages(res.meetings);
+        setHistoryCursor(res.lastDoc);
+        setHistoryHasMore(res.hasMore);
+      })
+      .catch(() => {
+        if (active) {
+          setHistoryError("Could not load paginated meeting history from Firestore.");
+          setHistoryPages(meetings);
+          setHistoryHasMore(false);
+        }
+      })
+      .finally(() => {
+        if (active) setHistoryLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentView, currentUser, meetings.length]);
+
+  const handleLoadMoreHistory = async () => {
+    if (!currentUser || !historyCursor || historyLoading) return;
+    setHistoryLoading(true);
+    setHistoryError("");
+    try {
+      const res = await fetchMeetingsPageFromFirestore(
+        currentUser.uid,
+        historyCursor,
+        10
+      );
+      setHistoryPages((prev) => {
+        const seen = new Set(prev.map((m) => m.id));
+        const next = res.meetings.filter((m) => !seen.has(m.id));
+        return [...prev, ...next];
+      });
+      setHistoryCursor(res.lastDoc);
+      setHistoryHasMore(res.hasMore);
+    } catch {
+      setHistoryError("Unable to load additional meetings.");
+    } finally {
+      setHistoryLoading(false);
+    }
+  };
+
+  const openMeetingReview = async (meeting: MeetingRecord) => {
+    setSelectedMeeting(meeting);
+    setRecordingAudioUrl("");
+    setRecordingAudioError("");
+    setQaAnswer("");
+    setReviewTranscriptView("chronological");
+    setReviewSpeakerFilter("All");
+    setReviewOnlyHighlighted(false);
+    setCurrentView("review");
+
+    if (currentUser && meeting.transcriptInSubcollection) {
+      try {
+        const fullTranscript = await loadFullMeetingTranscript(currentUser.uid, meeting);
+        setSelectedMeeting((prev) =>
+          prev && prev.id === meeting.id ? { ...prev, transcript: fullTranscript } : prev
+        );
+      } catch {
+        // Keep inline preview if subcollection fetch fails
+      }
+    }
+  };
+
+  const handleLoadRecordingAudio = async (recordingPath: string) => {
+    setRecordingAudioLoading(true);
+    setRecordingAudioError("");
+    try {
+      const url = await getMeetingRecordingDownloadUrl(recordingPath);
+      setRecordingAudioUrl(url);
+    } catch (err: any) {
+      setRecordingAudioError(
+        err?.message || "Unable to load private audio recording from Firebase Storage."
+      );
+    } finally {
+      setRecordingAudioLoading(false);
+    }
+  };
 
   // Trigger backend keyword search when viewing Search tab
   useEffect(() => {
@@ -601,8 +713,20 @@ function VinxaApp() {
     if (code === "auth/invalid-email") {
       return "Please enter a valid email address.";
     }
+    if (code === "auth/too-many-requests") {
+      return "Too many attempts. Please wait a moment and try again.";
+    }
+    if (code === "auth/network-request-failed") {
+      return "Network error while contacting authentication service.";
+    }
+    if (code === "auth/popup-blocked") {
+      return "Sign-in popup was blocked by your browser. Please allow popups and try again.";
+    }
+    if (code === "auth/requires-recent-login") {
+      return "Please sign out and sign back in before changing your password.";
+    }
     if (code === "auth/operation-not-allowed") {
-      return "This sign-in method is currently unavailable. Please try Google Sign-In.";
+      return "This sign-in method is currently unavailable. Please enable it in Firebase Authentication settings.";
     }
     if (code === "auth/popup-closed-by-user") {
       return "Sign-in popup was closed before completing.";
@@ -613,6 +737,12 @@ function VinxaApp() {
   const handleSignup = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+    setResetSuccess("");
+
+    if (!auth || !isFirebaseConfigured) {
+      setAuthError(firebaseInitError || "Firebase Authentication is not configured.");
+      return;
+    }
 
     if (!signupUsername.trim()) {
       setAuthError("Please enter your full name.");
@@ -659,6 +789,12 @@ function VinxaApp() {
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
     setAuthError("");
+    setResetSuccess("");
+
+    if (!auth || !isFirebaseConfigured) {
+      setAuthError(firebaseInitError || "Firebase Authentication is not configured.");
+      return;
+    }
 
     if (!loginEmail.trim() || !loginEmail.includes("@")) {
       setAuthError("Please enter a valid email address.");
@@ -683,8 +819,42 @@ function VinxaApp() {
     }
   };
 
+  const handlePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError("");
+    setResetSuccess("");
+
+    if (!auth || !isFirebaseConfigured) {
+      setAuthError(firebaseInitError || "Firebase Authentication is not configured.");
+      return;
+    }
+
+    const email = resetEmail.trim();
+    if (!email || !email.includes("@")) {
+      setAuthError("Please enter a valid email address.");
+      return;
+    }
+
+    setAuthBusy(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      setResetSuccess(
+        `Password reset email sent to ${email}. Check your inbox and spam folder.`
+      );
+    } catch (err: any) {
+      setAuthError(formatAuthError(err));
+    } finally {
+      setAuthBusy(false);
+    }
+  };
+
   const handleGoogleSignIn = async () => {
     setAuthError("");
+    setResetSuccess("");
+    if (!auth || !googleProvider || !isFirebaseConfigured) {
+      setAuthError(firebaseInitError || "Firebase Authentication is not configured.");
+      return;
+    }
     setAuthBusy(true);
     try {
       await signInWithPopup(auth, googleProvider);
@@ -704,7 +874,7 @@ function VinxaApp() {
     setSettingsError("");
     setSettingsSuccess("");
 
-    if (!currentUser || !auth.currentUser) return;
+    if (!currentUser || !auth?.currentUser) return;
     if (!updateUsername.trim()) {
       setSettingsError("Display name cannot be empty.");
       return;
@@ -733,22 +903,13 @@ function VinxaApp() {
       await updateProfile(auth.currentUser, { displayName: updateUsername.trim() });
 
       try {
-        await setDoc(
-          doc(db, "users", currentUser.uid),
-          {
-            uid: currentUser.uid,
-            username: updateUsername.trim(),
-            email: currentUser.email,
-            updatedAt: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-      } catch (fsErr) {
-        try {
-          handleFirestoreError(fsErr, OperationType.WRITE, `users/${currentUser.uid}`);
-        } catch {
-          // Handled gracefully
-        }
+        await syncUserProfileToFirestore(auth.currentUser, {
+          username: updateUsername.trim(),
+          autoSummarize,
+          defaultCaptureSource,
+        });
+      } catch {
+        setSyncNotice("Profile updated in authentication, but Firestore profile sync failed.");
       }
 
       setCurrentUser({
@@ -774,10 +935,17 @@ function VinxaApp() {
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setRecordingState("idle");
     recordingStateRef.current = "idle";
-    await signOut(auth);
+    if (auth) {
+      await signOut(auth).catch(() => {});
+    }
     setCurrentUser(null);
     setMeetings([]);
+    setHistoryPages([]);
+    setHistoryCursor(null);
+    setHistoryHasMore(false);
     setSelectedMeeting(null);
+    setRecordingAudioUrl("");
+    setRecordingAudioError("");
     setShowAuthPortal(false);
     setCurrentView("dashboard");
   };
@@ -965,6 +1133,8 @@ function VinxaApp() {
 
     const socket = new MeetingCaptureSocket({
       sessionId,
+      getAuthToken: async () =>
+        auth?.currentUser ? auth.currentUser.getIdToken() : undefined,
       getSyncPayload: () => ({
         title: meetingTitleRef.current,
         source: captureSourceRef.current,
@@ -1115,12 +1285,17 @@ function VinxaApp() {
     setSelectedMeeting(updatedMeeting);
     setMeetings((prev) => prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m)));
     syncMeetingsToServer([updatedMeeting]);
-    if (currentUser) {
+    if (currentUser && db) {
       try {
-        await updateDoc(doc(db, "meetings", updatedMeeting.id), {
-          transcript: updatedTranscript,
-        });
-      } catch {}
+        await updateMeetingTranscriptAndSpeakersInFirestore(
+          currentUser.uid,
+          updatedMeeting,
+          updatedTranscript,
+          updatedMeeting.participants
+        );
+      } catch {
+        setSyncNotice("Highlight updated locally. Cloud sync is currently restricted.");
+      }
     }
   };
 
@@ -1220,18 +1395,16 @@ function VinxaApp() {
     setMeetings((prev) => prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m)));
     syncMeetingsToServer([updatedMeeting]);
 
-    if (currentUser) {
+    if (currentUser && db) {
       try {
-        await updateDoc(doc(db, "meetings", updatedMeeting.id), {
-          transcript: updatedTranscript,
-          participants: updatedParticipants,
-        });
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.UPDATE, `meetings/${updatedMeeting.id}`);
-        } catch {
-          setSyncNotice("Speaker updated locally. Cloud sync is currently restricted.");
-        }
+        await updateMeetingTranscriptAndSpeakersInFirestore(
+          currentUser.uid,
+          updatedMeeting,
+          updatedTranscript,
+          updatedParticipants
+        );
+      } catch {
+        setSyncNotice("Speaker updated locally. Cloud sync is currently restricted.");
       }
     }
   };
@@ -1242,7 +1415,8 @@ function VinxaApp() {
     setLiveAlert(null);
     setInterimTranscript(null);
 
-    await pipelineRef.current?.stop().catch(() => {});
+    const recordedAudio: RecordedAudioResult | null =
+      (await pipelineRef.current?.stop().catch(() => null)) || null;
     pipelineRef.current = null;
     setHasActiveAudio(false);
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
@@ -1292,9 +1466,10 @@ function VinxaApp() {
 
     if (!finalReport && autoSummarize && finalTranscript.some((t) => !t.isSystemNote)) {
       try {
+        const authHeaders = await getFirebaseAuthHeaders();
         const res = await fetch("/api/gemini/summarize", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: { "Content-Type": "application/json", ...authHeaders },
           body: JSON.stringify({
             title: activeTitle,
             transcript: finalTranscript,
@@ -1355,7 +1530,7 @@ function VinxaApp() {
           );
 
     const createdMs = Date.now();
-    const newRecord: MeetingRecord = {
+    let newRecord: MeetingRecord = {
       id: "meeting-" + createdMs,
       title: activeTitle,
       date: new Date().toLocaleString(),
@@ -1389,33 +1564,49 @@ function VinxaApp() {
     setReviewSpeakerFilter("All");
     setReviewOnlyHighlighted(false);
     setQaAnswer("");
+    setRecordingAudioUrl("");
+    setRecordingAudioError("");
     setSelectedMeeting(newRecord);
     setCurrentView("review");
     syncMeetingsToServer([newRecord]);
 
-    if (currentUser) {
+    if (currentUser && db) {
       try {
-        await setDoc(doc(db, "meetings", newRecord.id), {
-          ...newRecord,
-          ownerId: currentUser.uid,
-          createdAtMs: createdMs,
-        });
+        await saveMeetingToFirestore(currentUser.uid, newRecord);
         const analytics = getFirebaseAnalytics();
         if (analytics) {
           logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
         }
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.CREATE, `meetings/${newRecord.id}`);
-        } catch {
-          setSyncNotice(
-            "Meeting saved for this session. Cloud sync requires write permissions."
-          );
+
+        if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
+          const uploadedMeta = await uploadMeetingRecordingToStorage(
+            currentUser.uid,
+            newRecord.id,
+            recordedAudio.blob,
+            recordedAudio.mimeType
+          ).catch(() => null);
+          if (uploadedMeta) {
+            newRecord = {
+              ...newRecord,
+              ...uploadedMeta,
+            };
+            setSelectedMeeting((prev) =>
+              prev && prev.id === newRecord.id ? newRecord : prev
+            );
+            syncMeetingsToServer([newRecord]);
+          }
         }
+      } catch {
+        setSyncNotice(
+          "Meeting saved for this session. Cloud sync requires Firestore write permissions."
+        );
       }
     }
 
-    setMeetings((prev) => [newRecord, ...prev]);
+    setMeetings((prev) => {
+      const withoutDup = prev.filter((m) => m.id !== newRecord.id);
+      return [newRecord, ...withoutDup];
+    });
     setRecordingState("idle");
   };
 
@@ -1436,17 +1627,15 @@ function VinxaApp() {
     setMeetings((prev) => prev.map((m) => (m.id === meetingId ? updatedMeeting : m)));
     syncMeetingsToServer([updatedMeeting]);
 
-    if (currentUser) {
+    if (currentUser && db) {
       try {
-        await updateDoc(doc(db, "meetings", meetingId), {
-          actionItems: updatedItems,
-        });
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.UPDATE, `meetings/${meetingId}`);
-        } catch {
-          // Handled gracefully
-        }
+        await updateMeetingActionItemsInFirestore(
+          currentUser.uid,
+          meetingId,
+          updatedItems
+        );
+      } catch {
+        // Handled gracefully
       }
     }
   };
@@ -1583,12 +1772,24 @@ ${
       const updated = res.meeting;
       setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
       setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
-      if (currentUser) {
-        await updateDoc(doc(db, "meetings", updated.id), {
-          shareEnabled: true,
-          shareToken: res.token,
-          sharedAt: res.sharedAt,
-        }).catch(() => {});
+      if (currentUser && db) {
+        await updateMeetingShareInFirestore(
+          currentUser.uid,
+          updated.id,
+          true,
+          res.token,
+          res.sharedAt
+        ).catch(() => {});
+        const snapshotSource =
+          selectedMeeting?.id === updated.id && selectedMeeting.transcript.length > updated.transcript.length
+            ? { ...updated, transcript: selectedMeeting.transcript }
+            : updated;
+        await publishSharedMeetingSnapshot(
+          currentUser.uid,
+          res.token,
+          res.sharedAt,
+          snapshotSource
+        ).catch(() => {});
       }
     } catch (err: any) {
       setShareError(err?.message || "Could not create share link.");
@@ -1600,18 +1801,27 @@ ${
   const handleRevokeShare = async (meetingId: string) => {
     setShareBusy(true);
     setShareError("");
+    const existingTarget =
+      meetings.find((m) => m.id === meetingId) ||
+      (selectedMeeting?.id === meetingId ? selectedMeeting : null);
+    const prevToken = existingTarget?.shareToken;
     try {
       const res = await revokeMeetingShareApi(meetingId);
       const updated = res.meeting;
       setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
       setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       setShareLinkCopied(false);
-      if (currentUser) {
-        await updateDoc(doc(db, "meetings", updated.id), {
-          shareEnabled: false,
-          shareToken: "",
-          sharedAt: "",
-        }).catch(() => {});
+      if (currentUser && db) {
+        await updateMeetingShareInFirestore(
+          currentUser.uid,
+          updated.id,
+          false,
+          "",
+          ""
+        ).catch(() => {});
+        if (prevToken) {
+          await revokeSharedMeetingSnapshot(prevToken).catch(() => {});
+        }
       }
     } catch (err: any) {
       setShareError(err?.message || "Could not revoke share link.");
@@ -1621,22 +1831,25 @@ ${
   };
 
   const handleDeleteMeeting = async (id: string) => {
-    if (currentUser) {
+    const target =
+      meetings.find((m) => m.id === id) ||
+      (selectedMeeting?.id === id ? selectedMeeting : null) ||
+      ({ id } as MeetingRecord);
+
+    if (currentUser && db) {
       try {
-        await deleteDoc(doc(db, "meetings", id));
-      } catch (err) {
-        try {
-          handleFirestoreError(err, OperationType.DELETE, `meetings/${id}`);
-        } catch {
-          setSyncNotice("Unable to delete from cloud storage.");
-        }
+        await deleteMeetingFromFirestore(currentUser.uid, target);
+      } catch {
+        setSyncNotice("Unable to delete from cloud storage.");
       }
       await deleteMeetingServerApi(id).catch(() => {});
     }
     setMeetings((prev) => prev.filter((m) => m.id !== id));
+    setHistoryPages((prev) => prev.filter((m) => m.id !== id));
     setConfirmDeleteId(null);
     if (selectedMeeting?.id === id) {
       setSelectedMeeting(null);
+      setRecordingAudioUrl("");
       setCurrentView("dashboard");
     }
   };
@@ -1645,14 +1858,22 @@ ${
     if (!currentUser) return;
     setDeletingAllBusy(true);
     try {
-      await Promise.all(
-        meetings.map((m) => deleteDoc(doc(db, "meetings", m.id)).catch(() => {}))
-      );
+      if (db) {
+        await Promise.all(
+          meetings.map((m) => deleteMeetingFromFirestore(currentUser.uid, m).catch(() => {}))
+        );
+      }
       await deleteAllMeetingsServerApi().catch(() => {});
       setMeetings([]);
+      setHistoryPages([]);
+      setHistoryCursor(null);
+      setHistoryHasMore(false);
       setSelectedMeeting(null);
+      setRecordingAudioUrl("");
       setConfirmDeleteAll(false);
-      setSettingsSuccess("All saved meetings, transcripts, and share links have been permanently deleted.");
+      setSettingsSuccess(
+        "All saved meetings, audio recordings, transcripts, and share links have been permanently deleted."
+      );
     } finally {
       setDeletingAllBusy(false);
     }
@@ -1665,9 +1886,10 @@ ${
     setQaLoading(true);
     setQaAnswer("");
     try {
+      const authHeaders = await getFirebaseAuthHeaders();
       const res = await fetch("/api/gemini/qa", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...authHeaders },
         body: JSON.stringify({
           question: qaQuestion,
           transcript: selectedMeeting.transcript,
@@ -1838,9 +2060,10 @@ ${
               onClick={() => {
                 setAuthMode("login");
                 setAuthError("");
+                setResetSuccess("");
               }}
               className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-                authMode === "login"
+                authMode === "login" || authMode === "reset"
                   ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
                   : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
               }`}
@@ -1852,6 +2075,7 @@ ${
               onClick={() => {
                 setAuthMode("signup");
                 setAuthError("");
+                setResetSuccess("");
               }}
               className={`py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
                 authMode === "signup"
@@ -1863,10 +2087,27 @@ ${
             </button>
           </div>
 
+          {!isFirebaseConfigured && (
+            <div className="p-3 bg-amber-500/10 border border-amber-500/20 text-amber-700 dark:text-amber-300 rounded-lg text-xs flex items-start gap-2">
+              <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" />
+              <span>
+                {firebaseInitError ||
+                  "Firebase configuration environment variables (VITE_FIREBASE_*) are missing."}
+              </span>
+            </div>
+          )}
+
           {authError && (
             <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-300 rounded-lg text-xs flex items-center gap-2">
               <AlertCircle className="w-4 h-4 shrink-0" />
               <span>{authError}</span>
+            </div>
+          )}
+
+          {resetSuccess && (
+            <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-700 dark:text-emerald-300 rounded-lg text-xs flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <span>{resetSuccess}</span>
             </div>
           )}
 
@@ -1889,9 +2130,23 @@ ${
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                  Password
-                </label>
+                <div className="flex items-center justify-between">
+                  <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                    Password
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setResetEmail(loginEmail);
+                      setAuthMode("reset");
+                      setAuthError("");
+                      setResetSuccess("");
+                    }}
+                    className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline"
+                  >
+                    Forgot password?
+                  </button>
+                </div>
                 <div className="relative">
                   <Lock className="absolute left-3 top-2.5 w-4 h-4 text-zinc-400" />
                   <input
@@ -1906,11 +2161,58 @@ ${
 
               <button
                 type="submit"
-                disabled={authBusy}
+                disabled={authBusy || !isFirebaseConfigured}
                 className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium rounded-lg text-sm transition-colors"
               >
                 {authBusy ? "Signing in..." : "Sign In"}
               </button>
+            </form>
+          ) : authMode === "reset" ? (
+            <form onSubmit={handlePasswordReset} className="space-y-3.5">
+              <div className="space-y-1">
+                <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                  Reset Password
+                </h2>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Enter your account email to receive a password reset link.
+                </p>
+              </div>
+              <div className="space-y-1.5">
+                <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                  Email Address
+                </label>
+                <div className="relative">
+                  <Mail className="absolute left-3 top-2.5 w-4 h-4 text-zinc-400" />
+                  <input
+                    type="email"
+                    placeholder="name@company.com"
+                    value={resetEmail}
+                    onChange={(e) => setResetEmail(e.target.value)}
+                    className="w-full pl-9 pr-3 py-2 bg-zinc-50 dark:bg-zinc-900/90 border border-zinc-200 dark:border-zinc-800 rounded-lg text-sm text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 dark:placeholder-zinc-600 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setAuthMode("login");
+                    setAuthError("");
+                    setResetSuccess("");
+                  }}
+                  className="px-3.5 py-2.5 border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 font-medium rounded-lg text-xs hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+                >
+                  Back to Sign In
+                </button>
+                <button
+                  type="submit"
+                  disabled={authBusy || !isFirebaseConfigured}
+                  className="flex-1 py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium rounded-lg text-sm transition-colors"
+                >
+                  {authBusy ? "Sending reset link..." : "Send Reset Email"}
+                </button>
+              </div>
             </form>
           ) : (
             <form onSubmit={handleSignup} className="space-y-3.5">
@@ -1980,7 +2282,7 @@ ${
 
               <button
                 type="submit"
-                disabled={authBusy}
+                disabled={authBusy || !isFirebaseConfigured}
                 className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium rounded-lg text-sm transition-colors"
               >
                 {authBusy ? "Creating account..." : "Create Account"}
@@ -1997,7 +2299,7 @@ ${
           <button
             type="button"
             onClick={handleGoogleSignIn}
-            disabled={authBusy}
+            disabled={authBusy || !isFirebaseConfigured}
             className="w-full py-2.5 bg-zinc-100 dark:bg-zinc-900 hover:bg-zinc-200/70 dark:hover:bg-zinc-800 disabled:opacity-60 text-zinc-800 dark:text-zinc-200 font-medium rounded-lg text-sm border border-zinc-200 dark:border-zinc-800 transition-colors flex items-center justify-center gap-2"
           >
             <Shield className="w-4 h-4 text-indigo-500" />
@@ -2570,10 +2872,7 @@ ${
                           <div className="flex items-start justify-between gap-4">
                             <button
                               type="button"
-                              onClick={() => {
-                                setSelectedMeeting(meeting);
-                                setCurrentView("review");
-                              }}
+                              onClick={() => openMeetingReview(meeting)}
                               className="text-left text-sm font-semibold text-zinc-900 dark:text-zinc-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors line-clamp-1"
                             >
                               {meeting.title}
@@ -2607,10 +2906,7 @@ ${
                           </div>
 
                           <p
-                            onClick={() => {
-                              setSelectedMeeting(meeting);
-                              setCurrentView("review");
-                            }}
+                            onClick={() => openMeetingReview(meeting)}
                             className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2 cursor-pointer"
                           >
                             {meeting.summary}
@@ -2686,8 +2982,7 @@ ${
                               onClick={() => {
                                 const m = meetings.find((item) => item.id === act.meetingId);
                                 if (m) {
-                                  setSelectedMeeting(m);
-                                  setCurrentView("review");
+                                  openMeetingReview(m);
                                 }
                               }}
                               className="text-[11px] font-medium text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400 whitespace-nowrap shrink-0 pt-0.5"
@@ -2924,6 +3219,68 @@ ${
                         ))
                       )}
                     </div>
+
+                    {selectedMeeting.recordingPath && (
+                      <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/80 space-y-2 no-print">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                            <Volume2 className="w-3.5 h-3.5 text-indigo-500" />
+                            <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                              Private Audio Recording
+                            </span>
+                            {typeof selectedMeeting.recordingSizeBytes === "number" && (
+                              <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                                ({(selectedMeeting.recordingSizeBytes / (1024 * 1024)).toFixed(2)} MB)
+                              </span>
+                            )}
+                          </div>
+                          {!recordingAudioUrl && (
+                            <button
+                              type="button"
+                              disabled={recordingAudioLoading}
+                              onClick={() =>
+                                selectedMeeting.recordingPath &&
+                                handleLoadRecordingAudio(selectedMeeting.recordingPath)
+                              }
+                              className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5 disabled:opacity-50"
+                            >
+                              {recordingAudioLoading ? (
+                                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Volume2 className="w-3.5 h-3.5 text-indigo-500" />
+                              )}
+                              <span>
+                                {recordingAudioLoading
+                                  ? "Loading audio..."
+                                  : "Load Recording Audio"}
+                              </span>
+                            </button>
+                          )}
+                        </div>
+                        {recordingAudioUrl && (
+                          <div className="flex flex-col sm:flex-row sm:items-center gap-2">
+                            <audio
+                              controls
+                              src={recordingAudioUrl}
+                              className="w-full h-9"
+                            />
+                            <a
+                              href={recordingAudioUrl}
+                              download={`${selectedMeeting.title.replace(/[^a-z0-9]/gi, "_").toLowerCase()}.webm`}
+                              className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5 shrink-0"
+                            >
+                              <Download className="w-3.5 h-3.5" />
+                              <span>Audio</span>
+                            </a>
+                          </div>
+                        )}
+                        {recordingAudioError && (
+                          <p className="text-xs text-rose-600 dark:text-rose-400">
+                            {recordingAudioError}
+                          </p>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   {/* AI Summary & Key Discussion Points */}
@@ -3387,97 +3744,126 @@ ${
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-                {filteredMeetings.length === 0 ? (
-                  <div className="col-span-2 p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-2">
-                    <FileText className="w-8 h-8 text-zinc-400 mx-auto" />
-                    <p className="font-medium text-sm text-zinc-700 dark:text-zinc-300">
-                      {meetings.length === 0
-                        ? "No recorded meetings saved yet."
-                        : "No meetings match your filter."}
-                    </p>
-                  </div>
-                ) : (
-                  filteredMeetings.map((meeting) => (
-                    <div
-                      key={meeting.id}
-                      className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col justify-between gap-4 group"
-                    >
-                      <div className="space-y-2">
-                        <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-                          <span className="flex items-center gap-2">
-                            <span>{meeting.sentiment}</span>
-                            <span aria-hidden="true">·</span>
-                            <span>
-                              {meeting.captureSource === "tab" ? "Tab Audio" : "Microphone"}
-                            </span>
-                          </span>
-                          <span className="font-mono tabular-nums">{meeting.duration}</span>
-                        </div>
-                        <h3
-                          onClick={() => {
-                            setSelectedMeeting(meeting);
-                            setCurrentView("review");
-                          }}
-                          className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors cursor-pointer"
-                        >
-                          {meeting.title}
-                        </h3>
-                        <p className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-                          {meeting.date}
-                        </p>
-                        <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
-                          {meeting.summary}
-                        </p>
-                      </div>
+              {historyError && (
+                <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{historyError}</span>
+                </div>
+              )}
 
-                      <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between">
-                        <span className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
-                          {meeting.participants.length} speakers
-                        </span>
-                        <div className="flex items-center gap-2">
-                          <button
-                            type="button"
-                            onClick={() => handleExportPdf(meeting)}
-                            className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1"
-                          >
-                            <Download className="w-3.5 h-3.5" />
-                            <span>PDF</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSelectedMeeting(meeting);
-                              setCurrentView("review");
-                            }}
-                            className="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200"
-                          >
-                            Open Notes
-                          </button>
-                          {confirmDeleteId === meeting.id ? (
-                            <button
-                              type="button"
-                              onClick={() => handleDeleteMeeting(meeting.id)}
-                              className="px-2.5 py-1.5 rounded-md bg-rose-600 text-white text-xs font-medium"
-                            >
-                              Confirm
-                            </button>
-                          ) : (
-                            <button
-                              type="button"
-                              onClick={() => setConfirmDeleteId(meeting.id)}
-                              className="p-1.5 text-zinc-400 hover:text-rose-500 transition-colors"
-                              title="Delete meeting"
-                            >
-                              <Trash2 className="w-4 h-4" />
-                            </button>
-                          )}
+              {(() => {
+                const usingPaginatedBase =
+                  !archiveSearchQuery.trim() &&
+                  filterSentiment === "All" &&
+                  historyPages.length > 0;
+                const archiveSourceList = usingPaginatedBase ? historyPages : filteredMeetings;
+
+                return (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                      {archiveSourceList.length === 0 ? (
+                        <div className="col-span-2 p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-2">
+                          <FileText className="w-8 h-8 text-zinc-400 mx-auto" />
+                          <p className="font-medium text-sm text-zinc-700 dark:text-zinc-300">
+                            {meetings.length === 0
+                              ? "No recorded meetings saved yet."
+                              : "No meetings match your filter."}
+                          </p>
                         </div>
-                      </div>
+                      ) : (
+                        archiveSourceList.map((meeting) => (
+                          <div
+                            key={meeting.id}
+                            className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col justify-between gap-4 group"
+                          >
+                            <div className="space-y-2">
+                              <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
+                                <span className="flex items-center gap-2">
+                                  <span>{meeting.sentiment}</span>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    {meeting.captureSource === "tab" ? "Tab Audio" : "Microphone"}
+                                  </span>
+                                </span>
+                                <span className="font-mono tabular-nums">{meeting.duration}</span>
+                              </div>
+                              <h3
+                                onClick={() => openMeetingReview(meeting)}
+                                className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors cursor-pointer"
+                              >
+                                {meeting.title}
+                              </h3>
+                              <p className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                                {meeting.date}
+                              </p>
+                              <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
+                                {meeting.summary}
+                              </p>
+                            </div>
+
+                            <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/80 flex items-center justify-between">
+                              <span className="text-xs font-mono tabular-nums text-zinc-500 dark:text-zinc-400">
+                                {meeting.participants.length} speakers
+                              </span>
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={() => handleExportPdf(meeting)}
+                                  className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1"
+                                >
+                                  <Download className="w-3.5 h-3.5" />
+                                  <span>PDF</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openMeetingReview(meeting)}
+                                  className="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200"
+                                >
+                                  Open Notes
+                                </button>
+                                {confirmDeleteId === meeting.id ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteMeeting(meeting.id)}
+                                    className="px-2.5 py-1.5 rounded-md bg-rose-600 text-white text-xs font-medium"
+                                  >
+                                    Confirm
+                                  </button>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(meeting.id)}
+                                    className="p-1.5 text-zinc-400 hover:text-rose-500 transition-colors"
+                                    title="Delete meeting"
+                                  >
+                                    <Trash2 className="w-4 h-4" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        ))
+                      )}
                     </div>
-                  ))
-                )}
-              </div>
+
+                    {usingPaginatedBase && historyHasMore && (
+                      <div className="flex justify-center pt-2">
+                        <button
+                          type="button"
+                          onClick={handleLoadMoreHistory}
+                          disabled={historyLoading}
+                          className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] hover:bg-zinc-50 dark:hover:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-2 disabled:opacity-50"
+                        >
+                          {historyLoading && <RefreshCw className="w-3.5 h-3.5 animate-spin" />}
+                          <span>
+                            {historyLoading ? "Loading older meetings..." : "Load More Meetings"}
+                          </span>
+                        </button>
+                      </div>
+                    )}
+                  </>
+                );
+              })()}
             </div>
           )}
 
@@ -3555,10 +3941,7 @@ ${
                         <div>
                           <button
                             type="button"
-                            onClick={() => {
-                              setSelectedMeeting(res.meeting);
-                              setCurrentView("review");
-                            }}
+                            onClick={() => openMeetingReview(res.meeting)}
                             className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:text-indigo-600 dark:hover:text-indigo-400 text-left"
                           >
                             {res.meeting.title}
@@ -3708,8 +4091,7 @@ ${
                         onClick={() => {
                           const m = meetings.find((item) => item.id === act.meetingId);
                           if (m) {
-                            setSelectedMeeting(m);
-                            setCurrentView("review");
+                            openMeetingReview(m);
                           }
                         }}
                         className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
@@ -3759,10 +4141,7 @@ ${
                         <div className="space-y-1 min-w-0">
                           <button
                             type="button"
-                            onClick={() => {
-                              setSelectedMeeting(m);
-                              setCurrentView("review");
-                            }}
+                            onClick={() => openMeetingReview(m)}
                             className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:text-indigo-600 dark:hover:text-indigo-400 text-left"
                           >
                             {m.title}
@@ -3950,7 +4329,17 @@ ${
                     </div>
                     <button
                       type="button"
-                      onClick={() => setAutoSummarize(!autoSummarize)}
+                      onClick={() => {
+                        const next = !autoSummarize;
+                        setAutoSummarize(next);
+                        if (auth?.currentUser && db) {
+                          syncUserProfileToFirestore(auth.currentUser, {
+                            username: currentUser.username,
+                            autoSummarize: next,
+                            defaultCaptureSource,
+                          }).catch(() => {});
+                        }
+                      }}
                       className={`w-32 h-8 rounded-md border text-xs font-medium ${
                         autoSummarize
                           ? "border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
@@ -3972,9 +4361,17 @@ ${
                     </div>
                     <select
                       value={defaultCaptureSource}
-                      onChange={(e) =>
-                        setDefaultCaptureSource(e.target.value as CaptureSource)
-                      }
+                      onChange={(e) => {
+                        const nextSource = e.target.value as CaptureSource;
+                        setDefaultCaptureSource(nextSource);
+                        if (auth?.currentUser && db) {
+                          syncUserProfileToFirestore(auth.currentUser, {
+                            username: currentUser.username,
+                            autoSummarize,
+                            defaultCaptureSource: nextSource,
+                          }).catch(() => {});
+                        }
+                      }}
                       className="w-32 h-8 px-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-xs"
                     >
                       <option value="microphone">Microphone</option>
@@ -4170,8 +4567,7 @@ ${
         onOpenMeeting={(meetingId) => {
           const found = meetings.find((m) => m.id === meetingId);
           if (found) {
-            setSelectedMeeting(found);
-            setCurrentView("review");
+            openMeetingReview(found);
             setShowAskMeetingsDrawer(false);
           }
         }}

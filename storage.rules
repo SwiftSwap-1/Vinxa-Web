@@ -1,0 +1,27 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    // Deny all public or unauthenticated reads and writes by default
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+
+    // Private per-user, per-meeting audio recordings (max 100 MB, audio/* only)
+    match /recordings/{userId}/{meetingId}/{fileName} {
+      allow read, delete: if request.auth != null
+        && request.auth.uid == userId
+        && userId.size() <= 128
+        && meetingId.size() <= 128;
+
+      allow write: if request.auth != null
+        && request.auth.uid == userId
+        && userId.size() <= 128
+        && meetingId.size() <= 128
+        && request.resource != null
+        && request.resource.size > 0
+        && request.resource.size <= 104857600
+        && request.resource.contentType.matches('audio/.*');
+    }
+  }
+}

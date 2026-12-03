@@ -1,0 +1,560 @@
+import type { User as FirebaseUser } from "firebase/auth";
+import {
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  serverTimestamp,
+  setDoc,
+  startAfter,
+  updateDoc,
+  writeBatch,
+  type DocumentData,
+  type QueryDocumentSnapshot,
+} from "firebase/firestore";
+import { deleteObject, getDownloadURL, ref, uploadBytes } from "firebase/storage";
+import {
+  handleFirestoreError,
+  OperationType,
+  requireFirestoreInstance,
+  storage,
+} from "../lib/firebase";
+import type {
+  ActionItem,
+  CaptureSource,
+  MeetingRecord,
+  TranscriptItem,
+} from "../types/meeting";
+
+const INLINE_TRANSCRIPT_LIMIT = 80;
+
+export function buildSearchKeywords(meeting: {
+  title: string;
+  participants?: string[];
+  keyTopics?: string[];
+  decisions?: string[];
+  summary?: string;
+}): string[] {
+  const combined = [
+    meeting.title || "",
+    ...(meeting.participants || []),
+    ...(meeting.keyTopics || []),
+    ...(meeting.decisions || []),
+    (meeting.summary || "").slice(0, 600),
+  ]
+    .join(" ")
+    .toLowerCase();
+
+  const words = combined
+    .replace(/[^a-z0-9\s_-]/g, " ")
+    .split(/\s+/)
+    .map((w) => w.trim())
+    .filter((w) => w.length >= 2 && w.length <= 40);
+
+  return Array.from(new Set(words)).slice(0, 100);
+}
+
+export async function syncUserProfileToFirestore(
+  fbUser: FirebaseUser,
+  prefs?: {
+    username?: string;
+    autoSummarize?: boolean;
+    defaultCaptureSource?: CaptureSource;
+  }
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const userRef = doc(db, "users", fbUser.uid);
+  const path = `users/${fbUser.uid}`;
+  const username = (
+    prefs?.username ||
+    fbUser.displayName ||
+    fbUser.email?.split("@")[0] ||
+    "User"
+  )
+    .trim()
+    .slice(0, 120);
+
+  try {
+    const existingSnap = await getDoc(userRef);
+    if (!existingSnap.exists()) {
+      await setDoc(userRef, {
+        uid: fbUser.uid,
+        username,
+        email: (fbUser.email || "").slice(0, 254),
+        autoSummarize: prefs?.autoSummarize ?? true,
+        defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(userRef, {
+        username,
+        email: (fbUser.email || "").slice(0, 254),
+        ...(typeof prefs?.autoSummarize === "boolean"
+          ? { autoSummarize: prefs.autoSummarize }
+          : {}),
+        ...(prefs?.defaultCaptureSource
+          ? { defaultCaptureSource: prefs.defaultCaptureSource }
+          : {}),
+        updatedAt: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
+  }
+}
+
+export function mapFirestoreDocToMeeting(
+  id: string,
+  data: DocumentData
+): MeetingRecord {
+  const source: CaptureSource | undefined =
+    data.recordingSource === "tab" || data.captureSource === "tab"
+      ? "tab"
+      : data.recordingSource === "microphone" || data.captureSource === "microphone"
+      ? "microphone"
+      : undefined;
+
+  return {
+    id,
+    title: data.title || "Untitled Meeting",
+    date: data.date || "",
+    duration: data.duration || "00:00",
+    participants: Array.isArray(data.participants) ? data.participants : [],
+    transcript: Array.isArray(data.transcript) ? data.transcript : [],
+    summary: data.summary || "",
+    keyTopics: Array.isArray(data.keyTopics) ? data.keyTopics : [],
+    decisions: Array.isArray(data.decisions) ? data.decisions : [],
+    actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+    sentiment: data.sentiment || "Productive",
+    captureSource: source,
+    keyPoints: Array.isArray(data.keyPoints) ? data.keyPoints : [],
+    unresolvedQuestions: Array.isArray(data.unresolvedQuestions)
+      ? data.unresolvedQuestions
+      : [],
+    uncertainties: Array.isArray(data.uncertainties) ? data.uncertainties : [],
+    status: data.status === "partial" ? "partial" : "completed",
+    shareEnabled: Boolean(data.shareEnabled),
+    shareToken: data.shareToken || undefined,
+    sharedAt: data.sharedAt || undefined,
+    recordingPath: data.recordingPath || undefined,
+    recordingMimeType: data.recordingMimeType || undefined,
+    recordingSizeBytes:
+      typeof data.recordingSizeBytes === "number" ? data.recordingSizeBytes : undefined,
+    transcriptInSubcollection: Boolean(data.transcriptInSubcollection),
+    transcriptSegmentCount:
+      typeof data.transcriptSegmentCount === "number"
+        ? data.transcriptSegmentCount
+        : undefined,
+    searchKeywords: Array.isArray(data.searchKeywords) ? data.searchKeywords : undefined,
+    createdAtMs: typeof data.createdAtMs === "number" ? data.createdAtMs : 0,
+  };
+}
+
+export async function saveMeetingToFirestore(
+  uid: string,
+  meeting: MeetingRecord
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const meetingPath = `users/${uid}/meetings/${meeting.id}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
+
+  const fullTranscript = meeting.transcript || [];
+  const storeInSubcollection = fullTranscript.length > INLINE_TRANSCRIPT_LIMIT;
+  const inlineTranscript = storeInSubcollection
+    ? fullTranscript.slice(0, 40)
+    : fullTranscript;
+  const recordingSource: CaptureSource = meeting.captureSource || "microphone";
+
+  const payload: Record<string, unknown> = {
+    meetingId: meeting.id,
+    ownerId: uid,
+    title: (meeting.title || "Untitled Meeting").slice(0, 200),
+    date: (meeting.date || "").slice(0, 80),
+    duration: (meeting.duration || "00:00").slice(0, 32),
+    recordingSource,
+    captureSource: recordingSource,
+    status: meeting.status === "partial" ? "partial" : "completed",
+    participants: (meeting.participants || []).slice(0, 50),
+    summary: (meeting.summary || "").slice(0, 25000),
+    keyTopics: (meeting.keyTopics || []).slice(0, 40),
+    keyPoints: (meeting.keyPoints || []).slice(0, 60),
+    decisions: (meeting.decisions || []).slice(0, 60),
+    unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
+    uncertainties: (meeting.uncertainties || []).slice(0, 40),
+    actionItems: (meeting.actionItems || []).slice(0, 100),
+    transcript: inlineTranscript,
+    transcriptInSubcollection: storeInSubcollection,
+    transcriptSegmentCount: fullTranscript.length,
+    sentiment: (meeting.sentiment || "Productive").slice(0, 64),
+    shareEnabled: Boolean(meeting.shareEnabled),
+    searchKeywords: buildSearchKeywords(meeting),
+    createdAtMs: meeting.createdAtMs || Date.now(),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (meeting.shareToken) payload.shareToken = meeting.shareToken;
+  if (meeting.sharedAt) payload.sharedAt = meeting.sharedAt;
+  if (meeting.recordingPath) payload.recordingPath = meeting.recordingPath;
+  if (meeting.recordingMimeType) payload.recordingMimeType = meeting.recordingMimeType;
+  if (typeof meeting.recordingSizeBytes === "number") {
+    payload.recordingSizeBytes = meeting.recordingSizeBytes;
+  }
+
+  try {
+    await setDoc(meetingRef, payload);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, meetingPath);
+  }
+
+  // Write full transcript segments subcollection when transcript is large
+  if (storeInSubcollection) {
+    const segPath = `${meetingPath}/transcriptSegments`;
+    try {
+      const BATCH_SIZE = 400;
+      for (let i = 0; i < fullTranscript.length; i += BATCH_SIZE) {
+        const batch = writeBatch(db);
+        const slice = fullTranscript.slice(i, i + BATCH_SIZE);
+        slice.forEach((seg, offset) => {
+          const orderIndex = i + offset;
+          const safeSegId = `seg-${orderIndex}-${(seg.id || "item").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40)}`;
+          const segRef = doc(
+            db,
+            "users",
+            uid,
+            "meetings",
+            meeting.id,
+            "transcriptSegments",
+            safeSegId
+          );
+          batch.set(segRef, {
+            segmentId: safeSegId,
+            meetingId: meeting.id,
+            ownerId: uid,
+            speakerId: (seg.speaker || "Speaker 1").slice(0, 100),
+            text: (seg.text || " ").slice(0, 8000),
+            timestamp: (seg.timestamp || "00:00").slice(0, 32),
+            status: seg.isSystemNote ? "system" : "final",
+            highlighted: Boolean(seg.highlighted),
+            orderIndex,
+            createdAt: serverTimestamp(),
+          });
+        });
+        await batch.commit();
+      }
+    } catch (err) {
+      handleFirestoreError(err, OperationType.CREATE, segPath);
+    }
+  }
+}
+
+export async function loadFullMeetingTranscript(
+  uid: string,
+  meeting: MeetingRecord
+): Promise<TranscriptItem[]> {
+  if (!meeting.transcriptInSubcollection) {
+    return meeting.transcript;
+  }
+  const db = requireFirestoreInstance();
+  const segPath = `users/${uid}/meetings/${meeting.id}/transcriptSegments`;
+  try {
+    const q = query(
+      collection(db, "users", uid, "meetings", meeting.id, "transcriptSegments"),
+      orderBy("orderIndex", "asc")
+    );
+    const snap = await getDocs(q);
+    if (snap.empty) return meeting.transcript;
+    return snap.docs.map((d) => {
+      const data = d.data();
+      return {
+        id: data.segmentId || d.id,
+        speaker: data.speakerId || "Speaker 1",
+        text: data.text || "",
+        timestamp: data.timestamp || "00:00",
+        isSystemNote: data.status === "system",
+        isFinal: true,
+        highlighted: Boolean(data.highlighted),
+      };
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, segPath);
+  }
+}
+
+export async function fetchMeetingsPageFromFirestore(
+  uid: string,
+  cursorDoc: QueryDocumentSnapshot<DocumentData> | null,
+  pageSize = 10
+): Promise<{
+  meetings: MeetingRecord[];
+  lastDoc: QueryDocumentSnapshot<DocumentData> | null;
+  hasMore: boolean;
+}> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings`;
+  try {
+    const baseRef = collection(db, "users", uid, "meetings");
+    const q = cursorDoc
+      ? query(baseRef, orderBy("createdAtMs", "desc"), startAfter(cursorDoc), limit(pageSize + 1))
+      : query(baseRef, orderBy("createdAtMs", "desc"), limit(pageSize + 1));
+    const snap = await getDocs(q);
+    const hasMore = snap.docs.length > pageSize;
+    const docsSlice = hasMore ? snap.docs.slice(0, pageSize) : snap.docs;
+    return {
+      meetings: docsSlice.map((d) => mapFirestoreDocToMeeting(d.id, d.data())),
+      lastDoc: docsSlice.length > 0 ? docsSlice[docsSlice.length - 1] : null,
+      hasMore,
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, path);
+  }
+}
+
+export async function updateMeetingActionItemsInFirestore(
+  uid: string,
+  meetingId: string,
+  actionItems: ActionItem[]
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings/${meetingId}`;
+  try {
+    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+      actionItems: actionItems.slice(0, 100),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateMeetingTranscriptAndSpeakersInFirestore(
+  uid: string,
+  meeting: MeetingRecord,
+  transcript: TranscriptItem[],
+  participants: string[]
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings/${meeting.id}`;
+  try {
+    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
+      transcript: transcript.slice(0, INLINE_TRANSCRIPT_LIMIT),
+      participants: participants.slice(0, 50),
+      searchKeywords: buildSearchKeywords({ ...meeting, participants }),
+      updatedAt: serverTimestamp(),
+    });
+
+    if (meeting.transcriptInSubcollection) {
+      const BATCH_SIZE = 400;
+      for (let i = 0; i < transcript.length; i += BATCH_SIZE) {
+        const batch = writeBatch(db);
+        const slice = transcript.slice(i, i + BATCH_SIZE);
+        slice.forEach((seg, offset) => {
+          const orderIndex = i + offset;
+          const safeSegId = seg.id?.startsWith("seg-")
+            ? seg.id
+            : `seg-${orderIndex}-${(seg.id || "item").replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 40)}`;
+          const segRef = doc(
+            db,
+            "users",
+            uid,
+            "meetings",
+            meeting.id,
+            "transcriptSegments",
+            safeSegId
+          );
+          batch.update(segRef, {
+            speakerId: (seg.speaker || "Speaker 1").slice(0, 100),
+            highlighted: Boolean(seg.highlighted),
+          });
+        });
+        await batch.commit().catch(() => {});
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function updateMeetingShareInFirestore(
+  uid: string,
+  meetingId: string,
+  shareEnabled: boolean,
+  shareToken: string,
+  sharedAt: string
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings/${meetingId}`;
+  try {
+    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+      shareEnabled,
+      shareToken,
+      sharedAt,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function publishSharedMeetingSnapshot(
+  uid: string,
+  shareToken: string,
+  sharedAt: string,
+  meeting: MeetingRecord
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `sharedMeetings/${shareToken}`;
+  try {
+    await setDoc(doc(db, "sharedMeetings", shareToken), {
+      shareToken,
+      meetingId: meeting.id,
+      ownerId: uid,
+      shareEnabled: true,
+      sharedAt,
+      title: (meeting.title || "Untitled Meeting").slice(0, 200),
+      date: (meeting.date || "").slice(0, 80),
+      duration: (meeting.duration || "00:00").slice(0, 32),
+      recordingSource: meeting.captureSource || "microphone",
+      participants: (meeting.participants || []).slice(0, 50),
+      summary: (meeting.summary || "").slice(0, 25000),
+      keyTopics: (meeting.keyTopics || []).slice(0, 40),
+      keyPoints: (meeting.keyPoints || []).slice(0, 60),
+      decisions: (meeting.decisions || []).slice(0, 60),
+      unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
+      uncertainties: (meeting.uncertainties || []).slice(0, 40),
+      actionItems: (meeting.actionItems || []).slice(0, 100),
+      transcript: (meeting.transcript || []).slice(0, 500),
+      sentiment: (meeting.sentiment || "Productive").slice(0, 64),
+      createdAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, path);
+  }
+}
+
+export async function revokeSharedMeetingSnapshot(shareToken: string): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `sharedMeetings/${shareToken}`;
+  try {
+    await deleteDoc(doc(db, "sharedMeetings", shareToken));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}
+
+export async function fetchSharedMeetingFromFirestore(
+  shareToken: string
+): Promise<MeetingRecord | null> {
+  try {
+    const db = requireFirestoreInstance();
+    const snap = await getDoc(doc(db, "sharedMeetings", shareToken));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    if (!data?.shareEnabled) return null;
+    return mapFirestoreDocToMeeting(data.meetingId || snap.id, data);
+  } catch {
+    return null;
+  }
+}
+
+export async function uploadMeetingRecordingToStorage(
+  uid: string,
+  meetingId: string,
+  blob: Blob,
+  mimeType: string
+): Promise<{
+  recordingPath: string;
+  recordingMimeType: string;
+  recordingSizeBytes: number;
+} | null> {
+  if (!storage || !blob || blob.size === 0) return null;
+  const cleanMime = (mimeType || blob.type || "audio/webm").split(";")[0].trim();
+  const ext = cleanMime.includes("mp4") ? "m4a" : "webm";
+  const recordingPath = `recordings/${uid}/${meetingId}/recording.${ext}`;
+  const storageRef = ref(storage, recordingPath);
+
+  await uploadBytes(storageRef, blob, {
+    contentType: cleanMime || "audio/webm",
+    customMetadata: {
+      ownerId: uid,
+      meetingId,
+    },
+  });
+
+  const db = requireFirestoreInstance();
+  await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+    recordingPath,
+    recordingMimeType: cleanMime,
+    recordingSizeBytes: blob.size,
+    updatedAt: serverTimestamp(),
+  }).catch(() => {});
+
+  return {
+    recordingPath,
+    recordingMimeType: cleanMime,
+    recordingSizeBytes: blob.size,
+  };
+}
+
+export async function getMeetingRecordingDownloadUrl(
+  recordingPath: string
+): Promise<string> {
+  if (!storage) {
+    throw new Error("Firebase Storage is not configured.");
+  }
+  const storageRef = ref(storage, recordingPath);
+  return getDownloadURL(storageRef);
+}
+
+export async function deleteMeetingRecordingFromStorage(
+  recordingPath?: string
+): Promise<void> {
+  if (!storage || !recordingPath) return;
+  try {
+    await deleteObject(ref(storage, recordingPath));
+  } catch {
+    // Ignore already-deleted or missing storage object
+  }
+}
+
+export async function deleteMeetingFromFirestore(
+  uid: string,
+  meeting: Pick<MeetingRecord, "id" | "shareToken" | "recordingPath" | "transcriptInSubcollection">
+): Promise<void> {
+  const db = requireFirestoreInstance();
+
+  if (meeting.recordingPath) {
+    await deleteMeetingRecordingFromStorage(meeting.recordingPath);
+  }
+
+  if (meeting.shareToken) {
+    await deleteDoc(doc(db, "sharedMeetings", meeting.shareToken)).catch(() => {});
+  }
+
+  if (meeting.transcriptInSubcollection) {
+    try {
+      const segsSnap = await getDocs(
+        collection(db, "users", uid, "meetings", meeting.id, "transcriptSegments")
+      );
+      if (!segsSnap.empty) {
+        const batch = writeBatch(db);
+        segsSnap.docs.forEach((d) => batch.delete(d.ref));
+        await batch.commit();
+      }
+    } catch {
+      // Continue deleting parent document
+    }
+  }
+
+  const path = `users/${uid}/meetings/${meeting.id}`;
+  try {
+    await deleteDoc(doc(db, "users", uid, "meetings", meeting.id));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, path);
+  }
+}

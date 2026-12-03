@@ -364,6 +364,11 @@ export interface AudioChunkPayload {
   audioBase64: string;
 }
 
+export interface RecordedAudioResult {
+  blob: Blob;
+  mimeType: string;
+}
+
 export class AudioCapturePipeline {
   private fullStream: MediaStream;
   private audioStream: MediaStream;
@@ -373,6 +378,9 @@ export class AudioCapturePipeline {
   private processorNode: ScriptProcessorNode | null = null;
   private silenceGain: GainNode | null = null;
   private spectrumRafId: number | null = null;
+  private mediaRecorder: MediaRecorder | null = null;
+  private recordedChunks: Blob[] = [];
+  private recordedMimeType = "audio/webm";
 
   private pcmChunks: Int16Array[] = [];
   private accumulatedSamples = 0;
@@ -495,6 +503,32 @@ export class AudioCapturePipeline {
       this.spectrumRafId = requestAnimationFrame(updateSpectrum);
     }
 
+    // Start single-stream MediaRecorder for optional encrypted user Storage archive
+    if (typeof MediaRecorder !== "undefined") {
+      try {
+        const preferredTypes = [
+          "audio/webm;codecs=opus",
+          "audio/webm",
+          "audio/mp4",
+        ];
+        const chosenType = preferredTypes.find((t) => MediaRecorder.isTypeSupported(t));
+        const recorder = chosenType
+          ? new MediaRecorder(this.audioStream, { mimeType: chosenType })
+          : new MediaRecorder(this.audioStream);
+        this.recordedMimeType = recorder.mimeType || chosenType || "audio/webm";
+        this.recordedChunks = [];
+        recorder.ondataavailable = (ev) => {
+          if (ev.data && ev.data.size > 0) {
+            this.recordedChunks.push(ev.data);
+          }
+        };
+        recorder.start(2000);
+        this.mediaRecorder = recorder;
+      } catch {
+        this.mediaRecorder = null;
+      }
+    }
+
     // Watch for browser stopping capture (user stops sharing or unplugs mic)
     for (const track of this.fullStream.getTracks()) {
       track.addEventListener("ended", () => {
@@ -515,6 +549,17 @@ export class AudioCapturePipeline {
       this.emitBufferedChunk(true);
       this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
       this.onLevel?.(0, false);
+      if (this.mediaRecorder && this.mediaRecorder.state === "recording") {
+        try {
+          this.mediaRecorder.pause();
+        } catch {}
+      }
+    } else if (!paused && this.paused) {
+      if (this.mediaRecorder && this.mediaRecorder.state === "paused") {
+        try {
+          this.mediaRecorder.resume();
+        } catch {}
+      }
     }
     this.paused = paused;
   }
@@ -569,10 +614,46 @@ export class AudioCapturePipeline {
     });
   }
 
-  async stop(): Promise<void> {
-    if (this.stopped) return;
+  async stop(): Promise<RecordedAudioResult | null> {
+    if (this.stopped) return null;
     this.stopped = true;
     this.emitBufferedChunk(true);
+
+    let recordedResult: RecordedAudioResult | null = null;
+    if (this.mediaRecorder && this.mediaRecorder.state !== "inactive") {
+      const rec = this.mediaRecorder;
+      recordedResult = await new Promise<RecordedAudioResult | null>((resolve) => {
+        const timer = setTimeout(() => {
+          if (this.recordedChunks.length > 0) {
+            resolve({
+              blob: new Blob(this.recordedChunks, { type: this.recordedMimeType }),
+              mimeType: this.recordedMimeType,
+            });
+          } else {
+            resolve(null);
+          }
+        }, 1200);
+        rec.onstop = () => {
+          clearTimeout(timer);
+          if (this.recordedChunks.length > 0) {
+            resolve({
+              blob: new Blob(this.recordedChunks, { type: this.recordedMimeType }),
+              mimeType: this.recordedMimeType,
+            });
+          } else {
+            resolve(null);
+          }
+        };
+        try {
+          rec.stop();
+        } catch {
+          clearTimeout(timer);
+          resolve(null);
+        }
+      });
+    }
+    this.mediaRecorder = null;
+    this.recordedChunks = [];
 
     if (this.spectrumRafId !== null) {
       cancelAnimationFrame(this.spectrumRafId);
@@ -607,6 +688,8 @@ export class AudioCapturePipeline {
 
     this.fullStream.getTracks().forEach((t) => t.stop());
     this.audioStream.getTracks().forEach((t) => t.stop());
+
+    return recordedResult;
   }
 }
 
@@ -636,6 +719,7 @@ export class MeetingCaptureSocket {
     speakers: string[];
     lastSeq: number;
   };
+  private getAuthToken?: () => Promise<string | undefined>;
   private onMessage: (msg: ServerWsMessage) => void;
   private onStateChange: (state: WsConnectionState, attempt?: number) => void;
   private onReconnectExhausted?: (reason: string) => void;
@@ -650,12 +734,14 @@ export class MeetingCaptureSocket {
       speakers: string[];
       lastSeq: number;
     };
+    getAuthToken?: () => Promise<string | undefined>;
     onMessage: (msg: ServerWsMessage) => void;
     onStateChange: (state: WsConnectionState, attempt?: number) => void;
     onReconnectExhausted?: (reason: string) => void;
   }) {
     this.sessionId = options.sessionId;
     this.getSyncPayload = options.getSyncPayload;
+    this.getAuthToken = options.getAuthToken;
     this.onMessage = options.onMessage;
     this.onStateChange = options.onStateChange;
     this.onReconnectExhausted = options.onReconnectExhausted;
@@ -745,7 +831,7 @@ export class MeetingCaptureSocket {
       }
     }, CONNECT_TIMEOUT_MS);
 
-    ws.onopen = () => {
+    ws.onopen = async () => {
       if (this.connectTimeoutTimer) {
         clearTimeout(this.connectTimeoutTimer);
         this.connectTimeoutTimer = null;
@@ -754,6 +840,14 @@ export class MeetingCaptureSocket {
         try {
           ws.close();
         } catch {}
+        return;
+      }
+
+      const authToken = this.getAuthToken
+        ? await this.getAuthToken().catch(() => undefined)
+        : undefined;
+
+      if (this.closedByClient || ws.readyState !== WebSocket.OPEN) {
         return;
       }
 
@@ -770,6 +864,7 @@ export class MeetingCaptureSocket {
             sessionId: this.sessionId,
             title: sync.title,
             source: sync.source,
+            authToken,
           } satisfies ClientWsMessage)
         );
       } else {
@@ -782,6 +877,7 @@ export class MeetingCaptureSocket {
             transcript: sync.transcript,
             speakers: sync.speakers,
             lastSeq: sync.lastSeq,
+            authToken,
           } satisfies ClientWsMessage)
         );
       }

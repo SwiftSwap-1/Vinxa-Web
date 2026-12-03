@@ -21,10 +21,13 @@ interface StoreFileShape {
 const DATA_DIR = path.resolve(process.cwd(), ".data");
 const STORE_PATH = path.join(DATA_DIR, "meetings-store.json");
 
-// Firebase Web API key from client app config (public project identifier for Auth token lookup)
-const FIREBASE_AUTH_API_KEY =
-  (process.env.FIREBASE_WEB_API_KEY || "").trim() ||
-  "AIzaSyDm76quO2f60h8gfk4yGBzogQ9nJucmZmQ";
+export function getFirebaseAuthApiKey(): string {
+  return (
+    process.env.FIREBASE_WEB_API_KEY ||
+    process.env.VITE_FIREBASE_API_KEY ||
+    ""
+  ).trim();
+}
 
 const verifiedTokenCache = new Map<
   string,
@@ -84,10 +87,15 @@ export async function verifyFirebaseBearerToken(
     return { uid: cached.uid, email: cached.email };
   }
 
+  const apiKey = getFirebaseAuthApiKey();
+  if (!apiKey) {
+    return null;
+  }
+
   try {
     const res = await fetch(
       `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(
-        FIREBASE_AUTH_API_KEY
+        apiKey
       )}`,
       {
         method: "POST",
@@ -127,7 +135,7 @@ export function syncMeetingsForUser(uid: string, meetings: MeetingRecord[]) {
   if (!Array.isArray(meetings)) return;
 
   for (const incoming of meetings) {
-    if (!incoming?.id || incoming.id === "preset-1") continue;
+    if (!incoming?.id) continue;
     const key = makeKey(uid, incoming.id);
     const existing = store.meetings[key];
 
