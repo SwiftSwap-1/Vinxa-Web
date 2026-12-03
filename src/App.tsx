@@ -2001,7 +2001,11 @@ ${
 
   // LANDING PAGE & AUTH PORTAL
   if (!currentUser) {
-    if (!showAuthPortal) {
+    const isPwaStandalone =
+      (typeof window !== "undefined" && window.matchMedia("(display-mode: standalone)").matches) ||
+      (typeof navigator !== "undefined" && (navigator as any).standalone === true);
+
+    if (!showAuthPortal && !isPwaStandalone) {
       return (
         <LandingPage
           onOpenAuth={(mode) => {
@@ -2018,19 +2022,21 @@ ${
 
     return (
       <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex flex-col items-center justify-center p-4 selection:bg-indigo-500 selection:text-white">
-        <div className="max-w-md w-full mb-3">
-          <button
-            type="button"
-            onClick={() => {
-              setAuthError("");
-              setShowAuthPortal(false);
-            }}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-          >
-            <ArrowLeft className="w-3.5 h-3.5" />
-            <span>Back to overview</span>
-          </button>
-        </div>
+        {!isPwaStandalone && (
+          <div className="max-w-md w-full mb-3">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthError("");
+                setShowAuthPortal(false);
+              }}
+              className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+            >
+              <ArrowLeft className="w-3.5 h-3.5" />
+              <span>Back to overview</span>
+            </button>
+          </div>
+        )}
         <div className="max-w-md w-full bg-white dark:bg-[#111114] border border-zinc-200 dark:border-zinc-800/90 rounded-xl p-7 space-y-6">
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-2.5">

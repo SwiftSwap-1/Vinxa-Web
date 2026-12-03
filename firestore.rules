@@ -265,7 +265,7 @@ service cloud.firestore {
       // User-Scoped Private Meetings
       match /meetings/{meetingId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(meetingId);
-        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow list: if isOwner(userId);
         allow create: if isOwner(userId)
           && isValidId(userId)
           && isValidId(meetingId)
