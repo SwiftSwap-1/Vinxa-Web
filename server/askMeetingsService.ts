@@ -185,7 +185,6 @@ Follow these strict rules without exception:
       },
       required: ["answer", "referencedMeetingIds"],
     },
-    thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
   };
 
   let response;

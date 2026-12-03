@@ -375,7 +375,6 @@ User Question: ${question.trim()}`;
         config: {
           systemInstruction:
             "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 

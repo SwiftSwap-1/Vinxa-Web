@@ -355,7 +355,6 @@ Strict Grounding Rules:
           "emergingActionItems",
         ],
       },
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     },
   });
 
@@ -479,7 +478,6 @@ Strict Grounding Rules:
           "sentiment",
         ],
       },
-      thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
     },
   });
 
