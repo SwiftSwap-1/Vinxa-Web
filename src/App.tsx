@@ -3184,9 +3184,6 @@ ${
                   <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 [text-wrap:balance]">
                     Welcome back, {currentUser.username}
                   </h1>
-                  <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                    Capture live browser tab or microphone meetings, review grounded summaries and decisions, or search your saved archive.
-                  </p>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2.5 shrink-0">
