@@ -995,10 +995,10 @@ export class AudioCapturePipeline {
 
 // --- Bounded, Heartbeat-Protected WebSocket Client ---
 
-const MAX_RECONNECT_ATTEMPTS = 5;
-const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000];
-const CONNECT_TIMEOUT_MS = 8000;
-const HEARTBEAT_INTERVAL_MS = 20000;
+const MAX_RECONNECT_ATTEMPTS = 8;
+const RECONNECT_DELAYS_MS = [800, 1500, 3000, 5000, 8000, 12000, 15000, 20000];
+const CONNECT_TIMEOUT_MS = 10000;
+const HEARTBEAT_INTERVAL_MS = 15000;
 const MAX_PENDING_MESSAGES = 20;
 
 export class MeetingCaptureSocket {

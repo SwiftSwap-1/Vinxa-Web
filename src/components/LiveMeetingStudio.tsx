@@ -185,7 +185,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         };
       case "reconnecting":
         return {
-          label: `Reconnecting (${wsReconnectAttempt}/5)`,
+          label: `Reconnecting (${wsReconnectAttempt}/8)`,
           classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
           dot: "bg-amber-500",
         };
@@ -288,7 +288,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               {wsState === "connected"
                 ? "Near-Real-Time Stream"
                 : wsState === "reconnecting"
-                ? `Reconnecting (${wsReconnectAttempt}/5) · HTTP Fallback`
+                ? `Reconnecting (${wsReconnectAttempt}/8) · HTTP Fallback`
                 : wsState === "connecting"
                 ? "Connecting Stream..."
                 : wsState === "failed"
