@@ -342,7 +342,11 @@ export async function createAppServer(options?: {
       return res.json(report);
     } catch (error: any) {
       const info = extractGeminiErrorMessage(error);
-      console.error("Gemini summarize error:", info.message);
+      if (info.status === 503) {
+        console.warn("Gemini summarize unavailable:", info.message);
+      } else {
+        console.error("Gemini summarize error:", info.message);
+      }
       return res.status(info.status).json({ error: info.message });
     }
   });
@@ -402,7 +406,11 @@ User Question: ${question.trim()}`;
       });
     } catch (error: any) {
       const info = extractGeminiErrorMessage(error);
-      console.error("Gemini QA error:", info.message);
+      if (info.status === 503) {
+        console.warn("Gemini QA unavailable:", info.message);
+      } else {
+        console.error("Gemini QA error:", info.message);
+      }
       return res.status(info.status).json({ error: info.message });
     }
   });
@@ -446,7 +454,11 @@ User Question: ${question.trim()}`;
       return res.json(result);
     } catch (error: any) {
       const info = extractGeminiErrorMessage(error);
-      console.error("Gemini transcribe error:", info.message);
+      if (info.status === 503) {
+        console.warn("Gemini transcribe unavailable:", info.message);
+      } else {
+        console.error("Gemini transcribe error:", info.message);
+      }
       return res.status(info.status).json({ error: info.message });
     }
   });
@@ -462,7 +474,11 @@ User Question: ${question.trim()}`;
       return res.json(result);
     } catch (error: any) {
       const status = error?.status || 500;
-      console.error("Ask across meetings error:", error?.message || error);
+      if (status === 503) {
+        console.warn("Ask across meetings unavailable:", error?.message || error);
+      } else {
+        console.error("Ask across meetings error:", error?.message || error);
+      }
       return res.status(status).json({
         error: error?.message || "Failed to query saved meetings.",
       });

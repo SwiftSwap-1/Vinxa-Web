@@ -1,4 +1,4 @@
-import { getFirebaseAuthHeaders, parseJsonResponse } from "./meetingsApi";
+import { getFirebaseAuthHeaders, postGeminiApi } from "./meetingsApi";
 
 export interface SavedMeeting {
   id: string;
@@ -66,16 +66,15 @@ export async function askAcrossMeetingsClient(
       })),
   }));
 
-  const res = await fetch("/api/gemini/ask-meetings", {
-    method: "POST",
-    headers,
-    body: JSON.stringify({ question, meetings: compactMeetings, history }),
-  });
-
-  const data = await parseJsonResponse<{
+  const data = await postGeminiApi<{
     answer?: string;
     referencedMeetings?: ReferencedMeeting[];
-  }>(res, "Unable to query saved meetings.");
+  }>(
+    "/api/gemini/ask-meetings",
+    headers,
+    { question, meetings: compactMeetings, history },
+    "Unable to query saved meetings."
+  );
 
   return {
     answer: data.answer || "No answer returned.",

@@ -110,7 +110,7 @@ import {
   deleteMeetingServerApi,
   enableMeetingShareApi,
   getFirebaseAuthHeaders,
-  parseJsonResponse,
+  postGeminiApi,
   revokeMeetingShareApi,
   searchMeetingsApi,
   syncMeetingsToServer,
@@ -1173,10 +1173,14 @@ function VinxaApp() {
         try {
           setInFlightChunks((c) => c + 1);
           const authHeaders = await getFirebaseAuthHeaders();
-          const res = await fetch("/api/gemini/transcribe", {
-            method: "POST",
-            headers: { "Content-Type": "application/json", ...authHeaders },
-            body: JSON.stringify({
+          const data = await postGeminiApi<{
+            utterances?: TranscriptItem[];
+            text?: string;
+            speakers?: string[];
+          }>(
+            "/api/gemini/transcribe",
+            { "Content-Type": "application/json", ...authHeaders },
+            {
               audioBase64: chunk.audioBase64,
               mimeType: chunk.mimeType,
               sessionId: sessionIdRef.current,
@@ -1188,13 +1192,9 @@ function VinxaApp() {
                 .slice(-6)
                 .map((t) => ({ speaker: t.speaker, text: t.text })),
               acousticFeatures: chunk.acousticFeatures,
-            }),
-          });
-          const data = await parseJsonResponse<{
-            utterances?: TranscriptItem[];
-            text?: string;
-            speakers?: string[];
-          }>(res, "Audio transcription failed.");
+            },
+            "Audio transcription failed."
+          );
 
           const utterances: TranscriptItem[] = Array.isArray(data?.utterances)
             ? data.utterances.map((u: TranscriptItem, idx: number) => ({
@@ -1761,17 +1761,14 @@ function VinxaApp() {
 
     try {
       const authHeaders = await getFirebaseAuthHeaders();
-      const res = await fetch("/api/gemini/summarize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders },
-        body: JSON.stringify({
+      const data = await postGeminiApi<MeetingSummaryReport>(
+        "/api/gemini/summarize",
+        { "Content-Type": "application/json", ...authHeaders },
+        {
           title: targetMeeting.title,
           transcript: targetMeeting.transcript,
           participants: targetMeeting.participants,
-        }),
-      });
-      const data = await parseJsonResponse<MeetingSummaryReport>(
-        res,
+        },
         "AI summary generation failed."
       );
 
@@ -1959,17 +1956,14 @@ function VinxaApp() {
       try {
         reportError = "";
         const authHeaders = await getFirebaseAuthHeaders();
-        const res = await fetch("/api/gemini/summarize", {
-          method: "POST",
-          headers: { "Content-Type": "application/json", ...authHeaders },
-          body: JSON.stringify({
+        finalReport = await postGeminiApi<MeetingSummaryReport>(
+          "/api/gemini/summarize",
+          { "Content-Type": "application/json", ...authHeaders },
+          {
             title: activeTitle,
             transcript: finalTranscript,
             participants: finalSpeakers,
-          }),
-        });
-        finalReport = await parseJsonResponse<MeetingSummaryReport>(
-          res,
+          },
           "AI summary generation failed."
         );
       } catch (err: any) {
@@ -2338,17 +2332,14 @@ ${
     setQaAnswer("");
     try {
       const authHeaders = await getFirebaseAuthHeaders();
-      const res = await fetch("/api/gemini/qa", {
-        method: "POST",
-        headers: { "Content-Type": "application/json", ...authHeaders },
-        body: JSON.stringify({
+      const data = await postGeminiApi<{ answer?: string }>(
+        "/api/gemini/qa",
+        { "Content-Type": "application/json", ...authHeaders },
+        {
           question: qaQuestion,
           transcript: selectedMeeting.transcript,
           summary: selectedMeeting.summary,
-        }),
-      });
-      const data = await parseJsonResponse<{ answer?: string }>(
-        res,
+        },
         "Unable to answer question right now."
       );
       setQaAnswer(data.answer || "No response received.");

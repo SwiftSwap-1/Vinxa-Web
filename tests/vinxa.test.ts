@@ -22,7 +22,7 @@ import {
   parseDiarizedTranscriptionOutput,
 } from "../server/meetingCaptureService";
 import { createAppServer } from "../server";
-import { parseJsonResponse } from "../src/utils/httpUtils";
+import { parseJsonResponse, postGeminiApi } from "../src/utils/httpUtils";
 import workerModule from "../worker.js";
 import type { MeetingRecord } from "../src/types/meeting";
 
@@ -295,6 +295,49 @@ test("Express & WebSocket E2E: enforces auth/validation, shares links safely, an
       () => parseJsonResponse(new Response("<!doctype html><html></html>", { status: 200 }), "Search failed."),
       /HTML instead of JSON/
     );
+
+    // postGeminiApi falls back to worker URL when primary returns HTML or 503 missing-key
+    const prevTestFetch = globalThis.fetch;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.startsWith("https://worker.example")) {
+          return new Response(JSON.stringify({ answer: "Worker answered." }), { status: 200 });
+        }
+        return new Response("<!doctype html><html></html>", { status: 200 });
+      }) as typeof fetch;
+
+      const htmlFallback = await postGeminiApi<{ answer: string }>(
+        "/api/gemini/qa",
+        { "Content-Type": "application/json" },
+        { question: "test" },
+        "QA failed.",
+        "https://worker.example"
+      );
+      assert.equal(htmlFallback.answer, "Worker answered.");
+
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.startsWith("https://worker.example")) {
+          return new Response(JSON.stringify({ answer: "Worker 503 fallback." }), { status: 200 });
+        }
+        return new Response(
+          JSON.stringify({ error: "Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets." }),
+          { status: 503 }
+        );
+      }) as typeof fetch;
+
+      const missingKeyFallback = await postGeminiApi<{ answer: string }>(
+        "/api/gemini/qa",
+        { "Content-Type": "application/json" },
+        { question: "test" },
+        "QA failed.",
+        "https://worker.example"
+      );
+      assert.equal(missingKeyFallback.answer, "Worker 503 fallback.");
+    } finally {
+      globalThis.fetch = prevTestFetch;
+    }
 
     // 2. Test /api/meetings/sync -> share -> /api/shared/:token -> revoke
     const meeting: MeetingRecord = {
@@ -605,6 +648,7 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
     assert.equal(askRes.status, 200);
     const askJson = (await askRes.json()) as any;
     assert.equal(askJson.referencedMeetings.length, 1);
+    assert.equal(askJson.referencedMeetings[0].id, "m-1");
     assert.equal(askJson.referencedMeetings[0].meetingId, "m-1");
 
     // Summarize uses gemini-4-hydrogen (never gemini-1.5-flash)

@@ -120,6 +120,30 @@ function parseDiarizedLines(rawText, speakerAliases) {
   return utterances;
 }
 
+function safeParseJsonObject(raw) {
+  const text = String(raw || "").trim();
+  if (!text) return {};
+  try {
+    return JSON.parse(text);
+  } catch {
+    const cleaned = text.replace(/```json/gi, "").replace(/```/g, "").trim();
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const start = cleaned.indexOf("{");
+      const end = cleaned.lastIndexOf("}");
+      if (start !== -1 && end > start) {
+        try {
+          return JSON.parse(cleaned.slice(start, end + 1));
+        } catch {
+          return {};
+        }
+      }
+      return {};
+    }
+  }
+}
+
 async function verifyFirebaseAuth(request, env) {
   const firebaseKey = String(env.FIREBASE_WEB_API_KEY || env.VITE_FIREBASE_API_KEY || "").trim();
   if (!firebaseKey) {
@@ -214,8 +238,9 @@ export default {
       ) => {
         let model = primaryModel;
         let lastError = "Gemini API error";
+        let lastStatus = 502;
 
-        for (let attempt = 0; attempt < 3; attempt++) {
+        for (let attempt = 0; attempt < 4; attempt++) {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
             apiKey
           )}`;
@@ -246,20 +271,29 @@ export default {
             return data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
           }
 
+          lastStatus = res.status;
           lastError = data?.error?.message || `Gemini API error (${res.status})`;
-          if (fallbackModel && model !== fallbackModel && (res.status === 404 || res.status === 429 || res.status === 503)) {
+          if (
+            fallbackModel &&
+            model !== fallbackModel &&
+            (res.status === 404 || res.status === 429 || res.status === 503)
+          ) {
             model = fallbackModel;
+            await new Promise((r) => setTimeout(r, 250));
             continue;
           }
-          if (attempt < 2 && (res.status === 429 || res.status === 503)) {
-            await new Promise((r) => setTimeout(r, 350 * Math.pow(2, attempt)));
+          if (attempt < 3 && (res.status === 429 || res.status === 503)) {
+            const delayMs = 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+            await new Promise((r) => setTimeout(r, delayMs));
             continue;
           }
           const err = new Error(lastError);
-          err.status = res.status;
+          err.status = lastStatus;
           throw err;
         }
-        throw new Error(lastError);
+        const err = new Error(lastError);
+        err.status = lastStatus;
+        throw err;
       };
 
       // --- 1. Meeting Summarization & Intelligence ---
@@ -341,7 +375,7 @@ Extract:
           schema
         );
 
-        const parsed = JSON.parse(rawText || "{}");
+        const parsed = safeParseJsonObject(rawText);
         return jsonResponse({
           summary: String(parsed.summary || "").trim() || "Summary unavailable.",
           keyTopics: Array.isArray(parsed.keyTopics) ? parsed.keyTopics : [],
@@ -513,16 +547,22 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
 
         const meetingsContext = meetingsList
           .slice(0, 20)
-          .map(
-            (m) =>
-              `Meeting ID: ${m.id}\nTitle: ${m.title}\nDate: ${m.date}\nSpeakers: ${(m.participants || []).join(", ")}\nSummary: ${m.summary}\nDecisions: ${(m.decisions || []).join("; ")}\nAction Items: ${(m.actionItems || []).map((a) => `${a.task} (@${a.assignee})`).join("; ")}`
-          )
+          .map((m) => {
+            const transcriptLines = Array.isArray(m.transcript)
+              ? m.transcript
+                  .filter((t) => !t?.isSystemNote && t?.text)
+                  .slice(0, 80)
+                  .map((t) => `  [${t.timestamp}] ${t.speaker}: ${t.text}`)
+                  .join("\n")
+              : "";
+            return `Meeting ID: ${m.id}\nTitle: ${m.title}\nDate: ${m.date}\nSpeakers: ${(m.participants || []).join(", ")}\nSummary: ${m.summary}\nDecisions: ${(m.decisions || []).join("; ")}\nAction Items: ${(m.actionItems || []).map((a) => `${a.task} (@${a.assignee})`).join("; ")}${transcriptLines ? `\nTranscript:\n${transcriptLines}` : ""}`;
+          })
           .join("\n\n---\n\n");
 
         const historyBlock = Array.isArray(history) && history.length > 0
           ? `Previous turns:\n${history
               .slice(-6)
-              .map((h) => `${h.role}: ${h.content}`)
+              .map((h) => `${h.role === "assistant" ? "Assistant" : "User"}: ${h.text ?? h.content ?? ""}`)
               .join("\n")}\n\n`
           : "";
 
@@ -545,13 +585,14 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
           schema
         );
 
-        const parsed = JSON.parse(raw || "{}");
+        const parsed = safeParseJsonObject(raw);
         const refIds = new Set(
           Array.isArray(parsed.referencedMeetingIds) ? parsed.referencedMeetingIds : []
         );
         const referencedMeetings = meetingsList
           .filter((m) => refIds.has(m.id))
           .map((m) => ({
+            id: m.id,
             meetingId: m.id,
             title: m.title,
             date: m.date,

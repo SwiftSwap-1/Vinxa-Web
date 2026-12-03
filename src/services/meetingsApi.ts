@@ -1,9 +1,9 @@
 import { auth } from "../lib/firebase";
 import { fetchSharedMeetingFromFirestore } from "./firestoreMeetings";
-import { parseJsonResponse } from "../utils/httpUtils";
+import { parseJsonResponse, postGeminiApi } from "../utils/httpUtils";
 import type { MeetingRecord, SearchResultItem } from "../types/meeting";
 
-export { parseJsonResponse };
+export { parseJsonResponse, postGeminiApi };
 
 export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> {
   const user = auth?.currentUser;
