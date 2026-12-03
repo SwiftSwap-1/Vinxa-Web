@@ -2513,20 +2513,27 @@ ${
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Navigation Bar */}
         <header className="h-14 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] sticky top-0 z-30 px-4 sm:px-6 flex items-center justify-between gap-3 no-print">
-          <div className="flex items-center gap-5 min-w-0">
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentView("dashboard");
-                setMobileMenuOpen(false);
-              }}
-              className="lg:hidden flex items-center gap-2 shrink-0 whitespace-nowrap"
-            >
-              <BrandMark className="w-7 h-7 shrink-0" />
-              <span className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="lg:hidden flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
+                className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
+                aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
+              >
+                {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCurrentView("dashboard");
+                  setMobileMenuOpen(false);
+                }}
+                className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap"
+              >
                 Vinxa Live
-              </span>
-            </button>
+              </button>
+            </div>
 
             <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
               <button
@@ -2615,15 +2622,6 @@ ${
                 <span className="sm:hidden">New</span>
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-              className="md:hidden p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-              aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-            >
-              {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
-            </button>
           </div>
         </header>
 
