@@ -366,9 +366,9 @@ const PAGE_SEO_META: Record<
     path: "/security",
   },
   company: {
-    title: "About EVOCS & FAQ — Vinxa Live",
+    title: "About Vinxa & FAQ — Vinxa Live",
     description:
-      "Meet EVOCS, the team behind Vinxa Live, read answers to common capture questions, or send an enterprise team inquiry.",
+      "Learn about Vinxa Live, read answers to common capture questions, or send a team inquiry.",
     path: "/company",
   },
 };
@@ -902,7 +902,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-12 items-stretch">
                   <div className="lg:col-span-6 flex flex-col justify-center space-y-6">
                     <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                      <span>Vinxa Live by EVOCS</span>
+                      <span>Vinxa Live</span>
                       <span aria-hidden="true">·</span>
                       <span>Real-Time Transcription</span>
                       <span aria-hidden="true">·</span>
@@ -1629,7 +1629,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
               <div className="lg:col-span-6 flex flex-col justify-center space-y-5">
                 <div className="flex items-center gap-2 text-xs font-medium text-indigo-600 dark:text-indigo-400">
                   <Building2 className="w-4 h-4" />
-                  <span>About EVOCS · Vinxa Live</span>
+                  <span>About Vinxa · Vinxa Live</span>
                 </div>
                 <h1
                   className="font-bold tracking-tight text-zinc-900 dark:text-zinc-100 leading-[1.08]"
@@ -1641,23 +1641,23 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   Focused meeting intelligence without workspace bloat.
                 </h1>
                 <p className="text-base text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                  Vinxa Live is the dedicated meeting intelligence layer within the EVOCS platform. Instead of bundling a cluttered CRM or project tracker, we focus on making live audio capture, speaker attribution, grounded summaries, and searchable meeting notes dependable every day.
+                  Vinxa Live is a dedicated meeting intelligence workspace built by Vinxa. Instead of bundling a cluttered CRM or project tracker, we focus on making live audio capture, speaker attribution, grounded summaries, and searchable meeting notes dependable every day.
                 </p>
                 <div className="grid grid-cols-3 gap-4 pt-3 border-t border-zinc-200 dark:border-zinc-800">
                   <div>
                     <p className="font-mono tabular-nums text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                      EVOCS
+                      Vinxa
                     </p>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                      Engineering organization
+                      Meeting intelligence suite
                     </p>
                   </div>
                   <div>
                     <p className="font-mono tabular-nums text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                      Web Track
+                      Web Studio
                     </p>
                     <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                      Browser-native studio
+                      Browser-native capture
                     </p>
                   </div>
                   <div>
@@ -1685,7 +1685,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center">
                       <Building2 className="w-10 h-10 text-indigo-600 dark:text-indigo-400 mb-3" />
                       <p className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                        EVOCS · Vinxa Live
+                        Vinxa · Vinxa Live
                       </p>
                     </div>
                   )}
@@ -1861,7 +1861,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                 </span>
               </div>
               <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed max-w-sm">
-                Meeting intelligence by EVOCS. Real-time browser tab and microphone capture, speaker attribution, grounded decisions, and private cloud records.
+                Meeting intelligence by Vinxa. Real-time browser tab and microphone capture, speaker attribution, grounded decisions, and private cloud records.
               </p>
             </div>
 
@@ -1940,7 +1940,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                     onClick={() => navigateToPage("company")}
                     className="hover:text-zinc-900 dark:hover:text-zinc-200 transition-colors"
                   >
-                    About EVOCS &amp; Contact
+                    About Vinxa &amp; Contact
                   </button>
                 </li>
                 <li>
@@ -1966,7 +1966,7 @@ export const LandingPage: React.FC<LandingPageProps> = ({
           </div>
 
           <div className="pt-6 border-t border-zinc-200 dark:border-zinc-800/80 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500 dark:text-zinc-400">
-            <p>© {new Date().getFullYear()} EVOCS · Vinxa Live. All rights reserved.</p>
+            <p>© {new Date().getFullYear()} Vinxa · Vinxa Live. All rights reserved.</p>
             <button
               type="button"
               onClick={onToggleDarkMode}

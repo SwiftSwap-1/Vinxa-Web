@@ -90,19 +90,23 @@ function createRateLimiter(options: {
 }
 
 function resolvePublicOrigin(req: Request): string {
+  const forwardedProto = (req.headers["x-forwarded-proto"] as string)
+    ?.split(",")[0]
+    ?.trim();
+  const forwardedHost = (req.headers["x-forwarded-host"] as string)
+    ?.split(",")[0]
+    ?.trim();
+  const host = forwardedHost || req.get("host") || "";
+  if (host && !host.startsWith("localhost") && !host.startsWith("127.0.0.1")) {
+    const protocol = forwardedProto || req.protocol || "https";
+    return `${protocol}://${host}`;
+  }
   const configured = process.env.APP_URL?.trim().replace(/\/+$/, "");
   if (configured && /^https?:\/\//i.test(configured)) {
     return configured;
   }
-  const forwardedProto = (req.headers["x-forwarded-proto"] as string)
-    ?.split(",")[0]
-    ?.trim();
-  const protocol = forwardedProto || req.protocol || "https";
-  const forwardedHost = (req.headers["x-forwarded-host"] as string)
-    ?.split(",")[0]
-    ?.trim();
-  const host = forwardedHost || req.get("host") || "localhost:3000";
-  return `${protocol}://${host}`;
+  const protocol = forwardedProto || req.protocol || "http";
+  return `${protocol}://${host || "localhost:3000"}`;
 }
 
 function escapeHtmlAttr(value: string): string {
@@ -127,7 +131,7 @@ function injectSeoMeta(
 ): string {
   const normalizedPath = requestPath.startsWith("/") ? requestPath : `/${requestPath}`;
   const canonicalUrl = `${origin}${normalizedPath}`;
-  const ogImageUrl = `${origin}/og-preview.png`;
+  const ogImageUrl = `${origin}/og-preview.jpg`;
   const logoUrl = `${origin}/logo-512.png`;
 
   let output = html
@@ -141,8 +145,8 @@ function injectSeoMeta(
     .replace(/<meta property="og:logo" content="[^"]*"\s*\/?>/i, `<meta property="og:logo" content="${escapeHtmlAttr(logoUrl)}" />`)
     .replace(/<meta name="twitter:image" content="[^"]*"\s*\/?>/i, `<meta name="twitter:image" content="${escapeHtmlAttr(ogImageUrl)}" />`)
     .replace(/"url":\s*"\/"/g, `"url": ${JSON.stringify(origin + "/")}`)
-    .replace(/"image":\s*"\/og-preview\.png"/g, `"image": ${JSON.stringify(ogImageUrl)}`)
-    .replace(/"screenshot":\s*"\/og-preview\.png"/g, `"screenshot": ${JSON.stringify(ogImageUrl)}`)
+    .replace(/"image":\s*"\/og-preview\.jpg"/g, `"image": ${JSON.stringify(ogImageUrl)}`)
+    .replace(/"screenshot":\s*"\/og-preview\.jpg"/g, `"screenshot": ${JSON.stringify(ogImageUrl)}`)
     .replace(/"logo":\s*"\/logo-512\.png"/g, `"logo": ${JSON.stringify(logoUrl)}`);
 
   let pageTitle = "Vinxa Live — AI Meeting Capture, Notes & Transcripts";
@@ -175,9 +179,9 @@ function injectSeoMeta(
     pageDescription =
       "Learn how Vinxa Live protects meeting transcripts, audio recordings, and shared links with per-user authentication and isolated storage.";
   } else if (normalizedPath === "/company") {
-    pageTitle = "About EVOCS & FAQ — Vinxa Live";
+    pageTitle = "About Vinxa & FAQ — Vinxa Live";
     pageDescription =
-      "Meet EVOCS, the team behind Vinxa Live, read answers to common capture questions, or send an enterprise team inquiry.";
+      "Learn about Vinxa Live, read answers to common capture questions, or send a team inquiry.";
   }
 
   const safeTitle = escapeHtmlAttr(pageTitle);
