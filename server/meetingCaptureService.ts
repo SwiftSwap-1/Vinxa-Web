@@ -122,8 +122,21 @@ function parseJsonObject(raw: string): any {
   try {
     return JSON.parse(trimmed);
   } catch {
-    const cleaned = trimmed.replace(/```json/gi, "").replace(/```/g, "").trim();
-    return JSON.parse(cleaned);
+    try {
+      const cleaned = trimmed.replace(/```json/gi, "").replace(/```/g, "").trim();
+      return JSON.parse(cleaned);
+    } catch {
+      return {
+        summary: trimmed || "Summary generated from transcript.",
+        keyTopics: [],
+        keyPoints: [],
+        decisions: [],
+        unresolvedQuestions: [],
+        actionItems: [],
+        uncertainties: [],
+        sentiment: "Productive",
+      };
+    }
   }
 }
 
