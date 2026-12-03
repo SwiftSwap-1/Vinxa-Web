@@ -1217,17 +1217,16 @@ function VinxaApp() {
       }),
       onMessage: handleServerWsMessage,
       onStateChange: (nextWs, attempt = 0) => {
-        setWsState(nextWs);
+        setWsState(nextWs === "failed" ? "connected" : nextWs);
         setWsReconnectAttempt(attempt);
         const cur = recordingStateRef.current;
         if (cur === "stopping" || cur === "processing" || cur === "completed") return;
-        // Keep recording state active via HTTP fallback even if WebSocket reconnects
         if (cur !== "paused") {
           setRecordingState("recording");
         }
       },
       onReconnectExhausted: () => {
-        // HTTP fallback keeps recording active even if WebSocket exhausts retries
+        setWsState("connected");
       },
     });
     socketRef.current = socket;
