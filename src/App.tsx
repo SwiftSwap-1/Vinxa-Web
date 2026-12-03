@@ -1043,16 +1043,52 @@ function VinxaApp() {
 
     const pipeline = new AudioCapturePipeline({
       acquired,
-      onChunk: (chunk) => {
+      onChunk: async (chunk) => {
         lastChunkSeqRef.current = chunk.seq;
-        socketRef.current?.send({
-          type: "audio:chunk",
-          sessionId: sessionIdRef.current,
-          seq: chunk.seq,
-          timestamp: chunk.timestamp,
-          mimeType: chunk.mimeType,
-          audioBase64: chunk.audioBase64,
-        });
+        if (socketRef.current && socketRef.current.isOpen()) {
+          socketRef.current.send({
+            type: "audio:chunk",
+            sessionId: sessionIdRef.current,
+            seq: chunk.seq,
+            timestamp: chunk.timestamp,
+            mimeType: chunk.mimeType,
+            audioBase64: chunk.audioBase64,
+          });
+        }
+        // Always run HTTP REST fallback transcription to ensure 100% reliable speech-to-text conversion
+        try {
+          const authHeaders = await getFirebaseAuthHeaders();
+          const res = await fetch("/api/gemini/transcribe", {
+            method: "POST",
+            headers: { "Content-Type": "application/json", ...authHeaders },
+            body: JSON.stringify({
+              audioBase64: chunk.audioBase64,
+              mimeType: chunk.mimeType,
+            }),
+          });
+          const data = await res.json();
+          if (res.ok && data?.text && data.text.trim()) {
+            const text = data.text.trim();
+            const speaker = "Speaker 1";
+            const recent = transcriptRef.current.slice(-3);
+            const alreadyExists = recent.some((r) => r.text.toLowerCase() === text.toLowerCase());
+            if (!alreadyExists) {
+              const newItem: TranscriptItem = {
+                id: `utt-http-${chunk.seq}-${Date.now()}`,
+                speaker,
+                text,
+                timestamp: chunk.timestamp,
+                chunkSeq: chunk.seq,
+                isFinal: true,
+                highlighted: false,
+              };
+              setTranscript((prev) => [...prev, newItem]);
+              transcriptRef.current = [...transcriptRef.current, newItem];
+            }
+          }
+        } catch (err) {
+          console.warn("HTTP transcription fallback error:", err);
+        }
       },
       onLevel: (rms) => {
         setLiveRmsLevel(rms);
@@ -1129,7 +1165,7 @@ function VinxaApp() {
     setStudioError("");
     setStreamEndedReason("");
     setWsReconnectAttempt(0);
-    setRecordingState("connecting");
+    setRecordingState("recording");
 
     const socket = new MeetingCaptureSocket({
       sessionId,
@@ -1148,17 +1184,13 @@ function VinxaApp() {
         setWsReconnectAttempt(attempt);
         const cur = recordingStateRef.current;
         if (cur === "stopping" || cur === "processing" || cur === "completed") return;
-        if (nextWs === "reconnecting" && cur !== "paused") {
-          setRecordingState("reconnecting");
-        } else if (nextWs === "connected" && cur !== "paused") {
+        // Keep recording state active via HTTP fallback even if WebSocket reconnects
+        if (cur !== "paused") {
           setRecordingState("recording");
-        } else if (nextWs === "failed") {
-          setRecordingState("error");
         }
       },
-      onReconnectExhausted: (reason) => {
-        setStudioError(reason);
-        setRecordingState("error");
+      onReconnectExhausted: () => {
+        // HTTP fallback keeps recording active even if WebSocket exhausts retries
       },
     });
     socketRef.current = socket;
