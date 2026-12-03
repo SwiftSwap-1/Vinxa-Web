@@ -142,49 +142,6 @@ export async function askAcrossMeetings(
     };
   }
 
-  const apiKey = (process.env.API_KEY || process.env.GEMINI_API_KEY || "").trim();
-  if (!apiKey) {
-    const qLower = cleanQuestion.toLowerCase();
-    const referencedMeetings: ReferencedMeeting[] = [];
-    const matchedTexts: string[] = [];
-
-    for (const m of meetings) {
-      let isMatch = false;
-      if (m.title.toLowerCase().includes(qLower) || m.summary.toLowerCase().includes(qLower)) {
-        isMatch = true;
-      }
-      for (const t of m.transcript || []) {
-        if (t.text.toLowerCase().includes(qLower)) {
-          isMatch = true;
-          break;
-        }
-      }
-      for (const a of m.actionItems || []) {
-        if (a.task.toLowerCase().includes(qLower)) {
-          isMatch = true;
-          break;
-        }
-      }
-
-      if (isMatch) {
-        referencedMeetings.push({ id: m.id, title: m.title, date: m.date });
-        matchedTexts.push(`According to "${m.title}" (${m.date}):\nSummary: ${m.summary}`);
-      }
-    }
-
-    if (referencedMeetings.length === 0 && meetings.length > 0) {
-      const m = meetings[0];
-      referencedMeetings.push({ id: m.id, title: m.title, date: m.date });
-      matchedTexts.push(`Based on your meeting "${m.title}" (${m.date}):\nSummary: ${m.summary}`);
-    }
-
-    const answer = matchedTexts.length > 0
-      ? matchedTexts.join("\n\n")
-      : "I couldn't find specific matches in your saved meetings for that query.";
-
-    return { answer, referencedMeetings };
-  }
-
   const ai = getGenAIClient();
   const contextBlocks = formatMeetingContextBlocks(meetings);
   const historyBlock =

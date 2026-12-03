@@ -5,7 +5,6 @@ import {
   Share2,
   FileText,
   Search,
-  Users,
   Clock,
   CheckCircle2,
   AlertCircle,
@@ -14,11 +13,9 @@ import {
   Trash2,
   ArrowLeft,
   Send,
-  Plus,
   Shield,
   Settings,
   ChevronRight,
-  ChevronDown,
   Calendar,
   Check,
   RefreshCw,
@@ -33,13 +30,14 @@ import {
   LayoutGrid,
   History,
   ListChecks,
-  BookUser,
   Bell,
-  FileCheck,
   Sliders,
   Menu,
   HelpCircle,
-  Monitor
+  Monitor,
+  Star,
+  ExternalLink,
+  Volume2,
 } from "lucide-react";
 import {
   onAuthStateChanged,
@@ -50,7 +48,7 @@ import {
   updateProfile,
   updatePassword,
   EmailAuthProvider,
-  reauthenticateWithCredential
+  reauthenticateWithCredential,
 } from "firebase/auth";
 import {
   collection,
@@ -60,7 +58,7 @@ import {
   deleteDoc,
   query,
   where,
-  onSnapshot
+  onSnapshot,
 } from "firebase/firestore";
 import { logEvent } from "firebase/analytics";
 import {
@@ -69,32 +67,50 @@ import {
   googleProvider,
   getFirebaseAnalytics,
   OperationType,
-  handleFirestoreError
+  handleFirestoreError,
 } from "./firebase";
 import { SpeakerPill } from "./components/SpeakerPill";
 import { SummarySkeleton } from "./components/SummarySkeleton";
 import { BrandMark } from "./components/BrandMark";
-import { FloatingAssistant } from "./components/FloatingAssistant";
 import { AskMeetingsDrawer } from "./components/AskMeetingsDrawer";
 import { LandingPage } from "./components/LandingPage";
 import { StartMeetingModal } from "./components/StartMeetingModal";
 import { LiveMeetingStudio } from "./components/LiveMeetingStudio";
+import { SharedMeetingView } from "./components/SharedMeetingView";
+import { AudioWaveformBar } from "./components/AudioWaveformBar";
 import {
   AudioCapturePipeline,
+  EMPTY_SPECTRUM_BINS,
   MeetingCaptureSocket,
   acquireMicrophoneStream,
   acquireTabAudioStream,
+  listAudioInputDevices,
+  queryMicrophonePermission,
+  requestMicAccessForDeviceList,
+  startMicrophoneInputTest,
   type AcquiredCaptureStream,
-  type WsConnectionState
+  type AudioInputDeviceOption,
+  type MicPermissionState,
+  type WsConnectionState,
 } from "./services/meetingCaptureClient";
+import {
+  deleteAllMeetingsServerApi,
+  deleteMeetingServerApi,
+  enableMeetingShareApi,
+  revokeMeetingShareApi,
+  searchMeetingsApi,
+  syncMeetingsToServer,
+} from "./services/meetingsApi";
 import type {
-  ActionItem,
   CaptureSource,
+  InterimTranscriptState,
   LiveIntelligence,
   MeetingRecord,
   MeetingSummaryReport,
+  RecordingLifecycleState,
+  SearchResultItem,
   ServerWsMessage,
-  TranscriptItem
+  TranscriptItem,
 } from "./types/meeting";
 import { exportMeetingToPdf } from "./utils/exportMeetingPdf";
 
@@ -105,67 +121,38 @@ interface UserAccount {
   createdAt: string;
 }
 
-interface ContactPerson {
-  id: string;
-  name: string;
-  role: string;
-  email: string;
+type WorkspaceView =
+  | "dashboard"
+  | "live"
+  | "review"
+  | "history"
+  | "search"
+  | "tasks"
+  | "shared"
+  | "settings";
+
+function parseDurationSeconds(duration: string): number {
+  const parts = (duration || "").split(":").map((p) => Number(p));
+  if (parts.some((n) => Number.isNaN(n))) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
 }
 
-const DEFAULT_CONTACTS: ContactPerson[] = [
-  { id: "c1", name: "Priya Sharma", role: "Engineering Lead", email: "priya@vinxalive.app" },
-  { id: "c2", name: "Alex Chen", role: "Systems Architect", email: "alex@vinxalive.app" },
-  { id: "c3", name: "Neha Verma", role: "Product Manager", email: "neha@vinxalive.app" },
-  { id: "c4", name: "Rahul Mehta", role: "Product Designer", email: "rahul@vinxalive.app" }
-];
+function formatTotalDuration(totalSecs: number): string {
+  if (totalSecs <= 0) return "0m 00s";
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hrs > 0) return `${hrs}h ${mins}m`;
+  return `${mins}m ${secs.toString().padStart(2, "0")}s`;
+}
 
-const PRESET_MEETINGS: MeetingRecord[] = [
-  {
-    id: "preset-1",
-    title: "Vinxa Live — Architecture & Product Sync",
-    date: "2026-12-02 10:30 AM",
-    duration: "14:25",
-    participants: ["Aditya", "Priya Sharma", "Rahul Mehta", "Neha Verma"],
-    transcript: [
-      {
-        id: "t1",
-        speaker: "Neha Verma",
-        text: "Good morning team. Let's review the product roadmap for Vinxa Live before our release.",
-        timestamp: "10:30:12"
-      },
-      {
-        id: "t2",
-        speaker: "Aditya",
-        text: "Morning. Secure sign-in and cloud meeting sync are fully operational across sessions.",
-        timestamp: "10:30:45"
-      },
-      {
-        id: "t3",
-        speaker: "Rahul Mehta",
-        text: "The Bento workspace layout and inline speaker renaming keep the review flow super clean.",
-        timestamp: "10:31:20"
-      },
-      {
-        id: "t4",
-        speaker: "Priya Sharma",
-        text: "Automated meeting summarization and structured action extraction are ready for review.",
-        timestamp: "10:32:05"
-      }
-    ],
-    summary:
-      "Reviewed Vinxa Live account security, real-time transcription pipeline, and cloud meeting persistence.",
-    keyTopics: ["Account Security", "Cloud Sync", "Real-Time Transcription", "Speaker Identification"],
-    decisions: [
-      "Approved email and Google account authentication.",
-      "Confirmed cloud persistence for meeting transcripts and summaries."
-    ],
-    actionItems: [
-      { id: "a1", task: "Verify login persistence across sessions", assignee: "Aditya", deadline: "Today, 14:00", completed: true },
-      { id: "a2", task: "Prepare product walkthrough script", assignee: "Neha Verma", deadline: "Today, 16:00", completed: false }
-    ],
-    sentiment: "Productive"
-  }
-];
+function getSharedTokenFromLocation(): string | null {
+  if (typeof window === "undefined") return null;
+  const match = window.location.pathname.match(/^\/(shared|meeting)\/([^/]+)$/);
+  return match ? decodeURIComponent(match[2]) : null;
+}
 
 class ErrorBoundary extends React.Component<
   { children: React.ReactNode },
@@ -203,6 +190,17 @@ class ErrorBoundary extends React.Component<
 }
 
 function VinxaApp() {
+  // Public read-only shared route check
+  const [sharedRouteToken, setSharedRouteToken] = useState<string | null>(() =>
+    getSharedTokenFromLocation()
+  );
+
+  useEffect(() => {
+    const handlePop = () => setSharedRouteToken(getSharedTokenFromLocation());
+    window.addEventListener("popstate", handlePop);
+    return () => window.removeEventListener("popstate", handlePop);
+  }, []);
+
   // Auth state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -218,20 +216,40 @@ function VinxaApp() {
   const [signupConfirm, setSignupConfirm] = useState("");
   const [authError, setAuthError] = useState("");
 
-  // Settings Modal (User Info, Preferences, Support)
-  const [showSettingsModal, setShowSettingsModal] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<"user" | "preferences" | "terms" | null>("user");
+  // Workspace Preferences & Settings state
   const [showAskMeetingsDrawer, setShowAskMeetingsDrawer] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "md">("");
+  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "md" | "json">("");
   const [updateUsername, setUpdateUsername] = useState("");
   const [currentPasswordInput, setCurrentPasswordInput] = useState("");
   const [newPasswordInput, setNewPasswordInput] = useState("");
   const [settingsError, setSettingsError] = useState("");
   const [settingsSuccess, setSettingsSuccess] = useState("");
   const [syncNotice, setSyncNotice] = useState("");
-  const [autoSummarize, setAutoSummarize] = useState(true);
-  const [defaultCaptureSource, setDefaultCaptureSource] = useState<"microphone" | "tab">("microphone");
+  const [autoSummarize, setAutoSummarize] = useState<boolean>(() => {
+    const saved = localStorage.getItem("vinxa_auto_summarize");
+    return saved ? JSON.parse(saved) : true;
+  });
+  const [defaultCaptureSource, setDefaultCaptureSource] = useState<CaptureSource>(() => {
+    const saved = localStorage.getItem("vinxa_default_source");
+    return saved === "tab" ? "tab" : "microphone";
+  });
+  const [defaultMicDeviceId, setDefaultMicDeviceId] = useState<string>(() => {
+    return localStorage.getItem("vinxa_default_mic_id") || "";
+  });
+
+  // Microphone Test in Settings
+  const [settingsMicPerm, setSettingsMicPerm] = useState<MicPermissionState>("unknown");
+  const [settingsMicDevices, setSettingsMicDevices] = useState<AudioInputDeviceOption[]>([]);
+  const [micTestActive, setMicTestActive] = useState(false);
+  const [micTestRms, setMicTestRms] = useState(0);
+  const [micTestBins, setMicTestBins] = useState<number[]>(EMPTY_SPECTRUM_BINS);
+  const [micTestError, setMicTestError] = useState("");
+  const stopMicTestRef = useRef<(() => Promise<void>) | null>(null);
+
+  // Privacy Delete All confirmation
+  const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
+  const [deletingAllBusy, setDeletingAllBusy] = useState(false);
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_dark_mode");
@@ -243,77 +261,89 @@ function VinxaApp() {
     document.documentElement.classList.toggle("dark", darkMode);
   }, [darkMode]);
 
-  // Navigation & View State
-  const [currentView, setCurrentView] = useState<
-    "dashboard" | "live" | "review" | "history" | "tasks" | "contacts"
-  >("dashboard");
-  const [meetings, setMeetings] = useState<MeetingRecord[]>(PRESET_MEETINGS);
+  useEffect(() => {
+    localStorage.setItem("vinxa_auto_summarize", JSON.stringify(autoSummarize));
+  }, [autoSummarize]);
+
+  useEffect(() => {
+    localStorage.setItem("vinxa_default_source", defaultCaptureSource);
+  }, [defaultCaptureSource]);
+
+  useEffect(() => {
+    localStorage.setItem("vinxa_default_mic_id", defaultMicDeviceId);
+  }, [defaultMicDeviceId]);
+
+  // Navigation & Meeting Archive State
+  const [currentView, setCurrentView] = useState<WorkspaceView>("dashboard");
+  const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
-
-  // Contacts & Task Filter State
-  const [contacts, setContacts] = useState<ContactPerson[]>(() => {
-    const saved = localStorage.getItem("vinxa_contacts");
-    return saved ? JSON.parse(saved) : DEFAULT_CONTACTS;
-  });
-  const [newContactName, setNewContactName] = useState("");
-  const [newContactRole, setNewContactRole] = useState("");
-  const [newContactEmail, setNewContactEmail] = useState("");
   const [taskFilter, setTaskFilter] = useState<"all" | "open" | "completed">("all");
 
-  useEffect(() => {
-    localStorage.setItem("vinxa_contacts", JSON.stringify(contacts));
-  }, [contacts]);
+  // Search Page State (server-backed)
+  const [dedicatedSearchQuery, setDedicatedSearchQuery] = useState("");
+  const [dedicatedSearchSentiment, setDedicatedSearchSentiment] = useState("All");
+  const [dedicatedSearchResults, setDedicatedSearchResults] = useState<SearchResultItem[]>([]);
+  const [dedicatedSearchLoading, setDedicatedSearchLoading] = useState(false);
+  const [dedicatedSearchError, setDedicatedSearchError] = useState("");
 
-  // Start New Meeting Modal & Capture Session State
+  // Start New Meeting Modal & Unified 10-State Capture Engine
   const [showStartModal, setShowStartModal] = useState(false);
   const [launchTitle, setLaunchTitle] = useState("");
   const [launchBusySource, setLaunchBusySource] = useState<CaptureSource | null>(null);
   const [launchError, setLaunchError] = useState("");
-  const [liveAlert, setLiveAlert] = useState<{ title: string; source: CaptureSource } | null>(null);
+  const [liveAlert, setLiveAlert] = useState<{ title: string; source: CaptureSource } | null>(
+    null
+  );
 
-  // Live Meeting Studio State
+  // Live Meeting Studio 10-State Lifecycle
+  const [recordingState, setRecordingState] = useState<RecordingLifecycleState>("idle");
   const [meetingTitle, setMeetingTitle] = useState(
     () => `Team Sync — ${new Date().toLocaleDateString()}`
   );
-  const [isRecording, setIsRecording] = useState(false);
-  const [isPaused, setIsPaused] = useState(false);
   const [isMicMuted, setIsMicMuted] = useState(false);
-  const [isFinalizing, setIsFinalizing] = useState(false);
   const [recordingSeconds, setRecordingSeconds] = useState(0);
   const [captureSource, setCaptureSource] = useState<CaptureSource>("microphone");
   const [sourceLabel, setSourceLabel] = useState<string>("Microphone");
-  const [activeAudioStream, setActiveAudioStream] = useState<MediaStream | null>(null);
+  const [hasActiveAudio, setHasActiveAudio] = useState(false);
+  const [spectrumBins, setSpectrumBins] = useState<number[]>(EMPTY_SPECTRUM_BINS);
   const [liveRmsLevel, setLiveRmsLevel] = useState<number>(0);
   const [wsState, setWsState] = useState<WsConnectionState>("idle");
+  const [wsReconnectAttempt, setWsReconnectAttempt] = useState(0);
   const [inFlightChunks, setInFlightChunks] = useState(0);
   const [streamEndedReason, setStreamEndedReason] = useState("");
   const [studioError, setStudioError] = useState("");
 
   const [speakers, setSpeakers] = useState<string[]>([]);
   const [transcript, setTranscript] = useState<TranscriptItem[]>([]);
+  const [interimTranscript, setInterimTranscript] =
+    useState<InterimTranscriptState | null>(null);
   const [liveIntelligence, setLiveIntelligence] = useState<LiveIntelligence>({
     keyPoints: [],
     topics: [],
     decisions: [],
     unresolvedQuestions: [],
     emergingActionItems: [],
-    updatedAt: ""
+    updatedAt: "",
   });
 
   // Review Report View State
-  const [reviewTranscriptView, setReviewTranscriptView] = useState<"chronological" | "by-speaker">(
-    "chronological"
-  );
+  const [reviewTranscriptView, setReviewTranscriptView] = useState<
+    "chronological" | "by-speaker"
+  >("chronological");
   const [reviewSpeakerFilter, setReviewSpeakerFilter] = useState<string>("All");
+  const [reviewOnlyHighlighted, setReviewOnlyHighlighted] = useState(false);
   const [qaQuestion, setQaQuestion] = useState("");
   const [qaAnswer, setQaAnswer] = useState("");
   const [qaLoading, setQaLoading] = useState(false);
 
-  const [searchQuery, setSearchQuery] = useState("");
+  // Archive Filter & Share Modal State
+  const [archiveSearchQuery, setArchiveSearchQuery] = useState("");
   const [filterSentiment, setFilterSentiment] = useState("All");
   const [showShareModal, setShowShareModal] = useState(false);
+  const [shareBusy, setShareBusy] = useState(false);
+  const [shareError, setShareError] = useState("");
   const [shareLinkCopied, setShareLinkCopied] = useState(false);
 
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -321,14 +351,16 @@ function VinxaApp() {
   const socketRef = useRef<MeetingCaptureSocket | null>(null);
   const sessionIdRef = useRef<string>("");
   const lastChunkSeqRef = useRef<number>(0);
-  const finalizeResolverRef = useRef<((msg: Extract<ServerWsMessage, { type: "session:finalized" }>) => void) | null>(null);
+  const captureLockRef = useRef<boolean>(false);
+  const finalizeResolverRef = useRef<
+    ((msg: Extract<ServerWsMessage, { type: "session:finalized" }>) => void) | null
+  >(null);
 
   const meetingTitleRef = useRef(meetingTitle);
   const captureSourceRef = useRef(captureSource);
   const transcriptRef = useRef(transcript);
   const speakersRef = useRef(speakers);
-  const isRecordingRef = useRef(isRecording);
-  const isPausedRef = useRef(isPaused);
+  const recordingStateRef = useRef<RecordingLifecycleState>(recordingState);
 
   useEffect(() => {
     meetingTitleRef.current = meetingTitle;
@@ -347,16 +379,12 @@ function VinxaApp() {
   }, [speakers]);
 
   useEffect(() => {
-    isRecordingRef.current = isRecording;
-  }, [isRecording]);
-
-  useEffect(() => {
-    isPausedRef.current = isPaused;
-  }, [isPaused]);
+    recordingStateRef.current = recordingState;
+  }, [recordingState]);
 
   useEffect(() => {
     if (!liveAlert) return;
-    const timeout = setTimeout(() => setLiveAlert(null), 6500);
+    const timeout = setTimeout(() => setLiveAlert(null), 6000);
     return () => clearTimeout(timeout);
   }, [liveAlert]);
 
@@ -364,13 +392,29 @@ function VinxaApp() {
     return () => {
       pipelineRef.current?.stop().catch(() => {});
       socketRef.current?.close();
+      stopMicTestRef.current?.().catch(() => {});
     };
   }, []);
+
+  // Load device list cleanly when Settings opens
+  useEffect(() => {
+    if (currentView !== "settings") {
+      if (stopMicTestRef.current) {
+        stopMicTestRef.current().catch(() => {});
+        stopMicTestRef.current = null;
+        setMicTestActive(false);
+      }
+      return;
+    }
+    queryMicrophonePermission().then(setSettingsMicPerm).catch(() => {});
+    listAudioInputDevices().then(setSettingsMicDevices).catch(() => {});
+  }, [currentView]);
 
   useEffect(() => {
     const unsubscribe = onAuthStateChanged(auth, async (fbUser) => {
       if (fbUser) {
-        const displayUsername = fbUser.displayName || fbUser.email?.split("@")[0] || "User";
+        const displayUsername =
+          fbUser.displayName || fbUser.email?.split("@")[0] || "User";
         const formattedCreated = fbUser.metadata.creationTime
           ? new Date(fbUser.metadata.creationTime).toLocaleDateString()
           : new Date().toLocaleDateString();
@@ -378,7 +422,7 @@ function VinxaApp() {
           uid: fbUser.uid,
           username: displayUsername,
           email: fbUser.email || "",
-          createdAt: formattedCreated
+          createdAt: formattedCreated,
         };
         setCurrentUser(account);
         setUpdateUsername(account.username);
@@ -390,7 +434,7 @@ function VinxaApp() {
               uid: fbUser.uid,
               username: displayUsername,
               email: fbUser.email || "",
-              updatedAt: new Date().toISOString()
+              updatedAt: new Date().toISOString(),
             },
             { merge: true }
           );
@@ -408,7 +452,7 @@ function VinxaApp() {
 
   useEffect(() => {
     if (!authReady || !currentUser) {
-      setMeetings(PRESET_MEETINGS);
+      setMeetings([]);
       return;
     }
 
@@ -420,7 +464,7 @@ function VinxaApp() {
     const unsubscribe = onSnapshot(
       meetingsQuery,
       (snapshot) => {
-        const docs: (MeetingRecord & { createdAtMs?: number })[] = snapshot.docs.map((d) => {
+        const docs: MeetingRecord[] = snapshot.docs.map((d) => {
           const data = d.data();
           return {
             id: d.id,
@@ -440,12 +484,22 @@ function VinxaApp() {
               ? data.unresolvedQuestions
               : [],
             uncertainties: Array.isArray(data.uncertainties) ? data.uncertainties : [],
-            createdAtMs: typeof data.createdAtMs === "number" ? data.createdAtMs : 0
+            status: data.status || "completed",
+            shareEnabled: Boolean(data.shareEnabled),
+            shareToken: data.shareToken || undefined,
+            sharedAt: data.sharedAt || undefined,
+            createdAtMs: typeof data.createdAtMs === "number" ? data.createdAtMs : 0,
           };
         });
         docs.sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
-        setMeetings(docs.length > 0 ? docs : PRESET_MEETINGS);
+        setMeetings(docs);
+        setSelectedMeeting((prev) => {
+          if (!prev) return null;
+          const updated = docs.find((m) => m.id === prev.id);
+          return updated || prev;
+        });
         setSyncNotice("");
+        syncMeetingsToServer(docs);
       },
       (error) => {
         try {
@@ -461,18 +515,66 @@ function VinxaApp() {
     return () => unsubscribe();
   }, [authReady, currentUser]);
 
+  // Trigger backend keyword search when viewing Search tab
   useEffect(() => {
-    if (isRecording && !isPaused && !streamEndedReason && !isFinalizing) {
+    if (currentView !== "search" || !currentUser) return;
+    let active = true;
+    const handle = setTimeout(async () => {
+      setDedicatedSearchLoading(true);
+      setDedicatedSearchError("");
+      try {
+        // Ensure latest local state is indexed first
+        await syncMeetingsToServer(meetings);
+        const results = await searchMeetingsApi(
+          dedicatedSearchQuery,
+          dedicatedSearchSentiment
+        );
+        if (active) {
+          setDedicatedSearchResults(results);
+        }
+      } catch (err: any) {
+        if (active) {
+          setDedicatedSearchError(err?.message || "Search failed.");
+        }
+      } finally {
+        if (active) setDedicatedSearchLoading(false);
+      }
+    }, 180);
+    return () => {
+      active = false;
+      clearTimeout(handle);
+    };
+  }, [
+    currentView,
+    currentUser,
+    dedicatedSearchQuery,
+    dedicatedSearchSentiment,
+    meetings,
+  ]);
+
+  // Recording timer tied strictly to active recording states
+  useEffect(() => {
+    const timerActive =
+      (recordingState === "recording" ||
+        recordingState === "reconnecting" ||
+        recordingState === "connecting") &&
+      !streamEndedReason;
+
+    if (timerActive) {
       timerRef.current = setInterval(() => {
         setRecordingSeconds((prev) => prev + 1);
       }, 1000);
     } else if (timerRef.current) {
       clearInterval(timerRef.current);
+      timerRef.current = null;
     }
     return () => {
-      if (timerRef.current) clearInterval(timerRef.current);
+      if (timerRef.current) {
+        clearInterval(timerRef.current);
+        timerRef.current = null;
+      }
     };
-  }, [isRecording, isPaused, streamEndedReason, isFinalizing]);
+  }, [recordingState, streamEndedReason]);
 
   const formatTime = (totalSecs: number) => {
     const mins = Math.floor(totalSecs / 60);
@@ -483,7 +585,11 @@ function VinxaApp() {
   // Auth Handlers
   const formatAuthError = (err: any) => {
     const code = err?.code || "";
-    if (code === "auth/invalid-credential" || code === "auth/wrong-password" || code === "auth/user-not-found") {
+    if (
+      code === "auth/invalid-credential" ||
+      code === "auth/wrong-password" ||
+      code === "auth/user-not-found"
+    ) {
       return "Invalid email or password.";
     }
     if (code === "auth/email-already-in-use") {
@@ -496,7 +602,7 @@ function VinxaApp() {
       return "Please enter a valid email address.";
     }
     if (code === "auth/operation-not-allowed") {
-      return "This sign-in method is currently unavailable. Please try Google Sign-In or contact support.";
+      return "This sign-in method is currently unavailable. Please try Google Sign-In.";
     }
     if (code === "auth/popup-closed-by-user") {
       return "Sign-in popup was closed before completing.";
@@ -527,7 +633,11 @@ function VinxaApp() {
 
     setAuthBusy(true);
     try {
-      const cred = await createUserWithEmailAndPassword(auth, signupEmail.trim(), signupPassword);
+      const cred = await createUserWithEmailAndPassword(
+        auth,
+        signupEmail.trim(),
+        signupPassword
+      );
       await updateProfile(cred.user, { displayName: signupUsername.trim() });
       const analytics = getFirebaseAnalytics();
       if (analytics) {
@@ -537,7 +647,7 @@ function VinxaApp() {
         uid: cred.user.uid,
         username: signupUsername.trim(),
         email: cred.user.email || signupEmail.trim(),
-        createdAt: new Date().toLocaleDateString()
+        createdAt: new Date().toLocaleDateString(),
       });
     } catch (err: any) {
       setAuthError(formatAuthError(err));
@@ -595,7 +705,6 @@ function VinxaApp() {
     setSettingsSuccess("");
 
     if (!currentUser || !auth.currentUser) return;
-
     if (!updateUsername.trim()) {
       setSettingsError("Display name cannot be empty.");
       return;
@@ -612,7 +721,10 @@ function VinxaApp() {
           return;
         }
         if (auth.currentUser.email) {
-          const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPasswordInput);
+          const credential = EmailAuthProvider.credential(
+            auth.currentUser.email,
+            currentPasswordInput
+          );
           await reauthenticateWithCredential(auth.currentUser, credential);
         }
         await updatePassword(auth.currentUser, newPasswordInput);
@@ -627,7 +739,7 @@ function VinxaApp() {
             uid: currentUser.uid,
             username: updateUsername.trim(),
             email: currentUser.email,
-            updatedAt: new Date().toISOString()
+            updatedAt: new Date().toISOString(),
           },
           { merge: true }
         );
@@ -641,7 +753,7 @@ function VinxaApp() {
 
       setCurrentUser({
         ...currentUser,
-        username: updateUsername.trim()
+        username: updateUsername.trim(),
       });
       setSettingsSuccess("Account details updated successfully.");
       setCurrentPasswordInput("");
@@ -656,27 +768,22 @@ function VinxaApp() {
     pipelineRef.current = null;
     socketRef.current?.close();
     socketRef.current = null;
-    setActiveAudioStream(null);
-    setIsRecording(false);
-    isRecordingRef.current = false;
-    setIsPaused(false);
-    isPausedRef.current = false;
+    await stopMicTestRef.current?.().catch(() => {});
+    stopMicTestRef.current = null;
+    setHasActiveAudio(false);
+    setSpectrumBins(EMPTY_SPECTRUM_BINS);
+    setRecordingState("idle");
+    recordingStateRef.current = "idle";
     await signOut(auth);
     setCurrentUser(null);
-    setShowSettingsModal(false);
+    setMeetings([]);
+    setSelectedMeeting(null);
     setShowAuthPortal(false);
     setCurrentView("dashboard");
   };
 
-  const openSettings = (tab: "user" | "preferences" | "terms" | null = "user") => {
-    setSettingsTab(tab);
-    setSettingsError("");
-    setSettingsSuccess("");
-    setShowSettingsModal(true);
-    setMobileMenuOpen(false);
-  };
+  // --- Unified 10-State Recording Engine ---
 
-  // Start New Meeting Modal & Unified Capture Engine
   const openStartMeetingPopup = (presetTitle?: string) => {
     setLaunchTitle(presetTitle || `Team Sync — ${new Date().toLocaleDateString()}`);
     setLaunchError("");
@@ -687,6 +794,9 @@ function VinxaApp() {
   const handleServerWsMessage = (msg: ServerWsMessage) => {
     if (msg.type === "session:started") {
       setStudioError("");
+      if (recordingStateRef.current === "connecting") {
+        setRecordingState("recording");
+      }
       return;
     }
     if (msg.type === "session:synced") {
@@ -697,13 +807,26 @@ function VinxaApp() {
       if (msg.intelligence) {
         setLiveIntelligence(msg.intelligence);
       }
+      if (recordingStateRef.current === "reconnecting" || recordingStateRef.current === "connecting") {
+        setRecordingState("recording");
+      }
       return;
     }
     if (msg.type === "processing:state") {
       setInFlightChunks(msg.inFlightChunks);
       return;
     }
+    if (msg.type === "transcript:interim") {
+      setInterimTranscript({
+        seq: msg.seq,
+        speaker: msg.speaker,
+        text: msg.text,
+        timestamp: msg.timestamp,
+      });
+      return;
+    }
     if (msg.type === "transcript:append") {
+      setInterimTranscript((prev) => (prev && prev.seq <= msg.seq ? null : prev));
       setTranscript((prev) => {
         const existingIds = new Set(prev.map((item) => item.id));
         const additions = msg.utterances.filter((u) => !existingIds.has(u.id));
@@ -722,6 +845,7 @@ function VinxaApp() {
       return;
     }
     if (msg.type === "session:finalized") {
+      setInterimTranscript(null);
       if (finalizeResolverRef.current) {
         const resolve = finalizeResolverRef.current;
         finalizeResolverRef.current = null;
@@ -731,17 +855,22 @@ function VinxaApp() {
     }
     if (msg.type === "error") {
       setStudioError(msg.message);
+      if (!msg.recoverable && msg.code === "MISSING_API_KEY") {
+        setRecordingState("error");
+      }
     }
   };
 
-  const attachAudioPipeline = async (acquired: AcquiredCaptureStream, source: CaptureSource) => {
+  const attachAudioPipeline = async (
+    acquired: AcquiredCaptureStream,
+    source: CaptureSource
+  ) => {
     if (pipelineRef.current) {
       await pipelineRef.current.stop().catch(() => {});
       pipelineRef.current = null;
     }
 
-    setActiveAudioStream(acquired.audioStream);
-    setSourceLabel(acquired.sourceLabel);
+    setHasActiveAudio(true);
     setStreamEndedReason("");
 
     const pipeline = new AudioCapturePipeline({
@@ -754,20 +883,26 @@ function VinxaApp() {
           seq: chunk.seq,
           timestamp: chunk.timestamp,
           mimeType: chunk.mimeType,
-          audioBase64: chunk.audioBase64
+          audioBase64: chunk.audioBase64,
         });
       },
       onLevel: (rms) => {
         setLiveRmsLevel(rms);
       },
+      onSpectrum: (bins) => {
+        setSpectrumBins(bins);
+      },
       onStreamEnded: (reason) => {
         setStreamEndedReason(reason);
-        setActiveAudioStream(null);
+        setHasActiveAudio(false);
+        setSpectrumBins(EMPTY_SPECTRUM_BINS);
         setLiveRmsLevel(0);
+        setInterimTranscript(null);
+        setRecordingState("error");
         const timeStr = new Date().toLocaleTimeString([], {
           hour: "2-digit",
           minute: "2-digit",
-          second: "2-digit"
+          second: "2-digit",
         });
         setTranscript((prev) => [
           ...prev,
@@ -779,10 +914,10 @@ function VinxaApp() {
                 ? "Browser tab audio sharing ended. Re-share tab audio or click Stop Meeting to finalize notes."
                 : "Microphone input disconnected.",
             timestamp: timeStr,
-            isSystemNote: true
-          }
+            isSystemNote: true,
+          },
         ]);
-      }
+      },
     });
 
     await pipeline.start();
@@ -792,9 +927,9 @@ function VinxaApp() {
   const beginLiveSessionWithStream = async (
     title: string,
     source: CaptureSource,
+    sourceName: string,
     acquired: AcquiredCaptureStream
   ) => {
-    // Clean up any leftover session
     await pipelineRef.current?.stop().catch(() => {});
     socketRef.current?.close();
 
@@ -806,26 +941,27 @@ function VinxaApp() {
     meetingTitleRef.current = title;
     setCaptureSource(source);
     captureSourceRef.current = source;
+    setSourceLabel(sourceName);
     setSpeakers([]);
     speakersRef.current = [];
     setTranscript([]);
     transcriptRef.current = [];
+    setInterimTranscript(null);
     setLiveIntelligence({
       keyPoints: [],
       topics: [],
       decisions: [],
       unresolvedQuestions: [],
       emergingActionItems: [],
-      updatedAt: ""
+      updatedAt: "",
     });
     setInFlightChunks(0);
     setRecordingSeconds(0);
-    setIsPaused(false);
-    isPausedRef.current = false;
     setIsMicMuted(false);
-    setIsFinalizing(false);
     setStudioError("");
     setStreamEndedReason("");
+    setWsReconnectAttempt(0);
+    setRecordingState("connecting");
 
     const socket = new MeetingCaptureSocket({
       sessionId,
@@ -834,70 +970,113 @@ function VinxaApp() {
         source: captureSourceRef.current,
         transcript: transcriptRef.current,
         speakers: speakersRef.current,
-        lastSeq: lastChunkSeqRef.current
+        lastSeq: lastChunkSeqRef.current,
       }),
       onMessage: handleServerWsMessage,
-      onStateChange: setWsState
+      onStateChange: (nextWs, attempt = 0) => {
+        setWsState(nextWs);
+        setWsReconnectAttempt(attempt);
+        const cur = recordingStateRef.current;
+        if (cur === "stopping" || cur === "processing" || cur === "completed") return;
+        if (nextWs === "reconnecting" && cur !== "paused") {
+          setRecordingState("reconnecting");
+        } else if (nextWs === "connected" && cur !== "paused") {
+          setRecordingState("recording");
+        } else if (nextWs === "failed") {
+          setRecordingState("error");
+        }
+      },
+      onReconnectExhausted: (reason) => {
+        setStudioError(reason);
+        setRecordingState("error");
+      },
     });
     socketRef.current = socket;
     socket.connect();
 
     await attachAudioPipeline(acquired, source);
 
-    setIsRecording(true);
-    isRecordingRef.current = true;
     setShowStartModal(false);
     setLiveAlert({ title, source });
     setCurrentView("live");
   };
 
   const handleStartTabCapture = async (title: string) => {
+    if (captureLockRef.current) return;
+    captureLockRef.current = true;
     setLaunchBusySource("tab");
     setLaunchError("");
+    setRecordingState("requesting_permission");
     try {
       const acquired = await acquireTabAudioStream();
-      await beginLiveSessionWithStream(title, "tab", acquired);
+      await beginLiveSessionWithStream(title, "tab", acquired.sourceLabel, acquired);
     } catch (err: any) {
       setLaunchError(err?.message || "Unable to start browser tab audio capture.");
+      setRecordingState("idle");
     } finally {
       setLaunchBusySource(null);
+      captureLockRef.current = false;
     }
   };
 
   const handleStartMicCapture = async (
     title: string,
     deviceId?: string,
-    _deviceLabel?: string
+    deviceLabel?: string
   ) => {
+    if (captureLockRef.current) return;
+    captureLockRef.current = true;
     setLaunchBusySource("microphone");
     setLaunchError("");
+    setRecordingState("requesting_permission");
     try {
-      const acquired = await acquireMicrophoneStream(deviceId);
-      await beginLiveSessionWithStream(title, "microphone", acquired);
+      const acquired = await acquireMicrophoneStream(deviceId || defaultMicDeviceId || undefined);
+      await beginLiveSessionWithStream(
+        title,
+        "microphone",
+        deviceLabel || acquired.sourceLabel,
+        acquired
+      );
     } catch (err: any) {
       setLaunchError(err?.message || "Unable to start microphone capture.");
+      setRecordingState("idle");
     } finally {
       setLaunchBusySource(null);
+      captureLockRef.current = false;
     }
   };
 
   const handleReshareTabAudio = async () => {
+    if (captureLockRef.current) return;
+    captureLockRef.current = true;
     setStudioError("");
     try {
       const acquired = await acquireTabAudioStream();
       await attachAudioPipeline(acquired, "tab");
-      setIsPaused(false);
-      isPausedRef.current = false;
+      setSourceLabel(acquired.sourceLabel);
+      setRecordingState(wsState === "connected" ? "recording" : "reconnecting");
     } catch (err: any) {
       setStudioError(err?.message || "Could not re-share browser tab audio.");
+    } finally {
+      captureLockRef.current = false;
     }
   };
 
+  const handleRetryWs = () => {
+    setStudioError("");
+    socketRef.current?.retryConnect();
+  };
+
   const handleTogglePause = () => {
-    const next = !isPaused;
-    setIsPaused(next);
-    isPausedRef.current = next;
-    pipelineRef.current?.setPaused(next);
+    const currentlyPaused = recordingState === "paused";
+    const nextPaused = !currentlyPaused;
+    pipelineRef.current?.setPaused(nextPaused);
+    if (nextPaused) {
+      setInterimTranscript(null);
+      setRecordingState("paused");
+    } else {
+      setRecordingState(wsState === "connected" ? "recording" : "reconnecting");
+    }
   };
 
   const handleToggleMute = () => {
@@ -911,8 +1090,38 @@ function VinxaApp() {
     socketRef.current?.send({
       type: "session:title",
       sessionId: sessionIdRef.current,
-      title: nextTitle
+      title: nextTitle,
     });
+  };
+
+  const handleToggleLiveHighlight = (itemId: string, highlighted: boolean) => {
+    setTranscript((prev) =>
+      prev.map((item) => (item.id === itemId ? { ...item, highlighted } : item))
+    );
+    socketRef.current?.send({
+      type: "utterance:highlight",
+      sessionId: sessionIdRef.current,
+      itemId,
+      highlighted,
+    });
+  };
+
+  const handleToggleReviewHighlight = async (itemId: string, highlighted: boolean) => {
+    if (!selectedMeeting) return;
+    const updatedTranscript = selectedMeeting.transcript.map((item) =>
+      item.id === itemId ? { ...item, highlighted } : item
+    );
+    const updatedMeeting = { ...selectedMeeting, transcript: updatedTranscript };
+    setSelectedMeeting(updatedMeeting);
+    setMeetings((prev) => prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m)));
+    syncMeetingsToServer([updatedMeeting]);
+    if (currentUser) {
+      try {
+        await updateDoc(doc(db, "meetings", updatedMeeting.id), {
+          transcript: updatedTranscript,
+        });
+      } catch {}
+    }
   };
 
   const handleAddManualUtterance = (speaker: string, text: string) => {
@@ -922,11 +1131,13 @@ function VinxaApp() {
       id: "note-" + Date.now(),
       speaker,
       text: clean,
+      isFinal: true,
+      highlighted: false,
       timestamp: new Date().toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
-        second: "2-digit"
-      })
+        second: "2-digit",
+      }),
     };
     setTranscript((prev) => [...prev, utterance]);
     if (!speakers.includes(speaker)) {
@@ -935,11 +1146,10 @@ function VinxaApp() {
     socketRef.current?.send({
       type: "manual:utterance",
       sessionId: sessionIdRef.current,
-      utterance
+      utterance,
     });
   };
 
-  // Inline Speaker Renaming (Live Studio + Review)
   const handleRenameLiveSpeaker = (
     itemId: string,
     oldName: string,
@@ -958,7 +1168,9 @@ function VinxaApp() {
       })
     );
     if (scope === "all") {
-      setSpeakers((prev) => Array.from(new Set(prev.map((s) => (s === oldName ? cleanNew : s)))));
+      setSpeakers((prev) =>
+        Array.from(new Set(prev.map((s) => (s === oldName ? cleanNew : s))))
+      );
     } else if (!speakers.includes(cleanNew)) {
       setSpeakers((prev) => [...prev, cleanNew]);
     }
@@ -969,7 +1181,7 @@ function VinxaApp() {
       oldName,
       newName: cleanNew,
       scope,
-      itemId: scope === "single" ? itemId : undefined
+      itemId: scope === "single" ? itemId : undefined,
     });
   };
 
@@ -1001,17 +1213,18 @@ function VinxaApp() {
     const updatedMeeting: MeetingRecord = {
       ...selectedMeeting,
       transcript: updatedTranscript,
-      participants: updatedParticipants
+      participants: updatedParticipants,
     };
 
     setSelectedMeeting(updatedMeeting);
     setMeetings((prev) => prev.map((m) => (m.id === updatedMeeting.id ? updatedMeeting : m)));
+    syncMeetingsToServer([updatedMeeting]);
 
-    if (currentUser && updatedMeeting.id !== "preset-1") {
+    if (currentUser) {
       try {
         await updateDoc(doc(db, "meetings", updatedMeeting.id), {
           transcript: updatedTranscript,
-          participants: updatedParticipants
+          participants: updatedParticipants,
         });
       } catch (err) {
         try {
@@ -1024,25 +1237,22 @@ function VinxaApp() {
   };
 
   const handleStopLiveMeeting = async () => {
-    if (isFinalizing) return;
-    setIsFinalizing(true);
-    setIsRecording(false);
-    isRecordingRef.current = false;
-    setIsPaused(false);
-    isPausedRef.current = false;
+    if (recordingState === "stopping" || recordingState === "processing") return;
+    setRecordingState("stopping");
     setLiveAlert(null);
+    setInterimTranscript(null);
 
-    // 1. Stop audio tracks & flush remaining buffered audio to WS
     await pipelineRef.current?.stop().catch(() => {});
     pipelineRef.current = null;
-    setActiveAudioStream(null);
+    setHasActiveAudio(false);
+    setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setLiveRmsLevel(0);
 
+    setRecordingState("processing");
     const finalDuration = formatTime(recordingSeconds);
     const activeSource = captureSourceRef.current;
     const activeTitle = meetingTitleRef.current.trim() || "Untitled Meeting";
 
-    // 2. Ask server WebSocket session to drain remaining audio chunks & finalize report
     let finalTranscript = [...transcriptRef.current];
     let finalSpeakers = [...speakersRef.current];
     let finalReport: MeetingSummaryReport | null = null;
@@ -1064,7 +1274,7 @@ function VinxaApp() {
         socketRef.current?.send({
           type: "session:stop",
           sessionId: sessionIdRef.current,
-          autoSummarize
+          autoSummarize,
         });
       });
 
@@ -1080,7 +1290,6 @@ function VinxaApp() {
     setWsState("idle");
     setInFlightChunks(0);
 
-    // HTTP fallback finalization if WS didn't respond and transcript has spoken turns
     if (!finalReport && autoSummarize && finalTranscript.some((t) => !t.isSystemNote)) {
       try {
         const res = await fetch("/api/gemini/summarize", {
@@ -1089,8 +1298,8 @@ function VinxaApp() {
           body: JSON.stringify({
             title: activeTitle,
             transcript: finalTranscript,
-            participants: finalSpeakers
-          })
+            participants: finalSpeakers,
+          }),
         });
         const data = await res.json();
         if (res.ok) {
@@ -1104,7 +1313,7 @@ function VinxaApp() {
             unresolvedQuestions: liveIntelligence.unresolvedQuestions,
             actionItems: liveIntelligence.emergingActionItems,
             uncertainties: [data?.error || "Summary generation failed."],
-            sentiment: "Informational"
+            sentiment: "Informational",
           };
         }
       } catch (err: any) {
@@ -1116,7 +1325,7 @@ function VinxaApp() {
           unresolvedQuestions: liveIntelligence.unresolvedQuestions,
           actionItems: liveIntelligence.emergingActionItems,
           uncertainties: ["Unable to reach summary endpoint."],
-          sentiment: "Informational"
+          sentiment: "Informational",
         };
       }
     }
@@ -1134,7 +1343,7 @@ function VinxaApp() {
         uncertainties: finalTranscript.some((t) => !t.isSystemNote)
           ? []
           : ["No spoken audio captured; decisions and action items could not be extracted."],
-        sentiment: "Informational"
+        sentiment: "Informational",
       };
     }
 
@@ -1145,8 +1354,9 @@ function VinxaApp() {
             new Set(finalTranscript.filter((t) => !t.isSystemNote).map((t) => t.speaker))
           );
 
+    const createdMs = Date.now();
     const newRecord: MeetingRecord = {
-      id: "meeting-" + Date.now(),
+      id: "meeting-" + createdMs,
       title: activeTitle,
       date: new Date().toLocaleString(),
       duration: finalDuration,
@@ -1159,30 +1369,36 @@ function VinxaApp() {
       unresolvedQuestions: finalReport.unresolvedQuestions || [],
       uncertainties: finalReport.uncertainties || [],
       actionItems: (finalReport.actionItems || []).map((item, idx) => ({
-        id: "act-" + idx + "-" + Date.now(),
+        id: "act-" + idx + "-" + createdMs,
         task: item.task,
         assignee: item.assignee || "Unassigned (not specified)",
         deadline: item.deadline || "Not specified",
         completed: false,
-        uncertain: Boolean(item.uncertain)
+        uncertain: Boolean(item.uncertain),
       })),
       sentiment: finalReport.sentiment || "Productive",
-      captureSource: activeSource
+      captureSource: activeSource,
+      status: streamEndedReason ? "partial" : "completed",
+      shareEnabled: false,
+      createdAtMs: createdMs,
     };
 
-    setIsFinalizing(false);
+    setRecordingState("completed");
     setIsSummarizing(false);
     setReviewTranscriptView("chronological");
     setReviewSpeakerFilter("All");
+    setReviewOnlyHighlighted(false);
+    setQaAnswer("");
     setSelectedMeeting(newRecord);
     setCurrentView("review");
+    syncMeetingsToServer([newRecord]);
 
     if (currentUser) {
       try {
         await setDoc(doc(db, "meetings", newRecord.id), {
           ...newRecord,
           ownerId: currentUser.uid,
-          createdAtMs: Date.now()
+          createdAtMs: createdMs,
         });
         const analytics = getFirebaseAnalytics();
         if (analytics) {
@@ -1199,29 +1415,8 @@ function VinxaApp() {
       }
     }
 
-    setMeetings((prev) => {
-      const withoutPreset = prev.filter((m) => m.id !== "preset-1");
-      return [newRecord, ...withoutPreset];
-    });
-  };
-
-  const handleAddContact = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!newContactName.trim()) return;
-    const contact: ContactPerson = {
-      id: "c-" + Date.now(),
-      name: newContactName.trim(),
-      role: newContactRole.trim() || "Collaborator",
-      email: newContactEmail.trim() || "member@vinxalive.app"
-    };
-    setContacts((prev) => [contact, ...prev]);
-    setNewContactName("");
-    setNewContactRole("");
-    setNewContactEmail("");
-  };
-
-  const handleDeleteContact = (id: string) => {
-    setContacts((prev) => prev.filter((c) => c.id !== id));
+    setMeetings((prev) => [newRecord, ...prev]);
+    setRecordingState("idle");
   };
 
   const toggleActionItem = async (meetingId: string, actionId: string) => {
@@ -1239,11 +1434,12 @@ function VinxaApp() {
       setSelectedMeeting(updatedMeeting);
     }
     setMeetings((prev) => prev.map((m) => (m.id === meetingId ? updatedMeeting : m)));
+    syncMeetingsToServer([updatedMeeting]);
 
-    if (currentUser && meetingId !== "preset-1") {
+    if (currentUser) {
       try {
         await updateDoc(doc(db, "meetings", meetingId), {
-          actionItems: updatedItems
+          actionItems: updatedItems,
         });
       } catch (err) {
         try {
@@ -1268,7 +1464,7 @@ function VinxaApp() {
       .map(
         ([spk, entries]) =>
           `### ${spk} (${entries.length} turns)\n${entries
-            .map((e) => `- [${e.timestamp}] ${e.text}`)
+            .map((e) => `- [${e.timestamp}]${e.highlighted ? " [HIGHLIGHTED]" : ""} ${e.text}`)
             .join("\n")}`
       )
       .join("\n\n");
@@ -1328,7 +1524,12 @@ ${speakerSections || "No spoken contributions recorded."}
 ## Full Transcript
 ${
   meeting.transcript.length > 0
-    ? meeting.transcript.map((t) => `[${t.timestamp}] **${t.speaker}:** ${t.text}`).join("\n\n")
+    ? meeting.transcript
+        .map(
+          (t) =>
+            `[${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED]" : ""} **${t.speaker}:** ${t.text}`
+        )
+        .join("\n\n")
     : "No transcript entries captured."
 }
 `;
@@ -1352,8 +1553,75 @@ ${
     setTimeout(() => setExportStatus(""), 2500);
   };
 
+  const handleExportAllJson = () => {
+    const payload = {
+      exportedAt: new Date().toISOString(),
+      accountEmail: currentUser?.email || "",
+      totalMeetings: meetings.length,
+      meetings,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: "application/json;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `vinxa_live_export_${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setExportStatus("json");
+    setTimeout(() => setExportStatus(""), 2500);
+  };
+
+  const handleEnableShare = async (meeting: MeetingRecord) => {
+    setShareBusy(true);
+    setShareError("");
+    try {
+      const res = await enableMeetingShareApi(meeting);
+      const updated = res.meeting;
+      setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
+      setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      if (currentUser) {
+        await updateDoc(doc(db, "meetings", updated.id), {
+          shareEnabled: true,
+          shareToken: res.token,
+          sharedAt: res.sharedAt,
+        }).catch(() => {});
+      }
+    } catch (err: any) {
+      setShareError(err?.message || "Could not create share link.");
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
+  const handleRevokeShare = async (meetingId: string) => {
+    setShareBusy(true);
+    setShareError("");
+    try {
+      const res = await revokeMeetingShareApi(meetingId);
+      const updated = res.meeting;
+      setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
+      setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
+      setShareLinkCopied(false);
+      if (currentUser) {
+        await updateDoc(doc(db, "meetings", updated.id), {
+          shareEnabled: false,
+          shareToken: "",
+          sharedAt: "",
+        }).catch(() => {});
+      }
+    } catch (err: any) {
+      setShareError(err?.message || "Could not revoke share link.");
+    } finally {
+      setShareBusy(false);
+    }
+  };
+
   const handleDeleteMeeting = async (id: string) => {
-    if (currentUser && id !== "preset-1") {
+    if (currentUser) {
       try {
         await deleteDoc(doc(db, "meetings", id));
       } catch (err) {
@@ -1363,12 +1631,30 @@ ${
           setSyncNotice("Unable to delete from cloud storage.");
         }
       }
+      await deleteMeetingServerApi(id).catch(() => {});
     }
     setMeetings((prev) => prev.filter((m) => m.id !== id));
     setConfirmDeleteId(null);
     if (selectedMeeting?.id === id) {
       setSelectedMeeting(null);
       setCurrentView("dashboard");
+    }
+  };
+
+  const handleDeleteAllMeetings = async () => {
+    if (!currentUser) return;
+    setDeletingAllBusy(true);
+    try {
+      await Promise.all(
+        meetings.map((m) => deleteDoc(doc(db, "meetings", m.id)).catch(() => {}))
+      );
+      await deleteAllMeetingsServerApi().catch(() => {});
+      setMeetings([]);
+      setSelectedMeeting(null);
+      setConfirmDeleteAll(false);
+      setSettingsSuccess("All saved meetings, transcripts, and share links have been permanently deleted.");
+    } finally {
+      setDeletingAllBusy(false);
     }
   };
 
@@ -1385,8 +1671,8 @@ ${
         body: JSON.stringify({
           question: qaQuestion,
           transcript: selectedMeeting.transcript,
-          summary: selectedMeeting.summary
-        })
+          summary: selectedMeeting.summary,
+        }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -1401,17 +1687,56 @@ ${
     }
   };
 
+  const handleToggleSettingsMicTest = async () => {
+    if (micTestActive && stopMicTestRef.current) {
+      await stopMicTestRef.current();
+      stopMicTestRef.current = null;
+      setMicTestActive(false);
+      return;
+    }
+    setMicTestError("");
+    try {
+      const stopFn = await startMicrophoneInputTest({
+        deviceId: defaultMicDeviceId || undefined,
+        onLevel: setMicTestRms,
+        onSpectrum: setMicTestBins,
+      });
+      stopMicTestRef.current = stopFn;
+      setMicTestActive(true);
+      setSettingsMicPerm("granted");
+      const devices = await listAudioInputDevices();
+      setSettingsMicDevices(devices);
+    } catch (err: any) {
+      setMicTestError(err?.message || "Unable to open microphone.");
+      setMicTestActive(false);
+    }
+  };
+
   const filteredMeetings = meetings.filter((m) => {
+    const q = archiveSearchQuery.trim().toLowerCase();
     const matchesSearch =
-      m.title.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      m.summary.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      m.participants.some((p) => p.toLowerCase().includes(searchQuery.toLowerCase()));
-    const matchesSentiment = filterSentiment === "All" || m.sentiment === filterSentiment;
+      !q ||
+      m.title.toLowerCase().includes(q) ||
+      m.summary.toLowerCase().includes(q) ||
+      m.participants.some((p) => p.toLowerCase().includes(q)) ||
+      m.transcript.some((t) => t.text.toLowerCase().includes(q));
+    const matchesSentiment =
+      filterSentiment === "All" || m.sentiment === filterSentiment;
     return matchesSearch && matchesSentiment;
   });
 
+  const sharedMeetings = meetings.filter((m) => m.shareEnabled && m.shareToken);
+  const totalDurationSeconds = meetings.reduce(
+    (sum, m) => sum + parseDurationSeconds(m.duration),
+    0
+  );
+
   const allActionItems = meetings.flatMap((m) =>
-    m.actionItems.map((act) => ({ ...act, meetingId: m.id, meetingTitle: m.title }))
+    m.actionItems.map((act) => ({
+      ...act,
+      meetingId: m.id,
+      meetingTitle: m.title,
+    }))
   );
   const completedTasksCount = allActionItems.filter((a) => a.completed).length;
   const openTasksCount = allActionItems.length - completedTasksCount;
@@ -1420,6 +1745,24 @@ ${
     if (taskFilter === "completed") return item.completed;
     return true;
   });
+
+  const isLiveSessionRunning =
+    recordingState !== "idle" && recordingState !== "completed";
+
+  // PUBLIC READ-ONLY SHARED MEETING PAGE
+  if (sharedRouteToken) {
+    return (
+      <SharedMeetingView
+        token={sharedRouteToken}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode(!darkMode)}
+        onGoHome={() => {
+          window.history.pushState({}, "", "/");
+          setSharedRouteToken(null);
+        }}
+      />
+    );
+  }
 
   if (!authReady) {
     return (
@@ -1475,7 +1818,7 @@ ${
                   Vinxa Live
                 </h1>
                 <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                  Live Meeting & Notes Workspace
+                  Live Meeting &amp; Notes Workspace
                 </p>
               </div>
             </div>
@@ -1662,12 +2005,47 @@ ${
           </button>
 
           <p className="text-[11px] text-center text-zinc-500 dark:text-zinc-500 pt-2 border-t border-zinc-200 dark:border-zinc-800/80">
-            Encrypted workspace with automatic cloud backup
+            Private workspace with cloud meeting persistence
           </p>
         </div>
       </div>
     );
   }
+
+  const navItems: Array<{
+    id: WorkspaceView;
+    label: string;
+    icon: React.ComponentType<{ className?: string }>;
+    badge?: number;
+  }> = [
+    { id: "dashboard", label: "Overview", icon: LayoutGrid },
+    { id: "history", label: "Meetings", icon: History, badge: meetings.length },
+    { id: "search", label: "Search", icon: Search },
+    { id: "tasks", label: "Action Items", icon: ListChecks, badge: openTasksCount },
+    { id: "shared", label: "Shared Notes", icon: Share2, badge: sharedMeetings.length },
+    { id: "settings", label: "Settings", icon: Settings },
+  ];
+
+  const activeBreadcrumbLabel = (() => {
+    switch (currentView) {
+      case "dashboard":
+        return "Overview";
+      case "history":
+        return "Meetings";
+      case "search":
+        return "Search";
+      case "tasks":
+        return "Action Items";
+      case "shared":
+        return "Shared Notes";
+      case "settings":
+        return "Settings & Privacy";
+      case "live":
+        return meetingTitle;
+      case "review":
+        return selectedMeeting?.title || "Meeting Review";
+    }
+  })();
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex selection:bg-indigo-500 selection:text-white">
@@ -1686,73 +2064,33 @@ ${
           </button>
         </div>
 
-        <div className="p-3 flex-1 space-y-1">
-          <button
-            type="button"
-            onClick={() => setCurrentView("dashboard")}
-            className={`w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              currentView === "dashboard"
-                ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
-                : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
-            }`}
-          >
-            <LayoutGrid className="w-4 h-4 shrink-0" />
-            <span>Dashboard</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCurrentView("history")}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              currentView === "history"
-                ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
-                : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <History className="w-4 h-4 shrink-0" />
-              <span>Meetings</span>
-            </span>
-            <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-              {meetings.length}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCurrentView("tasks")}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              currentView === "tasks"
-                ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
-                : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <ListChecks className="w-4 h-4 shrink-0" />
-              <span>Action Items</span>
-            </span>
-            <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-              {openTasksCount}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setCurrentView("contacts")}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              currentView === "contacts"
-                ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
-                : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <BookUser className="w-4 h-4 shrink-0" />
-              <span>Contacts</span>
-            </span>
-            <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-              {contacts.length}
-            </span>
-          </button>
+        <nav className="p-3 flex-1 space-y-1" aria-label="Workspace navigation">
+          {navItems.map((item) => {
+            const IconComp = item.icon;
+            const active = currentView === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setCurrentView(item.id)}
+                className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
+                  active
+                    ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
+                    : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
+                }`}
+              >
+                <span className="flex items-center gap-2.5">
+                  <IconComp className="w-4 h-4 shrink-0" />
+                  <span>{item.label}</span>
+                </span>
+                {typeof item.badge === "number" && (
+                  <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                    {item.badge}
+                  </span>
+                )}
+              </button>
+            );
+          })}
 
           <button
             type="button"
@@ -1769,7 +2107,7 @@ ${
             </span>
           </button>
 
-          {isRecording && (
+          {isLiveSessionRunning && (
             <button
               type="button"
               onClick={() => setCurrentView("live")}
@@ -1788,7 +2126,7 @@ ${
               </span>
             </button>
           )}
-        </div>
+        </nav>
 
         <div className="p-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
           <div className="px-2 py-1.5">
@@ -1803,9 +2141,8 @@ ${
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => openSettings(null)}
+              onClick={() => setCurrentView("settings")}
               className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-              title="Settings"
             >
               <Settings className="w-3.5 h-3.5" />
               <span>Settings</span>
@@ -1814,7 +2151,6 @@ ${
               type="button"
               onClick={() => setDarkMode(!darkMode)}
               className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-              title={darkMode ? "Switch to Light Mode" : "Switch to Dark Mode"}
               aria-label="Toggle color theme"
             >
               {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
@@ -1823,7 +2159,6 @@ ${
               type="button"
               onClick={handleLogout}
               className="p-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-rose-500 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-              title="Sign Out"
               aria-label="Sign Out"
             >
               <LogOut className="w-3.5 h-3.5" />
@@ -1836,7 +2171,6 @@ ${
       <div className="flex-1 flex flex-col min-w-0">
         {/* Top Navigation Bar */}
         <header className="h-14 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] sticky top-0 z-30 px-4 sm:px-6 flex items-center justify-between gap-3 no-print">
-          {/* Left: Brand on mobile/tablet & Desktop Workspace Nav Links */}
           <div className="flex items-center gap-5 min-w-0">
             <button
               type="button"
@@ -1852,7 +2186,6 @@ ${
               </span>
             </button>
 
-            {/* Desktop Breadcrumb */}
             <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
               <button
                 type="button"
@@ -1863,77 +2196,32 @@ ${
               </button>
               <ChevronRight className="w-3.5 h-3.5 text-zinc-400" />
               <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                {currentView === "dashboard"
-                  ? "Dashboard"
-                  : currentView === "history"
-                  ? "Meetings"
-                  : currentView === "tasks"
-                  ? "Action Items"
-                  : currentView === "contacts"
-                  ? "Contacts"
-                  : currentView === "live"
-                  ? meetingTitle
-                  : selectedMeeting?.title || "Meeting Review"}
+                {activeBreadcrumbLabel}
               </span>
             </div>
 
-            {/* Tablet Compact Nav */}
-            <nav className="hidden md:flex lg:hidden items-center gap-2 text-xs font-medium">
-              <button
-                type="button"
-                onClick={() => setCurrentView("dashboard")}
-                className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  currentView === "dashboard"
-                    ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                }`}
-              >
-                Dashboard
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentView("history")}
-                className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  currentView === "history"
-                    ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                }`}
-              >
-                Meetings
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentView("tasks")}
-                className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  currentView === "tasks"
-                    ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                }`}
-              >
-                Action Items
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentView("contacts")}
-                className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                  currentView === "contacts"
-                    ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                }`}
-              >
-                Contacts
-              </button>
+            <nav className="hidden md:flex lg:hidden items-center gap-1.5 text-xs font-medium">
+              {navItems.slice(0, 5).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setCurrentView(item.id)}
+                  className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                    currentView === item.id
+                      ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
               <button
                 type="button"
                 onClick={() => setShowAskMeetingsDrawer(true)}
-                className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 flex items-center gap-1.5 ${
-                  showAskMeetingsDrawer
-                    ? "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10"
-                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                }`}
+                className="px-2.5 py-1.5 rounded-md text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <MessageSquare className="w-3.5 h-3.5" />
-                <span>Ask Meetings</span>
+                <span>Ask</span>
               </button>
             </nav>
           </div>
@@ -1941,9 +2229,8 @@ ${
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => openSettings("user")}
+              onClick={() => setCurrentView("settings")}
               className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors whitespace-nowrap"
-              title="Account & Workspace Settings"
             >
               <span className="w-5 h-5 rounded-md bg-indigo-600/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center text-[11px] font-semibold">
                 {currentUser.username.charAt(0).toUpperCase()}
@@ -1953,24 +2240,14 @@ ${
 
             <button
               type="button"
-              onClick={() => openSettings("preferences")}
-              className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-              title="Workspace Settings"
+              onClick={() => setCurrentView("settings")}
+              className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors lg:hidden"
               aria-label="Open Settings"
             >
               <Settings className="w-4 h-4" />
             </button>
 
-            <button
-              type="button"
-              onClick={() => setDarkMode(!darkMode)}
-              className="hidden sm:inline-flex lg:hidden p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
-              aria-label="Toggle theme"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            {isRecording ? (
+            {isLiveSessionRunning ? (
               <button
                 type="button"
                 onClick={() => {
@@ -1979,7 +2256,7 @@ ${
                 }}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
-                <span>Live</span>
+                <span>Live Room</span>
                 <span className="font-mono tabular-nums">{formatTime(recordingSeconds)}</span>
               </button>
             ) : (
@@ -1992,7 +2269,7 @@ ${
                 className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <VideoIcon className="w-3.5 h-3.5" />
-                <span className="hidden xs:inline sm:inline">Start New Meeting</span>
+                <span className="hidden sm:inline">Start New Meeting</span>
                 <span className="sm:hidden">New</span>
               </button>
             )}
@@ -2002,91 +2279,45 @@ ${
               onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
               className="md:hidden p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
               aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-              aria-expanded={mobileMenuOpen}
             >
               {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
             </button>
           </div>
         </header>
 
-        {/* Mobile Navigation Drawer */}
+        {/* Mobile Drawer */}
         {mobileMenuOpen && (
           <div className="md:hidden border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0D0D10] px-4 py-3 space-y-1.5 no-print">
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentView("dashboard");
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
-                currentView === "dashboard"
-                  ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <LayoutGrid className="w-4 h-4" />
-                <span>Dashboard</span>
-              </span>
-              <ChevronRight className="w-3.5 h-3.5 opacity-60" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentView("history");
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
-                currentView === "history"
-                  ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <History className="w-4 h-4" />
-                <span>Meetings</span>
-              </span>
-              <span className="font-mono tabular-nums text-[11px] text-zinc-400">{meetings.length}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentView("tasks");
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
-                currentView === "tasks"
-                  ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <ListChecks className="w-4 h-4" />
-                <span>Action Items</span>
-              </span>
-              <span className="font-mono tabular-nums text-[11px] text-zinc-400">{openTasksCount}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setCurrentView("contacts");
-                setMobileMenuOpen(false);
-              }}
-              className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
-                currentView === "contacts"
-                  ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                  : "text-zinc-600 dark:text-zinc-400"
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <BookUser className="w-4 h-4" />
-                <span>Contacts</span>
-              </span>
-              <span className="font-mono tabular-nums text-[11px] text-zinc-400">{contacts.length}</span>
-            </button>
+            {navItems.map((item) => {
+              const IconComp = item.icon;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setCurrentView(item.id);
+                    setMobileMenuOpen(false);
+                  }}
+                  className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
+                    currentView === item.id
+                      ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                      : "text-zinc-600 dark:text-zinc-400"
+                  }`}
+                >
+                  <span className="flex items-center gap-2.5">
+                    <IconComp className="w-4 h-4" />
+                    <span>{item.label}</span>
+                  </span>
+                  {typeof item.badge === "number" ? (
+                    <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                      {item.badge}
+                    </span>
+                  ) : (
+                    <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+                  )}
+                </button>
+              );
+            })}
 
             <button
               type="button"
@@ -2136,7 +2367,6 @@ ${
 
         {/* Main Workspace Viewport */}
         <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 flex flex-col">
-          {/* Live Meeting Started Alert Banner */}
           {liveAlert && (
             <div
               role="alert"
@@ -2149,7 +2379,8 @@ ${
                     Live meeting started: {liveAlert.title}
                   </p>
                   <p className="text-[11px] text-emerald-700/80 dark:text-emerald-300/80 truncate">
-                    Capturing via {liveAlert.source === "tab" ? "Browser Tab Audio" : "Microphone"}
+                    Capturing via{" "}
+                    {liveAlert.source === "tab" ? "Browser Tab Audio" : "Microphone"}
                   </p>
                 </div>
               </div>
@@ -2181,10 +2412,9 @@ ${
             </div>
           )}
 
-          {/* 1. USER WORKSPACE DASHBOARD VIEW */}
+          {/* 1. OVERVIEW DASHBOARD VIEW */}
           {currentView === "dashboard" && (
             <div className="space-y-4">
-              {/* Personal Welcome & Quick Launch Header */}
               <section className="p-6 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col md:flex-row md:items-center justify-between gap-6">
                 <div className="space-y-1.5 max-w-2xl">
                   <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
@@ -2192,14 +2422,14 @@ ${
                       weekday: "long",
                       month: "short",
                       day: "numeric",
-                      year: "numeric"
+                      year: "numeric",
                     })}
                   </p>
                   <h1 className="text-2xl sm:text-3xl font-semibold tracking-tight text-zinc-900 dark:text-zinc-100 [text-wrap:balance]">
                     Welcome back, {currentUser.username}
                   </h1>
                   <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed">
-                    Start a live meeting room, follow up on your open action items, or search across saved notes.
+                    Capture live browser tab or microphone meetings, review grounded summaries and decisions, or search your saved archive.
                   </p>
                 </div>
 
@@ -2223,19 +2453,41 @@ ${
                 </div>
               </section>
 
-              {/* 4-Column Personal Workspace Overview Strip */}
+              {/* Real 4-Column Meeting Intelligence Metrics */}
               <section className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-800/80 overflow-hidden">
                 <button
                   type="button"
                   onClick={() => setCurrentView("history")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Saved Meetings</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Total Meetings Recorded
+                  </p>
                   <p className="mt-1 font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
                     {meetings.length}
                   </p>
                   <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums">
-                    {meetings.reduce((sum, m) => sum + m.transcript.length, 0)} utterances recorded
+                    {meetings.reduce(
+                      (sum, m) => sum + m.transcript.filter((t) => !t.isSystemNote).length,
+                      0
+                    )}{" "}
+                    spoken lines indexed
+                  </p>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => setCurrentView("history")}
+                  className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
+                >
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Total Meeting Duration
+                  </p>
+                  <p className="mt-1 font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
+                    {formatTotalDuration(totalDurationSeconds)}
+                  </p>
+                  <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
+                    Across saved recordings
                   </p>
                 </button>
 
@@ -2255,42 +2507,28 @@ ${
 
                 <button
                   type="button"
-                  onClick={() => setCurrentView("contacts")}
+                  onClick={() => setCurrentView("shared")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Team Contacts</p>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Active Share Links</p>
                   <p className="mt-1 font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-                    {contacts.length}
+                    {sharedMeetings.length}
                   </p>
                   <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                    Saved in team directory
-                  </p>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => openSettings("preferences")}
-                  className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
-                >
-                  <p className="text-xs text-zinc-500 dark:text-zinc-400">Default Capture</p>
-                  <p className="mt-1 text-lg sm:text-xl font-semibold text-zinc-900 dark:text-zinc-100 capitalize">
-                    {defaultCaptureSource === "microphone" ? "Microphone" : "Browser Tab"}
-                  </p>
-                  <p className="mt-1 text-[11px] text-zinc-500 dark:text-zinc-400">
-                    Auto-summary {autoSummarize ? "enabled" : "off"}
+                    Revokable read-only notes
                   </p>
                 </button>
               </section>
 
-              {/* Main Workspace Bento Grid */}
+              {/* Main Overview Grid */}
               <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                {/* Recent Meetings (7 cols) */}
+                {/* Recent Meetings & Summaries (7 cols) */}
                 <section className="lg:col-span-7 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col">
                   <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-3">
                     <div className="flex items-center gap-2">
                       <FileText className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
                       <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                        Recent Meetings
+                        Recent Meetings &amp; Summaries
                       </h2>
                     </div>
                     <button
@@ -2306,13 +2544,18 @@ ${
                   {meetings.length === 0 ? (
                     <div className="p-10 text-center space-y-3">
                       <VideoIcon className="w-7 h-7 text-zinc-400 mx-auto" />
-                      <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                        No meetings recorded yet. Start your first conference to capture notes.
-                      </p>
+                      <div className="space-y-1">
+                        <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                          No meetings recorded yet
+                        </p>
+                        <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-sm mx-auto">
+                          Start a new Browser Tab Audio or Microphone recording to generate transcripts, decisions, and structured meeting notes.
+                        </p>
+                      </div>
                       <button
                         type="button"
                         onClick={() => openStartMeetingPopup()}
-                        className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium"
+                        className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium"
                       >
                         Start First Meeting
                       </button>
@@ -2343,7 +2586,6 @@ ${
                                 type="button"
                                 onClick={() => handleExportPdf(meeting)}
                                 className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                                title="Export meeting PDF"
                               >
                                 PDF
                               </button>
@@ -2352,6 +2594,10 @@ ${
 
                           <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
                             <span className="font-mono tabular-nums">{meeting.date}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {meeting.captureSource === "tab" ? "Tab Audio" : "Microphone"}
+                            </span>
                             <span aria-hidden="true">·</span>
                             <span>{meeting.sentiment}</span>
                             <span aria-hidden="true">·</span>
@@ -2369,26 +2615,20 @@ ${
                           >
                             {meeting.summary}
                           </p>
-
-                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                            {meeting.participants.slice(0, 4).map((p, idx) => (
-                              <SpeakerPill key={idx} speaker={p} editable={false} />
-                            ))}
-                          </div>
                         </div>
                       ))}
                     </div>
                   )}
                 </section>
 
-                {/* Right Column: Action Queue + Quick Connect Team (5 cols) */}
+                {/* Right Column: Action Queue + Capture & Search Quick Access (5 cols) */}
                 <div className="lg:col-span-5 space-y-4">
                   <section className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col">
                     <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between">
                       <div className="flex items-center gap-2">
                         <ListChecks className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
                         <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          Your Action Queue
+                          Action Queue
                         </h2>
                       </div>
                       <button
@@ -2405,7 +2645,7 @@ ${
                       <div className="p-8 flex flex-col items-center justify-center text-center space-y-2">
                         <CheckCircle2 className="w-6 h-6 text-zinc-400" />
                         <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                          No action items yet. Start a conference to track tasks automatically.
+                          No action items yet. Recorded action items and owners appear here automatically.
                         </p>
                       </div>
                     ) : (
@@ -2435,7 +2675,9 @@ ${
                                 <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                                   <span>@{act.assignee}</span>
                                   <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">{act.deadline}</span>
+                                  <span className="font-mono tabular-nums">
+                                    {act.deadline}
+                                  </span>
                                 </div>
                               </div>
                             </label>
@@ -2458,48 +2700,38 @@ ${
                     )}
                   </section>
 
-                  {/* Quick Connect Team */}
-                  <section className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col">
-                    <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between">
-                      <div className="flex items-center gap-2">
-                        <Users className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
-                        <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                          Quick Connect
-                        </h2>
-                      </div>
+                  {/* Search & Shared Notes Quick Access */}
+                  <section className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] p-5 space-y-3">
+                    <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Search Archive &amp; Preferences
+                    </h2>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                      Default capture:{" "}
+                      <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                        {defaultCaptureSource === "tab" ? "Browser Tab Audio" : "Microphone"}
+                      </span>{" "}
+                      · Auto-summary{" "}
+                      <span className="font-medium text-zinc-800 dark:text-zinc-200">
+                        {autoSummarize ? "enabled" : "off"}
+                      </span>
+                    </p>
+                    <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setCurrentView("contacts")}
-                        className="text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-1 whitespace-nowrap"
+                        onClick={() => setCurrentView("search")}
+                        className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5"
                       >
-                        <span>Directory</span>
-                        <ChevronRight className="w-3.5 h-3.5" />
+                        <Search className="w-3.5 h-3.5 text-indigo-500" />
+                        <span>Search Transcripts</span>
                       </button>
-                    </div>
-
-                    <div className="divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
-                      {contacts.slice(0, 4).map((person) => (
-                        <div
-                          key={person.id}
-                          className="px-5 py-3 flex items-center justify-between gap-3"
-                        >
-                          <div className="min-w-0">
-                            <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                              {person.name}
-                            </p>
-                            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                              {person.role}
-                            </p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => openStartMeetingPopup(`1:1 with ${person.name}`)}
-                            className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 whitespace-nowrap shrink-0"
-                          >
-                            Meet Now
-                          </button>
-                        </div>
-                      ))}
+                      <button
+                        type="button"
+                        onClick={() => setCurrentView("settings")}
+                        className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5"
+                      >
+                        <Sliders className="w-3.5 h-3.5 text-zinc-500" />
+                        <span>Mic &amp; Privacy Settings</span>
+                      </button>
                     </div>
                   </section>
                 </div>
@@ -2514,25 +2746,28 @@ ${
               onChangeTitle={handleTitleChangeInStudio}
               captureSource={captureSource}
               sourceLabel={sourceLabel}
-              activeStream={activeAudioStream}
+              hasActiveAudio={hasActiveAudio}
+              spectrumBins={spectrumBins}
               liveRmsLevel={liveRmsLevel}
-              isRecording={isRecording}
-              isPaused={isPaused}
+              recordingState={recordingState}
               isMuted={isMicMuted}
-              isFinalizing={isFinalizing}
               streamEndedReason={streamEndedReason}
               recordingSeconds={recordingSeconds}
               wsState={wsState}
+              wsReconnectAttempt={wsReconnectAttempt}
               inFlightChunks={inFlightChunks}
               studioError={studioError}
               speakers={speakers}
               transcript={transcript}
+              interimTranscript={interimTranscript}
               intelligence={liveIntelligence}
               onTogglePause={handleTogglePause}
               onToggleMute={handleToggleMute}
               onReshareTab={handleReshareTabAudio}
+              onRetryWs={handleRetryWs}
               onStopMeeting={handleStopLiveMeeting}
               onRenameSpeaker={handleRenameLiveSpeaker}
+              onToggleHighlight={handleToggleLiveHighlight}
               onAddManualUtterance={handleAddManualUtterance}
             />
           )}
@@ -2540,7 +2775,6 @@ ${
           {/* 3. POST-MEETING REPORT & REVIEW VIEW */}
           {currentView === "review" && selectedMeeting && (
             <div className="space-y-4 print-container">
-              {/* Top Action Bar */}
               <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-3 no-print">
                 <button
                   type="button"
@@ -2548,7 +2782,7 @@ ${
                   className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
-                  <span>Back to Dashboard</span>
+                  <span>Back to Overview</span>
                 </button>
 
                 <div className="flex flex-wrap items-center gap-2">
@@ -2557,11 +2791,18 @@ ${
                     onClick={() => {
                       setShowShareModal(true);
                       setShareLinkCopied(false);
+                      setShareError("");
                     }}
-                    className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+                    className={`px-3 py-1.5 rounded-lg border text-xs font-medium flex items-center gap-1.5 ${
+                      selectedMeeting.shareEnabled
+                        ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-300"
+                    }`}
                   >
                     <Share2 className="w-3.5 h-3.5" />
-                    <span>Share Read-Only</span>
+                    <span>
+                      {selectedMeeting.shareEnabled ? "Shared Link Active" : "Share Read-Only"}
+                    </span>
                   </button>
                   <button
                     type="button"
@@ -2718,7 +2959,9 @@ ${
 
                     {selectedMeeting.keyTopics.length > 0 && (
                       <div className="pt-3 border-t border-zinc-100 dark:border-zinc-800/80 flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                        <span className="font-medium text-zinc-700 dark:text-zinc-300">Topics:</span>
+                        <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                          Topics:
+                        </span>
                         {selectedMeeting.keyTopics.map((topic, idx) => (
                           <React.Fragment key={idx}>
                             {idx > 0 && <span aria-hidden="true">·</span>}
@@ -2729,7 +2972,7 @@ ${
                     )}
                   </div>
 
-                  {/* Decisions, Action Items & Deadlines Grid */}
+                  {/* Decisions & Action Items */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                     <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-3">
                       <div className="flex items-center gap-2 border-b border-zinc-100 dark:border-zinc-800/80 pb-3">
@@ -2773,11 +3016,16 @@ ${
                       ) : (
                         <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
                           {selectedMeeting.actionItems.map((act) => (
-                            <li key={act.id} className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5 text-xs">
+                            <li
+                              key={act.id}
+                              className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5 text-xs"
+                            >
                               <input
                                 type="checkbox"
                                 checked={act.completed}
-                                onChange={() => toggleActionItem(selectedMeeting.id, act.id)}
+                                onChange={() =>
+                                  toggleActionItem(selectedMeeting.id, act.id)
+                                }
                                 className="mt-0.5 h-4 w-4 text-indigo-600 rounded border-zinc-300 dark:border-zinc-700 focus:ring-indigo-500 no-print"
                               />
                               <div className="min-w-0 flex-1">
@@ -2793,7 +3041,9 @@ ${
                                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
                                   <span>@{act.assignee}</span>
                                   <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">{act.deadline}</span>
+                                  <span className="font-mono tabular-nums">
+                                    {act.deadline}
+                                  </span>
                                   {act.uncertain && (
                                     <>
                                       <span aria-hidden="true">·</span>
@@ -2829,7 +3079,9 @@ ${
                             <ul className="space-y-2 text-xs text-zinc-700 dark:text-zinc-300">
                               {selectedMeeting.unresolvedQuestions.map((q, idx) => (
                                 <li key={idx} className="flex items-start gap-2">
-                                  <span className="text-amber-500 font-semibold shrink-0">?</span>
+                                  <span className="text-amber-500 font-semibold shrink-0">
+                                    ?
+                                  </span>
                                   <span>{q}</span>
                                 </li>
                               ))}
@@ -2882,7 +3134,11 @@ ${
                     disabled={qaLoading}
                     className="px-4 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shrink-0"
                   >
-                    {qaLoading ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                    {qaLoading ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Send className="w-3.5 h-3.5" />
+                    )}
                     <span>Ask</span>
                   </button>
                 </form>
@@ -2893,7 +3149,7 @@ ${
                 )}
               </div>
 
-              {/* Full Transcript & Speaker-Wise Conversation View */}
+              {/* Conversation Record */}
               <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 dark:border-zinc-800/80 pb-3">
                   <div className="flex items-center gap-2">
@@ -2906,29 +3162,43 @@ ${
                     </span>
                   </div>
 
-                  <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 no-print">
+                  <div className="flex flex-wrap items-center gap-2 no-print">
                     <button
                       type="button"
-                      onClick={() => setReviewTranscriptView("chronological")}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                        reviewTranscriptView === "chronological"
-                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                      onClick={() => setReviewOnlyHighlighted(!reviewOnlyHighlighted)}
+                      className={`px-2.5 py-1 rounded-md border text-xs font-medium flex items-center gap-1 ${
+                        reviewOnlyHighlighted
+                          ? "border-amber-500/40 bg-amber-500/10 text-amber-600 dark:text-amber-300"
+                          : "border-zinc-200 dark:border-zinc-800 text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
                       }`}
                     >
-                      Full Transcript
+                      <Star className="w-3 h-3" />
+                      <span>Highlighted</span>
                     </button>
-                    <button
-                      type="button"
-                      onClick={() => setReviewTranscriptView("by-speaker")}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                        reviewTranscriptView === "by-speaker"
-                          ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                      }`}
-                    >
-                      Speaker-Wise
-                    </button>
+                    <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900">
+                      <button
+                        type="button"
+                        onClick={() => setReviewTranscriptView("chronological")}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          reviewTranscriptView === "chronological"
+                            ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        Full Transcript
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setReviewTranscriptView("by-speaker")}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          reviewTranscriptView === "by-speaker"
+                            ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        Speaker-Wise
+                      </button>
+                    </div>
                   </div>
                 </div>
 
@@ -2960,7 +3230,9 @@ ${
                       {selectedMeeting.transcript
                         .filter(
                           (t) =>
-                            reviewSpeakerFilter === "All" || t.speaker === reviewSpeakerFilter
+                            (reviewSpeakerFilter === "All" ||
+                              t.speaker === reviewSpeakerFilter) &&
+                            (!reviewOnlyHighlighted || Boolean(t.highlighted))
                         )
                         .map((t) => (
                           <div key={t.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
@@ -2972,9 +3244,35 @@ ${
                                   handleRenameReviewSpeaker(t.id, oldName, newName, scope)
                                 }
                               />
-                              <span className="text-zinc-400 font-mono tabular-nums text-[11px]">
-                                {t.timestamp}
-                              </span>
+                              <div className="flex items-center gap-2 shrink-0">
+                                {!t.isSystemNote && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      handleToggleReviewHighlight(t.id, !Boolean(t.highlighted))
+                                    }
+                                    className={`p-0.5 rounded transition-colors no-print ${
+                                      t.highlighted
+                                        ? "text-amber-500"
+                                        : "text-zinc-400 hover:text-amber-500"
+                                    }`}
+                                    title={
+                                      t.highlighted
+                                        ? "Remove highlight"
+                                        : "Highlight moment"
+                                    }
+                                  >
+                                    <Star
+                                      className={`w-3.5 h-3.5 ${
+                                        t.highlighted ? "fill-amber-500" : ""
+                                      }`}
+                                    />
+                                  </button>
+                                )}
+                                <span className="text-zinc-400 font-mono tabular-nums text-[11px]">
+                                  {t.timestamp}
+                                </span>
+                              </div>
                             </div>
                             <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
                               {t.text}
@@ -2987,7 +3285,11 @@ ${
                   <div className="space-y-4 max-h-[480px] overflow-y-auto pr-1">
                     {Array.from(
                       selectedMeeting.transcript
-                        .filter((t) => !t.isSystemNote)
+                        .filter(
+                          (t) =>
+                            !t.isSystemNote &&
+                            (!reviewOnlyHighlighted || Boolean(t.highlighted))
+                        )
                         .reduce((map, entry) => {
                           const list = map.get(entry.speaker) || [];
                           list.push(entry);
@@ -3041,7 +3343,7 @@ ${
                     Meetings Archive
                   </h1>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Search transcripts, filter by tone, and review saved meeting notes.
+                    Review recorded meetings, filter by tone, share notes, or export reports.
                   </p>
                 </div>
                 <button
@@ -3059,27 +3361,29 @@ ${
                   <Search className="absolute left-3 top-2.5 w-4 h-4 text-zinc-400" />
                   <input
                     type="text"
-                    placeholder="Search meetings by title, speaker, or keyword..."
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="Filter meetings by title, speaker, or transcript text..."
+                    value={archiveSearchQuery}
+                    onChange={(e) => setArchiveSearchQuery(e.target.value)}
                     className="w-full pl-9 pr-3 py-2 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-[#111114] text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
                   />
                 </div>
                 <div className="flex items-center gap-1 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-x-auto">
-                  {["All", "Productive", "Strategic", "Technical", "Casual"].map((sent) => (
-                    <button
-                      key={sent}
-                      type="button"
-                      onClick={() => setFilterSentiment(sent)}
-                      className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
-                        filterSentiment === sent
-                          ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                          : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
-                      }`}
-                    >
-                      {sent}
-                    </button>
-                  ))}
+                  {["All", "Productive", "Strategic", "Technical", "Collaborative", "Informational"].map(
+                    (sent) => (
+                      <button
+                        key={sent}
+                        type="button"
+                        onClick={() => setFilterSentiment(sent)}
+                        className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                          filterSentiment === sent
+                            ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                            : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                        }`}
+                      >
+                        {sent}
+                      </button>
+                    )
+                  )}
                 </div>
               </div>
 
@@ -3088,7 +3392,9 @@ ${
                   <div className="col-span-2 p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-2">
                     <FileText className="w-8 h-8 text-zinc-400 mx-auto" />
                     <p className="font-medium text-sm text-zinc-700 dark:text-zinc-300">
-                      No meetings match your search.
+                      {meetings.length === 0
+                        ? "No recorded meetings saved yet."
+                        : "No meetings match your filter."}
                     </p>
                   </div>
                 ) : (
@@ -3099,7 +3405,13 @@ ${
                     >
                       <div className="space-y-2">
                         <div className="flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-                          <span>{meeting.sentiment}</span>
+                          <span className="flex items-center gap-2">
+                            <span>{meeting.sentiment}</span>
+                            <span aria-hidden="true">·</span>
+                            <span>
+                              {meeting.captureSource === "tab" ? "Tab Audio" : "Microphone"}
+                            </span>
+                          </span>
                           <span className="font-mono tabular-nums">{meeting.duration}</span>
                         </div>
                         <h3
@@ -3128,7 +3440,6 @@ ${
                             type="button"
                             onClick={() => handleExportPdf(meeting)}
                             className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1"
-                            title="Export full meeting report as PDF"
                           >
                             <Download className="w-3.5 h-3.5" />
                             <span>PDF</span>
@@ -3170,7 +3481,142 @@ ${
             </div>
           )}
 
-          {/* 5. ACTION ITEMS VIEW */}
+          {/* 5. DEDICATED KEYWORD SEARCH VIEW */}
+          {currentView === "search" && (
+            <div className="space-y-4">
+              <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-3">
+                <div>
+                  <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                    Search Meetings &amp; Transcripts
+                  </h1>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Search across titles, summaries, confirmed decisions, action items, speaker names, and full verbatim transcripts.
+                  </p>
+                </div>
+
+                <div className="flex flex-col sm:flex-row gap-3">
+                  <div className="relative flex-1">
+                    <Search className="absolute left-3 top-2.5 w-4 h-4 text-zinc-400" />
+                    <input
+                      type="text"
+                      value={dedicatedSearchQuery}
+                      onChange={(e) => setDedicatedSearchQuery(e.target.value)}
+                      placeholder="Enter keyword, speaker, decision, or topic..."
+                      className="w-full pl-9 pr-3 py-2 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                      autoFocus
+                    />
+                  </div>
+                  <select
+                    value={dedicatedSearchSentiment}
+                    onChange={(e) => setDedicatedSearchSentiment(e.target.value)}
+                    className="px-3 py-2 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-800 dark:text-zinc-200"
+                  >
+                    <option value="All">All Tones</option>
+                    <option value="Productive">Productive</option>
+                    <option value="Strategic">Strategic</option>
+                    <option value="Technical">Technical</option>
+                    <option value="Collaborative">Collaborative</option>
+                    <option value="Informational">Informational</option>
+                  </select>
+                </div>
+              </div>
+
+              {dedicatedSearchError && (
+                <div className="p-3 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{dedicatedSearchError}</span>
+                </div>
+              )}
+
+              {dedicatedSearchLoading ? (
+                <div className="p-10 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] text-center space-y-2">
+                  <RefreshCw className="w-5 h-5 text-indigo-500 animate-spin mx-auto" />
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Searching indexed transcripts...
+                  </p>
+                </div>
+              ) : dedicatedSearchResults.length === 0 ? (
+                <div className="p-12 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] text-center space-y-2">
+                  <Search className="w-7 h-7 text-zinc-400 mx-auto" />
+                  <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                    {meetings.length === 0
+                      ? "No saved meetings available to search."
+                      : "No matching records found."}
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {dedicatedSearchResults.map((res) => (
+                    <div
+                      key={res.meeting.id}
+                      className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] space-y-3"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-3">
+                        <div>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMeeting(res.meeting);
+                              setCurrentView("review");
+                            }}
+                            className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:text-indigo-600 dark:hover:text-indigo-400 text-left"
+                          >
+                            {res.meeting.title}
+                          </button>
+                          <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono tabular-nums mt-0.5">
+                            {res.meeting.date} · {res.meeting.duration} · {res.meeting.sentiment}
+                          </p>
+                        </div>
+                        {res.matchCount > 0 && (
+                          <span className="text-[11px] font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
+                            {res.matchCount} {res.matchCount === 1 ? "match" : "matches"}
+                          </span>
+                        )}
+                      </div>
+
+                      {res.matches.length > 0 ? (
+                        <div className="space-y-2 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                          {res.matches.map((m, i) => (
+                            <div
+                              key={i}
+                              className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/50 text-xs space-y-1"
+                            >
+                              <div className="flex items-center gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                <span className="uppercase font-medium text-indigo-600 dark:text-indigo-400">
+                                  {m.field.replace("_", " ")}
+                                </span>
+                                {m.speaker && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span>{m.speaker}</span>
+                                  </>
+                                )}
+                                {m.timestamp && (
+                                  <>
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">{m.timestamp}</span>
+                                  </>
+                                )}
+                              </div>
+                              <p className="text-zinc-700 dark:text-zinc-300 leading-relaxed">
+                                {m.excerpt}
+                              </p>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <p className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2">
+                          {res.meeting.summary}
+                        </p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* 6. ACTION ITEMS VIEW */}
           {currentView === "tasks" && (
             <div className="space-y-4">
               <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-4">
@@ -3179,7 +3625,7 @@ ${
                     Action Items
                   </h1>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Track follow-ups and owner deadlines across all recorded meetings.
+                    Track follow-ups, task owners, and deadlines extracted from your meetings.
                   </p>
                 </div>
 
@@ -3246,6 +3692,14 @@ ${
                             <span className="font-mono tabular-nums">{act.deadline}</span>
                             <span aria-hidden="true">·</span>
                             <span className="truncate">{act.meetingTitle}</span>
+                            {act.uncertain && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  Needs confirmation
+                                </span>
+                              </>
+                            )}
                           </div>
                         </div>
                       </label>
@@ -3269,118 +3723,414 @@ ${
             </div>
           )}
 
-          {/* 6. CONTACTS DIRECTORY VIEW */}
-          {currentView === "contacts" && (
+          {/* 7. SHARED NOTES MANAGEMENT VIEW */}
+          {currentView === "shared" && (
             <div className="space-y-4">
               <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-4">
                 <div>
                   <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
-                    Contacts
+                    Shared Notes
                   </h1>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                    Team members saved here help organize meeting participants and action item assignees.
+                    Manage active read-only share links. Revoking a link immediately blocks external access.
                   </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => openStartMeetingPopup()}
-                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5"
-                >
-                  <VideoIcon className="w-3.5 h-3.5" />
-                  <span>Start New Meeting</span>
-                </button>
               </div>
 
-              <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
-                <form
-                  onSubmit={handleAddContact}
-                  className="lg:col-span-4 p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-3"
-                >
-                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                    Add Contact
-                  </h2>
-                  <div className="space-y-1">
-                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Name
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="e.g., Samira Kapoor"
-                      value={newContactName}
-                      onChange={(e) => setNewContactName(e.target.value)}
-                      className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
+              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
+                {sharedMeetings.length === 0 ? (
+                  <div className="p-12 text-center space-y-2">
+                    <Share2 className="w-7 h-7 text-zinc-400 mx-auto" />
+                    <p className="text-sm font-medium text-zinc-700 dark:text-zinc-300">
+                      No active shared links
+                    </p>
+                    <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                      Open any saved meeting note and click &ldquo;Share Read-Only&rdquo; to generate a shareable link.
+                    </p>
                   </div>
-                  <div className="space-y-1">
-                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Role
-                    </label>
-                    <input
-                      type="text"
-                      placeholder="e.g., Design Lead"
-                      value={newContactRole}
-                      onChange={(e) => setNewContactRole(e.target.value)}
-                      className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <div className="space-y-1">
-                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                      Email
-                    </label>
-                    <input
-                      type="email"
-                      placeholder="e.g., samira@company.com"
-                      value={newContactEmail}
-                      onChange={(e) => setNewContactEmail(e.target.value)}
-                      className="w-full px-3 py-2 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                    />
-                  </div>
-                  <button
-                    type="submit"
-                    className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium"
-                  >
-                    Save Contact
-                  </button>
-                </form>
-
-                <div className="lg:col-span-8 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
-                  {contacts.map((person) => (
-                    <div
-                      key={person.id}
-                      className="px-5 py-4 flex items-center justify-between gap-4"
-                    >
-                      <div className="space-y-1 min-w-0">
-                        <div className="flex items-center gap-2">
-                          <SpeakerPill speaker={person.name} editable={false} />
-                          <span className="text-xs text-zinc-500 dark:text-zinc-400">
-                            {person.role}
-                          </span>
+                ) : (
+                  sharedMeetings.map((m) => {
+                    const url = `${window.location.origin}/shared/${m.shareToken}`;
+                    return (
+                      <div
+                        key={m.id}
+                        className="p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setSelectedMeeting(m);
+                              setCurrentView("review");
+                            }}
+                            className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 hover:text-indigo-600 dark:hover:text-indigo-400 text-left"
+                          >
+                            {m.title}
+                          </button>
+                          <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400 truncate">
+                            {url}
+                          </p>
                         </div>
-                        <p className="text-xs text-zinc-500 dark:text-zinc-400 font-mono">
-                          {person.email}
-                        </p>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => navigator.clipboard.writeText(url)}
+                            className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+                          >
+                            <Copy className="w-3.5 h-3.5" />
+                            <span>Copy Link</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (m.shareToken) {
+                                window.history.pushState({}, "", `/shared/${m.shareToken}`);
+                                setSharedRouteToken(m.shareToken);
+                              }
+                            }}
+                            className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5"
+                          >
+                            <ExternalLink className="w-3.5 h-3.5" />
+                            <span>Preview</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRevokeShare(m.id)}
+                            disabled={shareBusy}
+                            className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-medium"
+                          >
+                            Revoke Link
+                          </button>
+                        </div>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => openStartMeetingPopup(`1:1 with ${person.name}`)}
-                          className="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200"
-                        >
-                          Meet Now
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteContact(person.id)}
-                          className="p-1.5 text-zinc-400 hover:text-rose-500 transition-colors"
-                          title="Remove contact"
-                        >
-                          <Trash2 className="w-4 h-4" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                    );
+                  })
+                )}
               </div>
+            </div>
+          )}
+
+          {/* 8. DEDICATED SETTINGS & PRIVACY VIEW */}
+          {currentView === "settings" && (
+            <div className="space-y-4 max-w-4xl">
+              <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114]">
+                <h1 className="text-lg font-semibold text-zinc-900 dark:text-zinc-100">
+                  Settings &amp; Privacy
+                </h1>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
+                  Configure microphone hardware, recording defaults, data exports, permanent deletion, and account security.
+                </p>
+              </div>
+
+              {settingsError && (
+                <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-300 rounded-lg text-xs flex items-center gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0" />
+                  <span>{settingsError}</span>
+                </div>
+              )}
+              {settingsSuccess && (
+                <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-300 rounded-lg text-xs flex items-center gap-2">
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                  <span>{settingsSuccess}</span>
+                </div>
+              )}
+
+              {/* Section 1: Microphone Settings & Live Input Test */}
+              <section className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
+                <div className="flex items-center justify-between gap-4 border-b border-zinc-100 dark:border-zinc-800 pb-3">
+                  <div className="flex items-center gap-2">
+                    <Mic className="w-4 h-4 text-indigo-500" />
+                    <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Microphone Settings
+                    </h2>
+                  </div>
+                  <span className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                    Permission: {settingsMicPerm}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-3 items-end">
+                  <div className="space-y-1.5">
+                    <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                      Preferred Input Device
+                    </label>
+                    <select
+                      value={defaultMicDeviceId}
+                      onChange={(e) => setDefaultMicDeviceId(e.target.value)}
+                      className="w-full h-9 px-3 text-xs rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                    >
+                      <option value="">System Default Microphone</option>
+                      {settingsMicDevices.map((dev) => (
+                        <option key={dev.deviceId} value={dev.deviceId}>
+                          {dev.label}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const res = await requestMicAccessForDeviceList();
+                        setSettingsMicPerm(res.permission);
+                        setSettingsMicDevices(res.devices);
+                        if (res.error) setMicTestError(res.error);
+                      }}
+                      className="h-9 px-3 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                    >
+                      Refresh Devices
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleSettingsMicTest}
+                      className={`h-9 px-3.5 rounded-lg text-xs font-medium flex items-center gap-1.5 ${
+                        micTestActive
+                          ? "bg-rose-600 text-white"
+                          : "bg-indigo-600 hover:bg-indigo-500 text-white"
+                      }`}
+                    >
+                      <Volume2 className="w-3.5 h-3.5" />
+                      <span>{micTestActive ? "Stop Mic Test" : "Test Microphone"}</span>
+                    </button>
+                  </div>
+                </div>
+
+                <AudioWaveformBar
+                  source="microphone"
+                  isRecording={micTestActive}
+                  isMuted={false}
+                  isPaused={false}
+                  hasActiveAudio={micTestActive}
+                  spectrumBins={micTestBins}
+                  liveRmsLevel={micTestRms}
+                />
+
+                {micTestError && (
+                  <p className="text-xs text-rose-600 dark:text-rose-400">{micTestError}</p>
+                )}
+              </section>
+
+              {/* Section 2: Recording Preferences */}
+              <section className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-3">
+                <div className="flex items-center gap-2 border-b border-zinc-100 dark:border-zinc-800 pb-3">
+                  <Sliders className="w-4 h-4 text-indigo-500" />
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Recording Preferences
+                  </h2>
+                </div>
+
+                <div className="divide-y divide-zinc-100 dark:divide-zinc-800 text-xs">
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100">Appearance</p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Switch light and dark workspace themes
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDarkMode(!darkMode)}
+                      className="w-32 h-8 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 font-medium flex items-center justify-center gap-1.5"
+                    >
+                      {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+                      <span>{darkMode ? "Dark Mode" : "Light Mode"}</span>
+                    </button>
+                  </div>
+
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Auto-Summarize After Stopping
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Automatically extract summary, decisions, and action items when meeting ends
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setAutoSummarize(!autoSummarize)}
+                      className={`w-32 h-8 rounded-md border text-xs font-medium ${
+                        autoSummarize
+                          ? "border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
+                          : "border-zinc-200 dark:border-zinc-800 text-zinc-500"
+                      }`}
+                    >
+                      {autoSummarize ? "Enabled" : "Disabled"}
+                    </button>
+                  </div>
+
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Default Capture Method
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Highlighted default source inside Start New Meeting
+                      </p>
+                    </div>
+                    <select
+                      value={defaultCaptureSource}
+                      onChange={(e) =>
+                        setDefaultCaptureSource(e.target.value as CaptureSource)
+                      }
+                      className="w-32 h-8 px-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-xs"
+                    >
+                      <option value="microphone">Microphone</option>
+                      <option value="tab">Browser Tab</option>
+                    </select>
+                  </div>
+                </div>
+              </section>
+
+              {/* Section 3: Data & Privacy Controls */}
+              <section className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
+                <div className="flex items-center gap-2 border-b border-zinc-100 dark:border-zinc-800 pb-3">
+                  <Shield className="w-4 h-4 text-indigo-500" />
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Data &amp; Privacy Controls
+                  </h2>
+                </div>
+
+                <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                  Audio capture requires explicit participant consent and browser permission on every session. Meetings remain private to your account unless you explicitly enable a read-only share link.
+                </p>
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleExportAllJson}
+                    disabled={meetings.length === 0}
+                    className="px-3.5 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>
+                      {exportStatus === "json"
+                        ? "Archive Downloaded"
+                        : `Export All Data (JSON · ${meetings.length})`}
+                    </span>
+                  </button>
+
+                  {confirmDeleteAll ? (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleDeleteAllMeetings}
+                        disabled={deletingAllBusy}
+                        className="px-3.5 py-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-medium"
+                      >
+                        {deletingAllBusy
+                          ? "Deleting..."
+                          : "Confirm Permanent Delete All"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteAll(false)}
+                        className="px-3 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs text-zinc-500"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setConfirmDeleteAll(true)}
+                      disabled={meetings.length === 0}
+                      className="px-3.5 py-2 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      <span>Delete All Meetings &amp; Share Links</span>
+                    </button>
+                  )}
+                </div>
+              </section>
+
+              {/* Section 4: Account Settings */}
+              <section className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
+                <div className="flex items-center justify-between gap-4 border-b border-zinc-100 dark:border-zinc-800 pb-3">
+                  <div className="flex items-center gap-2">
+                    <User className="w-4 h-4 text-indigo-500" />
+                    <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                      Account Settings
+                    </h2>
+                  </div>
+                  <span className="text-[11px] font-mono tabular-nums text-zinc-500">
+                    Joined {currentUser.createdAt}
+                  </span>
+                </div>
+
+                <form onSubmit={handleUpdateAccount} className="space-y-3">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Display Name
+                      </label>
+                      <input
+                        type="text"
+                        value={updateUsername}
+                        onChange={(e) => setUpdateUsername(e.target.value)}
+                        className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Email Address
+                      </label>
+                      <input
+                        type="email"
+                        readOnly
+                        value={currentUser.email}
+                        className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-100 dark:bg-zinc-900/60 text-zinc-500 cursor-not-allowed"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        Current Password
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="Required for password change"
+                        value={currentPasswordInput}
+                        onChange={(e) => setCurrentPasswordInput(e.target.value)}
+                        className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
+                        New Password
+                      </label>
+                      <input
+                        type="password"
+                        placeholder="Optional (min 6 chars)"
+                        value={newPasswordInput}
+                        onChange={(e) => setNewPasswordInput(e.target.value)}
+                        className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-3 pt-2">
+                    <button
+                      type="button"
+                      onClick={handleLogout}
+                      className="h-9 px-3.5 rounded-lg text-xs font-medium border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1.5"
+                    >
+                      <LogOut className="w-3.5 h-3.5" />
+                      <span>Sign Out</span>
+                    </button>
+                    <button
+                      type="submit"
+                      className="h-9 px-5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium"
+                    >
+                      Save Account Changes
+                    </button>
+                  </div>
+                </form>
+              </section>
             </div>
           )}
         </main>
@@ -3389,47 +4139,24 @@ ${
         <footer className="border-t border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] px-4 sm:px-6 py-5 mt-8 no-print">
           <div className="max-w-[1280px] mx-auto flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-zinc-500 dark:text-zinc-400">
             <div className="flex items-center gap-2.5">
-              <span className="font-semibold text-zinc-900 dark:text-zinc-100">Vinxa Live</span>
+              <span className="font-semibold text-zinc-900 dark:text-zinc-100">
+                Vinxa Live
+              </span>
               <span aria-hidden="true">·</span>
               <span>Signed in as {currentUser.username}</span>
             </div>
 
             <div className="flex flex-wrap items-center gap-4">
-              <button
-                type="button"
-                onClick={() => setCurrentView("dashboard")}
-                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              >
-                Dashboard
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentView("history")}
-                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              >
-                Meetings
-              </button>
-              <button
-                type="button"
-                onClick={() => setCurrentView("tasks")}
-                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              >
-                Action Items
-              </button>
-              <button
-                type="button"
-                onClick={() => openSettings("preferences")}
-                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              >
-                Preferences
-              </button>
-              <button
-                type="button"
-                onClick={() => openSettings("user")}
-                className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
-              >
-                Account
-              </button>
+              {navItems.map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setCurrentView(item.id)}
+                  className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
           </div>
         </footer>
@@ -3451,35 +4178,12 @@ ${
         onStartMeeting={openStartMeetingPopup}
       />
 
-      {/* FLOATING MOVABLE AI ASSISTANT */}
-      <FloatingAssistant
-        context={{
-          activeView: currentView,
-          meetingTitle:
-            currentView === "live"
-              ? meetingTitle
-              : selectedMeeting?.title,
-          participants:
-            currentView === "live"
-              ? speakers
-              : selectedMeeting?.participants,
-          summary:
-            currentView === "live"
-              ? liveIntelligence.keyPoints.join(" · ")
-              : selectedMeeting?.summary,
-          actionItems: selectedMeeting?.actionItems,
-          transcript:
-            currentView === "live"
-              ? transcript
-              : selectedMeeting?.transcript
-        }}
-      />
-
-      {/* START NEW MEETING MODAL (Browser Tab Audio vs Microphone) */}
+      {/* START NEW MEETING MODAL */}
       <StartMeetingModal
         isOpen={showStartModal}
         initialTitle={launchTitle}
         defaultSource={defaultCaptureSource}
+        defaultMicDeviceId={defaultMicDeviceId}
         busySource={launchBusySource}
         errorMessage={launchError}
         onClose={() => {
@@ -3490,319 +4194,15 @@ ${
         onStartMicCapture={handleStartMicCapture}
       />
 
-      {/* WEBSITE & ACCOUNT SETTINGS MODAL (Aligned Column-Wise Options -> Single Open Box) */}
-      {showSettingsModal && currentUser && (
-        <div className="fixed inset-0 bg-zinc-950/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <div className="rounded-xl max-w-lg w-full border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] overflow-hidden flex flex-col max-h-[88vh] shadow-2xl">
-            <div className="px-5 py-4 border-b border-zinc-200 dark:border-zinc-800 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <Settings className="w-4 h-4 text-indigo-500 shrink-0" />
-                <h3 className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
-                  Workspace Settings
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowSettingsModal(false)}
-                className="p-1 rounded-md text-zinc-400 hover:text-zinc-600 dark:hover:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
-                aria-label="Close settings"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            {/* Column-Wise Settings Options */}
-            <div className="p-5 overflow-y-auto flex flex-col gap-2.5">
-              {/* Option 1: User Info */}
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50/50 dark:bg-zinc-900/40">
-                <button
-                  type="button"
-                  onClick={() => setSettingsTab((prev) => (prev === "user" ? null : "user"))}
-                  className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition-colors"
-                  aria-expanded={settingsTab === "user"}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <span className="w-9 h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 flex items-center justify-center text-indigo-500 shrink-0">
-                      <User className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                        User Info
-                      </p>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                        Profile details, display name, password & sign out
-                      </p>
-                    </div>
-                  </div>
-                  {settingsTab === "user" ? (
-                    <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
-                  )}
-                </button>
-
-                {settingsTab === "user" && (
-                  <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] space-y-4">
-                    <div className="px-3.5 py-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 grid grid-cols-[1fr_auto] items-center gap-3">
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-                          {currentUser.username}
-                        </p>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                          {currentUser.email}
-                        </p>
-                      </div>
-                      <span className="text-[11px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
-                        Joined {currentUser.createdAt}
-                      </span>
-                    </div>
-
-                    {settingsError && (
-                      <div className="p-3 bg-rose-500/10 border border-rose-500/20 text-rose-600 dark:text-rose-300 rounded-lg text-xs flex items-center gap-2">
-                        <AlertCircle className="w-4 h-4 shrink-0" />
-                        <span>{settingsError}</span>
-                      </div>
-                    )}
-                    {settingsSuccess && (
-                      <div className="p-3 bg-emerald-500/10 border border-emerald-500/20 text-emerald-600 dark:text-emerald-300 rounded-lg text-xs flex items-center gap-2">
-                        <CheckCircle2 className="w-4 h-4 shrink-0" />
-                        <span>{settingsSuccess}</span>
-                      </div>
-                    )}
-
-                    <form onSubmit={handleUpdateAccount} className="space-y-3">
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div className="space-y-1">
-                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            Display Name
-                          </label>
-                          <input
-                            type="text"
-                            value={updateUsername}
-                            onChange={(e) => setUpdateUsername(e.target.value)}
-                            className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                          />
-                        </div>
-
-                        <div className="space-y-1">
-                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            Email Address
-                          </label>
-                          <input
-                            type="email"
-                            readOnly
-                            value={currentUser.email}
-                            className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-100 dark:bg-zinc-900/60 text-zinc-500 cursor-not-allowed"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                        <div className="space-y-1">
-                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            Current Password
-                          </label>
-                          <input
-                            type="password"
-                            placeholder="Required for changes"
-                            value={currentPasswordInput}
-                            onChange={(e) => setCurrentPasswordInput(e.target.value)}
-                            className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                          />
-                        </div>
-
-                        <div className="space-y-1">
-                          <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                            New Password
-                          </label>
-                          <input
-                            type="password"
-                            placeholder="Optional (min 6 chars)"
-                            value={newPasswordInput}
-                            onChange={(e) => setNewPasswordInput(e.target.value)}
-                            className="w-full h-9 text-xs px-3 border border-zinc-200 dark:border-zinc-800 rounded-lg bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="flex items-center justify-between gap-3 pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                        <button
-                          type="button"
-                          onClick={handleLogout}
-                          className="h-9 px-3.5 rounded-lg text-xs font-medium border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 flex items-center gap-1.5 whitespace-nowrap shrink-0"
-                        >
-                          <LogOut className="w-3.5 h-3.5" />
-                          <span>Sign Out</span>
-                        </button>
-                        <button
-                          type="submit"
-                          className="h-9 px-5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium whitespace-nowrap shrink-0"
-                        >
-                          Save Changes
-                        </button>
-                      </div>
-                    </form>
-                  </div>
-                )}
-              </div>
-
-              {/* Option 2: Preferences */}
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50/50 dark:bg-zinc-900/40">
-                <button
-                  type="button"
-                  onClick={() => setSettingsTab((prev) => (prev === "preferences" ? null : "preferences"))}
-                  className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition-colors"
-                  aria-expanded={settingsTab === "preferences"}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <span className="w-9 h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 flex items-center justify-center text-indigo-500 shrink-0">
-                      <Sliders className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                        Workspace Preferences
-                      </p>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                        Appearance theme, auto-summary & default audio source
-                      </p>
-                    </div>
-                  </div>
-                  {settingsTab === "preferences" ? (
-                    <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
-                  )}
-                </button>
-
-                {settingsTab === "preferences" && (
-                  <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114]">
-                    <div className="rounded-lg border border-zinc-200 dark:border-zinc-800 divide-y divide-zinc-200 dark:divide-zinc-800 text-xs">
-                      <div className="px-3.5 py-3 grid grid-cols-[1fr_auto] items-center gap-4">
-                        <div className="min-w-0">
-                          <p className="font-medium text-zinc-900 dark:text-zinc-100">Appearance</p>
-                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                            Switch light and dark themes
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setDarkMode(!darkMode)}
-                          className="w-28 h-8 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-800 dark:text-zinc-200 font-medium flex items-center justify-center gap-1.5 shrink-0"
-                        >
-                          {darkMode ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
-                          <span>{darkMode ? "Dark" : "Light"}</span>
-                        </button>
-                      </div>
-
-                      <div className="px-3.5 py-3 grid grid-cols-[1fr_auto] items-center gap-4">
-                        <div className="min-w-0">
-                          <p className="font-medium text-zinc-900 dark:text-zinc-100">
-                            Auto-Summary
-                          </p>
-                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                            Summarize notes when meeting ends
-                          </p>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => setAutoSummarize(!autoSummarize)}
-                          className={`w-28 h-8 rounded-md border text-xs font-medium flex items-center justify-center shrink-0 ${
-                            autoSummarize
-                              ? "border-indigo-500 bg-indigo-500/15 text-indigo-700 dark:text-indigo-300"
-                              : "border-zinc-200 dark:border-zinc-800 text-zinc-500"
-                          }`}
-                        >
-                          {autoSummarize ? "Enabled" : "Disabled"}
-                        </button>
-                      </div>
-
-                      <div className="px-3.5 py-3 grid grid-cols-[1fr_auto] items-center gap-4">
-                        <div className="min-w-0">
-                          <p className="font-medium text-zinc-900 dark:text-zinc-100">
-                            Default Audio
-                          </p>
-                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                            Capture source for new meetings
-                          </p>
-                        </div>
-                        <select
-                          value={defaultCaptureSource}
-                          onChange={(e) => setDefaultCaptureSource(e.target.value as "microphone" | "tab")}
-                          className="w-28 h-8 px-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-xs shrink-0"
-                        >
-                          <option value="microphone">Microphone</option>
-                          <option value="tab">Browser Tab</option>
-                        </select>
-                      </div>
-                    </div>
-                  </div>
-                )}
-              </div>
-
-              {/* Option 4: Terms & Support */}
-              <div className="rounded-xl border border-zinc-200 dark:border-zinc-800 overflow-hidden bg-zinc-50/50 dark:bg-zinc-900/40">
-                <button
-                  type="button"
-                  onClick={() => setSettingsTab((prev) => (prev === "terms" ? null : "terms"))}
-                  className="w-full px-4 py-3 flex items-center justify-between gap-3 text-left hover:bg-zinc-100/70 dark:hover:bg-zinc-800/50 transition-colors"
-                  aria-expanded={settingsTab === "terms"}
-                >
-                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                    <span className="w-9 h-9 rounded-lg border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 flex items-center justify-center text-indigo-500 shrink-0">
-                      <FileCheck className="w-4 h-4" />
-                    </span>
-                    <div className="min-w-0 flex-1">
-                      <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 leading-tight">
-                        Terms & Support
-                      </p>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate mt-0.5">
-                        Participant recording consent & website help contact
-                      </p>
-                    </div>
-                  </div>
-                  {settingsTab === "terms" ? (
-                    <ChevronDown className="w-4 h-4 text-zinc-400 shrink-0" />
-                  ) : (
-                    <ChevronRight className="w-4 h-4 text-zinc-400 shrink-0" />
-                  )}
-                </button>
-
-                {settingsTab === "terms" && (
-                  <div className="p-4 border-t border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] space-y-3 text-xs text-zinc-600 dark:text-zinc-300 leading-relaxed">
-                    <div className="space-y-1">
-                      <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        Terms of Service
-                      </p>
-                      <p>
-                        By using Vinxa Live, you confirm that you have consent from all meeting participants before recording, capturing, or transcribing sessions.
-                      </p>
-                    </div>
-                    <div className="space-y-1 pt-2 border-t border-zinc-200 dark:border-zinc-800">
-                      <p className="font-semibold text-zinc-900 dark:text-zinc-100">
-                        Support & Contact
-                      </p>
-                      <p>
-                        Need help with your workspace, account recovery, or meeting exports? Reach our team at support@vinxalive.app.
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-
-
-      {/* SHAREABLE READ-ONLY LINK MODAL */}
+      {/* REAL CRYPTOGRAPHIC SHARE READ-ONLY LINK MODAL */}
       {showShareModal && selectedMeeting && (
         <div className="fixed inset-0 bg-zinc-950/60 backdrop-blur-xs flex items-center justify-center z-50 p-4">
-          <div className="rounded-xl max-w-md w-full p-6 border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] space-y-4">
+          <div className="rounded-xl max-w-md w-full p-6 border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114] space-y-4 shadow-2xl">
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <Share2 className="w-4 h-4 text-indigo-500" />
                 <h3 className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
-                  Share Read-Only Link
+                  Share Read-Only Meeting Notes
                 </h3>
               </div>
               <button
@@ -3813,28 +4213,97 @@ ${
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              Anyone with this link can view the summary, decisions, and transcript.
-            </p>
-            <div className="flex items-center gap-2">
-              <input
-                type="text"
-                readOnly
-                value={`${window.location.origin}/meeting/${selectedMeeting.id}`}
-                className="w-full text-xs px-3 py-2 border border-zinc-200 dark:border-zinc-800 rounded-lg font-mono bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300"
-              />
-              <button
-                type="button"
-                onClick={() => {
-                  navigator.clipboard.writeText(`${window.location.origin}/meeting/${selectedMeeting.id}`);
-                  setShareLinkCopied(true);
-                }}
-                className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shrink-0"
-              >
-                {shareLinkCopied ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{shareLinkCopied ? "Copied" : "Copy"}</span>
-              </button>
-            </div>
+
+            {shareError && (
+              <div className="p-2.5 rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-300 text-xs">
+                {shareError}
+              </div>
+            )}
+
+            {selectedMeeting.shareEnabled && selectedMeeting.shareToken ? (
+              <>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  Read-only sharing is active. Anyone with this link can view the summary, decisions, action items, and transcript. You can revoke access at any time.
+                </p>
+                <div className="flex items-center gap-2">
+                  <input
+                    type="text"
+                    readOnly
+                    value={`${window.location.origin}/shared/${selectedMeeting.shareToken}`}
+                    className="w-full text-xs px-3 py-2 border border-zinc-200 dark:border-zinc-800 rounded-lg font-mono bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-300"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => {
+                      navigator.clipboard.writeText(
+                        `${window.location.origin}/shared/${selectedMeeting.shareToken}`
+                      );
+                      setShareLinkCopied(true);
+                    }}
+                    className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 shrink-0"
+                  >
+                    {shareLinkCopied ? (
+                      <Check className="w-3.5 h-3.5" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{shareLinkCopied ? "Copied" : "Copy"}</span>
+                  </button>
+                </div>
+                <div className="flex items-center justify-between pt-2 border-t border-zinc-100 dark:border-zinc-800">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (selectedMeeting.shareToken) {
+                        setShowShareModal(false);
+                        window.history.pushState(
+                          {},
+                          "",
+                          `/shared/${selectedMeeting.shareToken}`
+                        );
+                        setSharedRouteToken(selectedMeeting.shareToken);
+                      }
+                    }}
+                    className="text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+                  >
+                    <ExternalLink className="w-3.5 h-3.5" />
+                    <span>Open Shared Page</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleRevokeShare(selectedMeeting.id)}
+                    disabled={shareBusy}
+                    className="px-3 py-1.5 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 hover:bg-rose-500/10 text-xs font-medium"
+                  >
+                    {shareBusy ? "Revoking..." : "Revoke Share Link"}
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  This meeting is currently private to your account. Generate a unique cryptographic read-only link to share the notes safely.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => handleEnableShare(selectedMeeting)}
+                  disabled={shareBusy}
+                  className="w-full py-2.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-lg text-xs font-semibold flex items-center justify-center gap-2"
+                >
+                  {shareBusy ? (
+                    <>
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                      <span>Generating Link...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Share2 className="w-3.5 h-3.5" />
+                      <span>Create Read-Only Share Link</span>
+                    </>
+                  )}
+                </button>
+              </>
+            )}
           </div>
         </div>
       )}

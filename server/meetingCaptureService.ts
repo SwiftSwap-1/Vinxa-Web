@@ -28,6 +28,7 @@ interface CaptureSessionState {
 }
 
 const sessions = new Map<string, CaptureSessionState>();
+const STT_CHUNK_TIMEOUT_MS = 15000;
 
 function createEmptyIntelligence(): LiveIntelligence {
   return {
@@ -61,7 +62,11 @@ export function getServerGenAIClient(): GoogleGenAI {
   });
 }
 
-export function extractGeminiErrorMessage(err: any): { message: string; code: string; status: number } {
+export function extractGeminiErrorMessage(err: any): {
+  message: string;
+  code: string;
+  status: number;
+} {
   const raw = String(err?.message || "").trim();
   const status = Number(err?.status || err?.code || 500) || 500;
   let message = raw || "Audio processing failed.";
@@ -79,6 +84,8 @@ export function extractGeminiErrorMessage(err: any): { message: string; code: st
       ? "MISSING_API_KEY"
       : status === 401 || status === 403
       ? "AUTH_ERROR"
+      : err?.code === "STT_TIMEOUT"
+      ? "STT_TIMEOUT"
       : "GEMINI_ERROR";
   return { message, code, status };
 }
@@ -103,6 +110,7 @@ function isSilenceMarker(text: string): boolean {
     "[music]",
     "[noise]",
     "[background noise]",
+    "none",
   ].includes(norm);
 }
 
@@ -117,8 +125,57 @@ function parseJsonObject(raw: string): any {
   }
 }
 
-async function transcribeAudioChunk(
+function parseDiarizedLines(
+  rawText: string
+): Array<{ speaker: string; text: string }> {
+  const utterances: Array<{ speaker: string; text: string }> = [];
+  const trimmed = (rawText || "").trim();
+  if (!trimmed || isSilenceMarker(trimmed)) return utterances;
+
+  // Accept accidental JSON wrapper gracefully
+  if (trimmed.startsWith("{")) {
+    try {
+      const parsed = parseJsonObject(trimmed);
+      if (Array.isArray(parsed?.utterances)) {
+        for (const u of parsed.utterances) {
+          const t = String(u?.text || "").trim();
+          if (t && !isSilenceMarker(t)) {
+            utterances.push({
+              speaker: String(u?.speaker || "Speaker 1").trim() || "Speaker 1",
+              text: t,
+            });
+          }
+        }
+        return utterances;
+      }
+    } catch {
+      // fall through to line parser
+    }
+  }
+
+  const lines = trimmed
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+
+  for (const line of lines) {
+    const match = line.match(/^(Speaker\s+\d+|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/);
+    if (match) {
+      const spk = match[1].trim();
+      const txt = match[2].trim();
+      if (txt && !isSilenceMarker(txt)) {
+        utterances.push({ speaker: spk, text: txt });
+      }
+    } else if (!isSilenceMarker(line)) {
+      utterances.push({ speaker: "Speaker 1", text: line });
+    }
+  }
+  return utterances;
+}
+
+async function transcribeAudioChunkStreaming(
   session: CaptureSessionState,
+  ws: WebSocket,
   audioBase64: string,
   mimeType: string,
   timestamp: string,
@@ -136,63 +193,82 @@ async function transcribeAudioChunk(
 
   const prompt = `Transcribe ONLY clear spoken words from this audio segment verbatim.
 Rules:
-1. Do NOT invent, guess, or hallucinate speech. If the audio contains only silence, ambient noise, clicks, or unintelligible sound, return {"utterances":[]}.
-2. Identify speakers consistently. Existing speaker labels in this session: ${knownSpeakers}. Use the same label when it sounds like the same person, or introduce the next label ("Speaker 1", "Speaker 2", "Speaker 3", ...) when a distinct voice speaks.
-${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}
-Return strictly valid JSON:
-{"utterances":[{"speaker":"Speaker 1","text":"verbatim spoken words"}]}`;
+1. Do NOT invent, guess, or hallucinate speech. If the audio contains only silence, breathing, clicks, music, or unintelligible noise, output [SILENCE] and nothing else.
+2. Output plain lines only, one speaker turn per line using the exact format:
+Speaker 1: spoken words
+3. Known speaker labels in this session: ${knownSpeakers}. Reuse matching labels consistently or introduce the next label ("Speaker 1", "Speaker 2", "Speaker 3", ...) for a distinct voice.
+${recentLines ? `Recent conversation context:\n${recentLines}\n` : ""}`;
 
-  const response = await ai.models.generateContent({
-    model: "gemini-3.5-transcribe",
-    contents: {
-      parts: [
-        {
-          inlineData: {
-            mimeType: mimeType || "audio/wav",
-            data: audioBase64,
+  const runStream = async (): Promise<string> => {
+    const streamResult = await ai.models.generateContentStream({
+      model: "gemini-3.5-transcribe",
+      contents: {
+        parts: [
+          {
+            inlineData: {
+              mimeType: mimeType || "audio/wav",
+              data: audioBase64,
+            },
           },
-        },
-        { text: prompt },
-      ],
-    },
+          { text: prompt },
+        ],
+      },
+    });
+
+    let accumulated = "";
+    let lastInterimSent = "";
+    for await (const chunk of streamResult) {
+      if (session.stopped) break;
+      const piece = chunk.text || "";
+      if (!piece) continue;
+      accumulated += piece;
+
+      const parsedSoFar = parseDiarizedLines(accumulated);
+      if (parsedSoFar.length > 0) {
+        const latest = parsedSoFar[parsedSoFar.length - 1];
+        const resolvedSpeaker =
+          session.speakerAliases.get(latest.speaker) || latest.speaker;
+        const previewKey = `${resolvedSpeaker}:${latest.text}`;
+        if (previewKey !== lastInterimSent && latest.text.length >= 2) {
+          lastInterimSent = previewKey;
+          sendWs(ws, {
+            type: "transcript:interim",
+            seq,
+            speaker: resolvedSpeaker,
+            text: latest.text,
+            timestamp,
+          });
+        }
+      }
+    }
+    return accumulated.trim();
+  };
+
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      const err = new Error(
+        "Audio transcription timed out for a segment; continuing live capture."
+      ) as Error & { code?: string; status?: number };
+      err.code = "STT_TIMEOUT";
+      err.status = 504;
+      reject(err);
+    }, STT_CHUNK_TIMEOUT_MS);
   });
 
-  const rawText = (response.text || "").trim();
+  const rawText = await Promise.race([runStream(), timeoutPromise]);
   if (!rawText || isSilenceMarker(rawText)) {
     return [];
   }
 
-  let rawUtterances: Array<{ speaker?: string; text?: string }> = [];
-  try {
-    const parsed = parseJsonObject(rawText);
-    if (Array.isArray(parsed?.utterances)) {
-      rawUtterances = parsed.utterances;
-    } else if (typeof parsed?.text === "string" && parsed.text.trim()) {
-      rawUtterances = [{ speaker: parsed.speaker || "Speaker 1", text: parsed.text }];
-    }
-  } catch {
-    // Parse plain diarized lines like "Speaker 1: ..." or plain prose
-    const lines = rawText
-      .split(/\r?\n/)
-      .map((l) => l.trim())
-      .filter(Boolean);
-    for (const line of lines) {
-      const match = line.match(/^(Speaker\s+\d+|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/);
-      if (match) {
-        rawUtterances.push({ speaker: match[1].trim(), text: match[2].trim() });
-      } else if (!isSilenceMarker(line)) {
-        rawUtterances.push({ speaker: "Speaker 1", text: line });
-      }
-    }
-  }
-
+  const rawUtterances = parseDiarizedLines(rawText);
   const results: TranscriptItem[] = [];
+
   for (let i = 0; i < rawUtterances.length; i++) {
     const u = rawUtterances[i];
-    const cleanText = String(u?.text || "").trim();
+    const cleanText = u.text.trim();
     if (!cleanText || isSilenceMarker(cleanText)) continue;
 
-    const baseSpeaker = String(u?.speaker || "Speaker 1").trim() || "Speaker 1";
+    const baseSpeaker = u.speaker || "Speaker 1";
     const resolvedSpeaker = session.speakerAliases.get(baseSpeaker) || baseSpeaker;
 
     if (!session.speakers.includes(resolvedSpeaker)) {
@@ -205,13 +281,17 @@ Return strictly valid JSON:
       text: cleanText,
       timestamp,
       chunkSeq: seq,
+      isFinal: true,
+      highlighted: false,
     });
   }
 
   return results;
 }
 
-async function generateLiveIntelligence(session: CaptureSessionState): Promise<LiveIntelligence> {
+async function generateLiveIntelligence(
+  session: CaptureSessionState
+): Promise<LiveIntelligence> {
   const spokenLines = session.transcript.filter((t) => !t.isSystemNote);
   if (spokenLines.length === 0) {
     return session.intelligence;
@@ -306,7 +386,9 @@ export async function generateFinalMeetingReport(params: {
   transcript: TranscriptItem[];
   participants: string[];
 }): Promise<MeetingSummaryReport> {
-  const spoken = (params.transcript || []).filter((t) => !t.isSystemNote && t.text?.trim());
+  const spoken = (params.transcript || []).filter(
+    (t) => !t.isSystemNote && t.text?.trim()
+  );
   if (spoken.length === 0) {
     return {
       summary: "No spoken audio was captured during this meeting session.",
@@ -315,27 +397,36 @@ export async function generateFinalMeetingReport(params: {
       decisions: [],
       unresolvedQuestions: [],
       actionItems: [],
-      uncertainties: ["No spoken transcript was recorded, so decisions, owners, and deadlines could not be extracted."],
+      uncertainties: [
+        "No spoken transcript was recorded, so decisions, owners, and deadlines could not be extracted.",
+      ],
       sentiment: "Informational",
     };
   }
 
   const ai = getServerGenAIClient();
   const transcriptText = spoken
-    .map((item) => `[${item.timestamp}] ${item.speaker}: ${item.text}`)
+    .map(
+      (item) =>
+        `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""} ${
+          item.speaker
+        }: ${item.text}`
+    )
     .join("\n");
 
   const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
 
 Meeting Title: ${params.title || "Untitled Meeting"}
-Speakers: ${params.participants.length > 0 ? params.participants.join(", ") : "Unknown Speakers"}
+Speakers: ${
+    params.participants.length > 0 ? params.participants.join(", ") : "Unknown Speakers"
+  }
 
 Transcript:
 ${transcriptText}
 
 Strict Grounding Rules:
 1. Summary: Concise 2-5 sentence executive summary grounded strictly in what was actually said.
-2. Key Topics & Key Points: Only topics and discussion points directly evidenced in the transcript.
+2. Key Topics & Key Points: Only topics and discussion points directly evidenced in the transcript (prioritize [HIGHLIGHTED] moments when relevant).
 3. Key Decisions: ONLY include decisions clearly agreed upon or confirmed in the transcript. If none were explicitly decided, return an empty array [].
 4. Unresolved Questions: Open questions or unresolved points raised during the discussion.
 5. Action Items: Only tasks mentioned or committed to in the transcript.
@@ -498,6 +589,14 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         return;
       }
 
+      if (msg.type === "session:ping") {
+        sendWs(ws, {
+          type: "session:pong",
+          ts: msg.ts || Date.now(),
+        });
+        return;
+      }
+
       if (msg.type === "session:start") {
         const session = getOrCreateSession(msg.sessionId, msg.title, msg.source);
         session.title = msg.title || session.title;
@@ -526,7 +625,11 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
       if (msg.type === "session:sync") {
         const session = getOrCreateSession(msg.sessionId, msg.title, msg.source);
         session.title = msg.title || session.title;
-        if (session.transcript.length === 0 && Array.isArray(msg.transcript) && msg.transcript.length > 0) {
+        if (
+          session.transcript.length === 0 &&
+          Array.isArray(msg.transcript) &&
+          msg.transcript.length > 0
+        ) {
           session.transcript = msg.transcript;
           session.speakers = Array.from(new Set(msg.speakers || []));
           session.lastSeq = Math.max(session.lastSeq, msg.lastSeq || 0);
@@ -550,10 +653,19 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         return;
       }
 
+      if (msg.type === "utterance:highlight") {
+        const session = sessions.get(msg.sessionId);
+        if (!session) return;
+        session.transcript = session.transcript.map((item) =>
+          item.id === msg.itemId ? { ...item, highlighted: msg.highlighted } : item
+        );
+        return;
+      }
+
       if (msg.type === "manual:utterance") {
         const session = sessions.get(msg.sessionId);
         if (!session) return;
-        session.transcript.push(msg.utterance);
+        session.transcript.push({ ...msg.utterance, isFinal: true });
         if (
           !msg.utterance.isSystemNote &&
           !session.speakers.includes(msg.utterance.speaker)
@@ -611,44 +723,45 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           lastSeq: session.lastSeq,
         });
 
-        session.queue = session.queue
-          .then(async () => {
-            try {
-              const utterances = await transcribeAudioChunk(
-                session,
-                msg.audioBase64,
-                msg.mimeType,
-                msg.timestamp,
-                msg.seq
-              );
-              if (utterances.length > 0) {
-                session.transcript.push(...utterances);
-                session.utterancesSinceIntelligence += utterances.length;
-                sendWs(ws, {
-                  type: "transcript:append",
-                  seq: msg.seq,
-                  utterances,
-                  speakers: [...session.speakers],
-                });
-                maybeTriggerIntelligence(session, ws);
-              }
-            } catch (err) {
-              const info = extractGeminiErrorMessage(err);
+        session.queue = session.queue.then(async () => {
+          try {
+            const utterances = await transcribeAudioChunkStreaming(
+              session,
+              ws,
+              msg.audioBase64,
+              msg.mimeType,
+              msg.timestamp,
+              msg.seq
+            );
+            if (utterances.length > 0) {
+              session.transcript.push(...utterances);
+              session.utterancesSinceIntelligence += utterances.length;
               sendWs(ws, {
-                type: "error",
-                code: info.code,
-                message: info.message,
-                recoverable: info.code !== "MISSING_API_KEY" && info.code !== "AUTH_ERROR",
+                type: "transcript:append",
+                seq: msg.seq,
+                utterances,
+                speakers: [...session.speakers],
               });
-            } finally {
-              session.inFlightChunks = Math.max(0, session.inFlightChunks - 1);
-              sendWs(ws, {
-                type: "processing:state",
-                inFlightChunks: session.inFlightChunks,
-                lastSeq: session.lastSeq,
-              });
+              maybeTriggerIntelligence(session, ws);
             }
-          });
+          } catch (err) {
+            const info = extractGeminiErrorMessage(err);
+            sendWs(ws, {
+              type: "error",
+              code: info.code,
+              message: info.message,
+              recoverable:
+                info.code !== "MISSING_API_KEY" && info.code !== "AUTH_ERROR",
+            });
+          } finally {
+            session.inFlightChunks = Math.max(0, session.inFlightChunks - 1);
+            sendWs(ws, {
+              type: "processing:state",
+              inFlightChunks: session.inFlightChunks,
+              lastSeq: session.lastSeq,
+            });
+          }
+        });
         return;
       }
 
@@ -664,7 +777,6 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           return;
         }
         session.stopped = true;
-        // Wait for all remaining queued audio chunks to finish transcribing
         await session.queue;
 
         let report: MeetingSummaryReport;
@@ -718,7 +830,6 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           report,
         });
 
-        // Clean up finished session after short window
         setTimeout(() => {
           sessions.delete(session.sessionId);
         }, 60_000);

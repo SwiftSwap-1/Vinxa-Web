@@ -16,6 +16,7 @@ import {
   RefreshCw,
   Send,
   Square,
+  Star,
   Users,
   Wifi,
   WifiOff,
@@ -25,7 +26,9 @@ import { SpeakerPill } from "./SpeakerPill";
 import type { WsConnectionState } from "../services/meetingCaptureClient";
 import type {
   CaptureSource,
+  InterimTranscriptState,
   LiveIntelligence,
+  RecordingLifecycleState,
   TranscriptItem,
 } from "../types/meeting";
 
@@ -34,23 +37,25 @@ interface LiveMeetingStudioProps {
   onChangeTitle: (title: string) => void;
   captureSource: CaptureSource;
   sourceLabel: string;
-  activeStream: MediaStream | null;
+  hasActiveAudio: boolean;
+  spectrumBins: number[];
   liveRmsLevel: number;
-  isRecording: boolean;
-  isPaused: boolean;
+  recordingState: RecordingLifecycleState;
   isMuted: boolean;
-  isFinalizing: boolean;
   streamEndedReason: string;
   recordingSeconds: number;
   wsState: WsConnectionState;
+  wsReconnectAttempt: number;
   inFlightChunks: number;
   studioError: string;
   speakers: string[];
   transcript: TranscriptItem[];
+  interimTranscript: InterimTranscriptState | null;
   intelligence: LiveIntelligence;
   onTogglePause: () => void;
   onToggleMute: () => void;
   onReshareTab: () => void;
+  onRetryWs: () => void;
   onStopMeeting: () => void;
   onRenameSpeaker: (
     itemId: string,
@@ -58,6 +63,7 @@ interface LiveMeetingStudioProps {
     newName: string,
     scope: "all" | "single"
   ) => void;
+  onToggleHighlight: (itemId: string, highlighted: boolean) => void;
   onAddManualUtterance: (speaker: string, text: string) => void;
 }
 
@@ -78,53 +84,62 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onChangeTitle,
   captureSource,
   sourceLabel,
-  activeStream,
+  hasActiveAudio,
+  spectrumBins,
   liveRmsLevel,
-  isRecording,
-  isPaused,
+  recordingState,
   isMuted,
-  isFinalizing,
   streamEndedReason,
   recordingSeconds,
   wsState,
+  wsReconnectAttempt,
   inFlightChunks,
   studioError,
   speakers,
   transcript,
+  interimTranscript,
   intelligence,
   onTogglePause,
   onToggleMute,
   onReshareTab,
+  onRetryWs,
   onStopMeeting,
   onRenameSpeaker,
+  onToggleHighlight,
   onAddManualUtterance,
 }) => {
   const [manualText, setManualText] = useState("");
   const [manualSpeaker, setManualSpeaker] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
-  const [mobilePanel, setMobilePanel] = useState<"participants" | "transcript" | "intelligence">(
-    "transcript"
-  );
+  const [mobilePanel, setMobilePanel] = useState<
+    "participants" | "transcript" | "intelligence"
+  >("transcript");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const isPaused = recordingState === "paused";
+  const isFinalizing =
+    recordingState === "stopping" || recordingState === "processing";
+  const isActivelyRecording =
+    recordingState === "recording" ||
+    recordingState === "reconnecting" ||
+    recordingState === "connecting";
 
   const spokenTranscript = transcript.filter((t) => !t.isSystemNote);
   const lastSpokenItem = spokenTranscript[spokenTranscript.length - 1];
   const activeSpeakerName = lastSpokenItem?.speaker || "";
-  const isSoundActive = !isPaused && !isMuted && liveRmsLevel >= 0.008;
+  const isSoundActive = !isPaused && !isMuted && hasActiveAudio && liveRmsLevel >= 0.008;
 
-  // Keep selected manual speaker valid
   useEffect(() => {
     if (!manualSpeaker && speakers.length > 0) {
       setManualSpeaker(speakers[0]);
     }
   }, [speakers, manualSpeaker]);
 
-  // Smart auto-scroll
   useEffect(() => {
     if (!autoScroll || !scrollContainerRef.current) return;
     const el = scrollContainerRef.current;
     el.scrollTop = el.scrollHeight;
-  }, [transcript.length, inFlightChunks, autoScroll]);
+  }, [transcript.length, interimTranscript?.text, inFlightChunks, autoScroll]);
 
   const handleTranscriptScroll = () => {
     const el = scrollContainerRef.current;
@@ -152,42 +167,76 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
     return acc;
   }, {});
 
-  const statusBadge = isFinalizing
-    ? {
-        label: "Finalizing",
-        classes: "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
-        dot: "bg-indigo-500",
-      }
-    : streamEndedReason
-    ? {
-        label: "Source Stopped",
-        classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-        dot: "bg-amber-500",
-      }
-    : isPaused
-    ? {
-        label: "Paused",
-        classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
-        dot: "bg-amber-500",
-      }
-    : isRecording
-    ? {
-        label: "Recording",
-        classes: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400",
-        dot: "bg-rose-500",
-      }
-    : {
-        label: "Idle",
-        classes: "border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300",
-        dot: "bg-zinc-400",
-      };
+  const statusBadge = (() => {
+    switch (recordingState) {
+      case "requesting_permission":
+        return {
+          label: "Requesting Access",
+          classes: "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
+          dot: "bg-indigo-500",
+        };
+      case "connecting":
+        return {
+          label: "Connecting",
+          classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+          dot: "bg-amber-500",
+        };
+      case "reconnecting":
+        return {
+          label: `Reconnecting (${wsReconnectAttempt}/5)`,
+          classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+          dot: "bg-amber-500",
+        };
+      case "paused":
+        return {
+          label: "Paused",
+          classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+          dot: "bg-amber-500",
+        };
+      case "stopping":
+        return {
+          label: "Stopping",
+          classes: "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
+          dot: "bg-indigo-500",
+        };
+      case "processing":
+        return {
+          label: "Processing Notes",
+          classes: "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
+          dot: "bg-indigo-500",
+        };
+      case "completed":
+        return {
+          label: "Completed",
+          classes: "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300",
+          dot: "bg-emerald-500",
+        };
+      case "error":
+        return {
+          label: streamEndedReason ? "Source Ended" : "Stream Error",
+          classes: "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300",
+          dot: "bg-rose-500",
+        };
+      case "recording":
+        return {
+          label: "Recording",
+          classes: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400",
+          dot: "bg-rose-500",
+        };
+      default:
+        return {
+          label: "Idle",
+          classes: "border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300",
+          dot: "bg-zinc-400",
+        };
+    }
+  })();
 
   return (
     <div className="flex-1 flex flex-col gap-4">
       {/* Unified Studio Top Bar */}
       <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
         <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
-          {/* Status Indicator */}
           <span
             className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 ${statusBadge.classes}`}
           >
@@ -195,7 +244,6 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             <span>{statusBadge.label}</span>
           </span>
 
-          {/* Editable Meeting Title */}
           <input
             type="text"
             value={meetingTitle}
@@ -205,7 +253,6 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             className="flex-1 min-w-[180px] max-w-md px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
           />
 
-          {/* Recording Source Indicator */}
           <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap max-w-[230px]">
             {captureSource === "tab" ? (
               <Monitor className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
@@ -213,17 +260,20 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               <Mic className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
             )}
             <span className="truncate">
-              {captureSource === "tab" ? "Browser Tab Audio" : sourceLabel || "Microphone"}
+              {captureSource === "tab"
+                ? "Browser Tab Audio"
+                : sourceLabel || "Microphone"}
             </span>
           </div>
 
-          {/* WebSocket Link Indicator */}
           <span
             className={`inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap ${
               wsState === "connected"
                 ? "text-emerald-600 dark:text-emerald-400"
                 : wsState === "reconnecting" || wsState === "connecting"
                 ? "text-amber-600 dark:text-amber-400"
+                : wsState === "failed"
+                ? "text-rose-600 dark:text-rose-400"
                 : "text-zinc-500 dark:text-zinc-400"
             }`}
           >
@@ -236,15 +286,17 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               {wsState === "connected"
                 ? "Stream Connected"
                 : wsState === "reconnecting"
-                ? "Reconnecting..."
+                ? `Reconnecting (${wsReconnectAttempt}/5)`
                 : wsState === "connecting"
                 ? "Connecting..."
+                : wsState === "failed"
+                ? "Stream Disconnected"
                 : "Offline"}
             </span>
           </span>
         </div>
 
-        {/* Right Controls: Timer, Pause/Resume, Mute/Reshare, Stop Meeting */}
+        {/* Right Controls */}
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           <div className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-mono tabular-nums font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
             <Clock className="w-3.5 h-3.5 text-zinc-400" />
@@ -274,7 +326,11 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                       : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                   }`}
                 >
-                  {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  {isMuted ? (
+                    <MicOff className="w-3.5 h-3.5" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5" />
+                  )}
                   <span>{isMuted ? "Unmute" : "Mute"}</span>
                 </button>
               )}
@@ -289,7 +345,11 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                     : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
                 }`}
               >
-                {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                {isPaused ? (
+                  <Play className="w-3.5 h-3.5" />
+                ) : (
+                  <Pause className="w-3.5 h-3.5" />
+                )}
                 <span>{isPaused ? "Resume" : "Pause"}</span>
               </button>
             </>
@@ -304,7 +364,9 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             {isFinalizing ? (
               <>
                 <RefreshCw className="w-3.5 h-3.5 animate-spin" />
-                <span>Finalizing...</span>
+                <span>
+                  {recordingState === "stopping" ? "Stopping..." : "Processing Notes..."}
+                </span>
               </>
             ) : (
               <>
@@ -316,7 +378,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         </div>
       </div>
 
-      {/* Stream Ended / Error Alerts */}
+      {/* Explicit Recovery Banners */}
       {streamEndedReason && (
         <div
           role="alert"
@@ -325,9 +387,10 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
           <div className="flex items-center gap-2">
             <AlertCircle className="w-4 h-4 shrink-0" />
             <span>
-              {streamEndedReason} Your captured transcript is safe. You can{" "}
-              {captureSource === "tab" ? "re-share the browser tab" : "review below"} or click{" "}
-              <strong>Stop Meeting</strong> to generate your final report.
+              {streamEndedReason} Your captured transcript is safe.{" "}
+              {captureSource === "tab"
+                ? "Re-share the meeting tab to continue or stop to finalize notes."
+                : "Click Stop Meeting to finalize and save your notes."}
             </span>
           </div>
           {captureSource === "tab" && (
@@ -342,13 +405,28 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         </div>
       )}
 
-      {studioError && (
+      {(studioError || wsState === "failed") && (
         <div
           role="alert"
-          className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2.5"
+          className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex flex-wrap items-center justify-between gap-3"
         >
-          <AlertCircle className="w-4 h-4 shrink-0" />
-          <span>{studioError}</span>
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {studioError ||
+                "Live transcription stream disconnected. Reconnect to resume real-time transcription or stop to save your captured notes."}
+            </span>
+          </div>
+          {wsState === "failed" && !isFinalizing && (
+            <button
+              type="button"
+              onClick={onRetryWs}
+              className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Reconnect Stream</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -412,10 +490,11 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
           <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2">
             <AudioWaveformBar
               source={captureSource}
-              isRecording={isRecording}
+              isRecording={isActivelyRecording}
               isMuted={isMuted}
               isPaused={isPaused}
-              activeStream={activeStream}
+              hasActiveAudio={hasActiveAudio}
+              spectrumBins={spectrumBins}
               liveRmsLevel={liveRmsLevel}
             />
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
@@ -483,7 +562,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               {inFlightChunks > 0 && (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">
                   <RefreshCw className="w-3 h-3 animate-spin" />
-                  <span>Processing audio...</span>
+                  <span>Transcribing...</span>
                 </span>
               )}
               <span className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
@@ -497,7 +576,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             onScroll={handleTranscriptScroll}
             className="flex-1 p-4 overflow-y-auto space-y-3 relative max-h-[540px]"
           >
-            {transcript.length === 0 ? (
+            {transcript.length === 0 && !interimTranscript ? (
               <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6 space-y-2">
                 {captureSource === "tab" ? (
                   <Monitor className="w-7 h-7 text-indigo-500" />
@@ -510,42 +589,90 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                     : "Listening through microphone"}
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-xs leading-relaxed">
-                  Audio is segmented in real time and transcribed only when speech is detected. Silence is skipped automatically.
+                  Speech segments stream in under 2 seconds when voice activity is detected. Silence is skipped automatically.
                 </p>
               </div>
             ) : (
-              transcript.map((item) => (
-                <div
-                  key={item.id}
-                  className={`rounded-lg p-3 border ${
-                    item.isSystemNote
-                      ? "border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-zinc-900/40 text-zinc-500 dark:text-zinc-400"
-                      : "border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/40 dark:bg-zinc-900/60"
-                  } space-y-1.5`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <SpeakerPill
-                      speaker={item.speaker}
-                      editable={!item.isSystemNote && !isFinalizing}
-                      onRename={(oldName, newName, scope) =>
-                        onRenameSpeaker(item.id, oldName, newName, scope)
-                      }
-                    />
-                    <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-                      {item.timestamp}
-                    </span>
+              <>
+                {transcript.map((item) => (
+                  <div
+                    key={item.id}
+                    className={`rounded-lg p-3 border ${
+                      item.isSystemNote
+                        ? "border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-zinc-900/40 text-zinc-500 dark:text-zinc-400"
+                        : item.highlighted
+                        ? "border-amber-500/40 bg-amber-500/[0.06]"
+                        : "border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/40 dark:bg-zinc-900/60"
+                    } space-y-1.5`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <SpeakerPill
+                        speaker={item.speaker}
+                        editable={!item.isSystemNote && !isFinalizing}
+                        onRename={(oldName, newName, scope) =>
+                          onRenameSpeaker(item.id, oldName, newName, scope)
+                        }
+                      />
+                      <div className="flex items-center gap-2 shrink-0">
+                        {!item.isSystemNote && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleHighlight(item.id, !Boolean(item.highlighted))
+                            }
+                            disabled={isFinalizing}
+                            title={
+                              item.highlighted
+                                ? "Remove highlight"
+                                : "Highlight important moment"
+                            }
+                            className={`p-0.5 rounded transition-colors ${
+                              item.highlighted
+                                ? "text-amber-500"
+                                : "text-zinc-400 hover:text-amber-500"
+                            }`}
+                          >
+                            <Star
+                              className={`w-3.5 h-3.5 ${
+                                item.highlighted ? "fill-amber-500" : ""
+                              }`}
+                            />
+                          </button>
+                        )}
+                        <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                          {item.timestamp}
+                        </span>
+                      </div>
+                    </div>
+                    <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                      {item.text}
+                    </p>
                   </div>
-                  <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                    {item.text}
-                  </p>
-                </div>
-              ))
+                ))}
+
+                {/* Interim Streaming Transcript Preview */}
+                {interimTranscript && (
+                  <div className="rounded-lg p-3 border border-dashed border-indigo-500/40 bg-indigo-500/[0.05] space-y-1">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                        {interimTranscript.speaker} · Streaming...
+                      </span>
+                      <span className="font-mono tabular-nums text-zinc-400">
+                        {interimTranscript.timestamp}
+                      </span>
+                    </div>
+                    <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 italic">
+                      {interimTranscript.text}
+                    </p>
+                  </div>
+                )}
+              </>
             )}
 
-            {inFlightChunks > 0 && (
+            {inFlightChunks > 0 && !interimTranscript && (
               <div className="rounded-lg p-3 border border-dashed border-indigo-500/30 bg-indigo-500/[0.04] flex items-center gap-2 text-xs text-indigo-600 dark:text-indigo-400">
                 <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
-                <span>Transcribing incoming audio segment...</span>
+                <span>Processing incoming audio segment...</span>
               </div>
             )}
           </div>
@@ -624,26 +751,22 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               </div>
             ) : (
               <>
-                {/* Important Topics */}
                 {intelligence.topics.length > 0 && (
                   <div className="space-y-1.5">
                     <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                       Topics
                     </h4>
-                    <div className="flex flex-wrap gap-1.5">
+                    <div className="flex flex-wrap gap-1.5 text-xs text-zinc-700 dark:text-zinc-300">
                       {intelligence.topics.map((topic, i) => (
-                        <span
-                          key={i}
-                          className="px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-[11px] text-zinc-700 dark:text-zinc-300"
-                        >
-                          {topic}
-                        </span>
+                        <React.Fragment key={i}>
+                          {i > 0 && <span aria-hidden="true">·</span>}
+                          <span>{topic}</span>
+                        </React.Fragment>
                       ))}
                     </div>
                   </div>
                 )}
 
-                {/* Key Discussion Points */}
                 {intelligence.keyPoints.length > 0 && (
                   <div className="space-y-2">
                     <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
@@ -663,7 +786,6 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                   </div>
                 )}
 
-                {/* Confident Decisions */}
                 <div className="space-y-2">
                   <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     Decisions Identified
@@ -687,7 +809,6 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                   )}
                 </div>
 
-                {/* Unresolved Questions */}
                 {intelligence.unresolvedQuestions.length > 0 && (
                   <div className="space-y-2">
                     <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
@@ -707,7 +828,6 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                   </div>
                 )}
 
-                {/* Emerging Action Items */}
                 <div className="space-y-2">
                   <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
                     Emerging Action Items

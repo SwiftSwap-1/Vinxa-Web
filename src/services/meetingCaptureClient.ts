@@ -6,7 +6,13 @@ import type {
 } from "../types/meeting";
 
 export type MicPermissionState = "unknown" | "prompt" | "granted" | "denied" | "unsupported";
-export type WsConnectionState = "idle" | "connecting" | "connected" | "reconnecting" | "closed";
+export type WsConnectionState =
+  | "idle"
+  | "connecting"
+  | "connected"
+  | "reconnecting"
+  | "failed"
+  | "closed";
 
 export interface AudioInputDeviceOption {
   deviceId: string;
@@ -18,6 +24,9 @@ export interface AcquiredCaptureStream {
   audioStream: MediaStream;
   sourceLabel: string;
 }
+
+export const WAVEFORM_BAR_COUNT = 28;
+export const EMPTY_SPECTRUM_BINS = Array(WAVEFORM_BAR_COUNT).fill(0.1);
 
 export function isTabAudioCaptureSupported(): boolean {
   return (
@@ -156,10 +165,12 @@ export async function acquireTabAudioStream(): Promise<AcquiredCaptureStream> {
   if (audioTracks.length === 0) {
     stream.getTracks().forEach((t) => t.stop());
     throw new Error(
-      "Tab was shared without audio. Please click 'Record Browser Tab' again, select your meeting tab, and enable the 'Also share tab audio' switch."
+      "Tab was shared without audio. Please select your meeting tab again and enable the 'Also share tab audio' switch."
     );
   }
 
+  // Only keep audio tracks for streaming; stop video track only if separate, or keep reference for onended.
+  // Note: stopping display video track in some Chromium builds stops the whole share, so we hold fullStream until stop().
   const audioStream = new MediaStream(audioTracks);
   const label = audioTracks[0].label?.trim() || "Shared Browser Tab Audio";
 
@@ -212,6 +223,71 @@ export async function acquireMicrophoneStream(
   };
 }
 
+// Lightweight live microphone tester for Settings -> Microphone Settings
+export async function startMicrophoneInputTest(options: {
+  deviceId?: string;
+  onLevel: (rms: number) => void;
+  onSpectrum: (bins: number[]) => void;
+}): Promise<() => Promise<void>> {
+  const acquired = await acquireMicrophoneStream(options.deviceId);
+  const AudioContextClass =
+    window.AudioContext ||
+    (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  const ctx = new AudioContextClass();
+  if (ctx.state === "suspended") {
+    await ctx.resume().catch(() => {});
+  }
+
+  const source = ctx.createMediaStreamSource(acquired.audioStream);
+  const analyser = ctx.createAnalyser();
+  analyser.fftSize = 128;
+  analyser.smoothingTimeConstant = 0.78;
+  source.connect(analyser);
+
+  const freqData = new Uint8Array(analyser.frequencyBinCount);
+  const timeData = new Float32Array(analyser.fftSize);
+  let active = true;
+  let rafId = 0;
+
+  const tick = () => {
+    if (!active) return;
+    analyser.getByteFrequencyData(freqData);
+    analyser.getFloatTimeDomainData(timeData);
+
+    let sumSq = 0;
+    for (let i = 0; i < timeData.length; i++) {
+      sumSq += timeData[i] * timeData[i];
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, timeData.length));
+    options.onLevel(rms);
+
+    const usableBins = Math.min(freqData.length, WAVEFORM_BAR_COUNT);
+    const bins = Array.from({ length: WAVEFORM_BAR_COUNT }, (_, i) => {
+      const binIndex = Math.floor((i / WAVEFORM_BAR_COUNT) * usableBins);
+      const normalized = freqData[binIndex] / 255;
+      return Math.max(0.12, Math.min(1, normalized * 1.25));
+    });
+    options.onSpectrum(bins);
+    rafId = requestAnimationFrame(tick);
+  };
+
+  rafId = requestAnimationFrame(tick);
+
+  return async () => {
+    active = false;
+    cancelAnimationFrame(rafId);
+    try {
+      source.disconnect();
+    } catch {}
+    if (ctx.state !== "closed") {
+      await ctx.close().catch(() => {});
+    }
+    acquired.fullStream.getTracks().forEach((t) => t.stop());
+    options.onLevel(0);
+    options.onSpectrum(EMPTY_SPECTRUM_BINS);
+  };
+}
+
 // --- 16kHz Mono WAV Chunk Encoder ---
 
 function downsampleTo16k(input: Float32Array, inputRate: number): Int16Array {
@@ -256,13 +332,13 @@ function encodeWavBase64(pcm: Int16Array, sampleRate = 16000): string {
   view.setUint32(4, 36 + byteLength, true);
   writeStr(8, "WAVE");
   writeStr(12, "fmt ");
-  view.setUint32(16, 16, true); // PCM chunk size
-  view.setUint16(20, 1, true); // AudioFormat = PCM
-  view.setUint16(22, 1, true); // NumChannels = 1
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
   view.setUint32(24, sampleRate, true);
-  view.setUint32(28, sampleRate * 2, true); // ByteRate
-  view.setUint16(32, 2, true); // BlockAlign
-  view.setUint16(34, 16, true); // BitsPerSample
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
   writeStr(36, "data");
   view.setUint32(40, byteLength, true);
 
@@ -293,8 +369,10 @@ export class AudioCapturePipeline {
   private audioStream: MediaStream;
   private audioCtx: AudioContext | null = null;
   private sourceNode: MediaStreamAudioSourceNode | null = null;
+  private analyserNode: AnalyserNode | null = null;
   private processorNode: ScriptProcessorNode | null = null;
   private silenceGain: GainNode | null = null;
+  private spectrumRafId: number | null = null;
 
   private pcmChunks: Int16Array[] = [];
   private accumulatedSamples = 0;
@@ -306,23 +384,26 @@ export class AudioCapturePipeline {
 
   private onChunk: (chunk: AudioChunkPayload) => void;
   private onLevel?: (rms: number, isActive: boolean) => void;
+  private onSpectrum?: (bins: number[]) => void;
   private onStreamEnded?: (reason: string) => void;
 
-  // ~2.8 seconds at 16kHz
-  private readonly TARGET_SAMPLES = 16000 * 2.8;
-  private readonly MIN_FLUSH_SAMPLES = 16000 * 0.45;
+  // Low-latency 1.5s chunks at 16kHz (< 2s streaming cadence)
+  private readonly TARGET_SAMPLES = 16000 * 1.5;
+  private readonly MIN_FLUSH_SAMPLES = 16000 * 0.35;
   private readonly SPEECH_RMS_THRESHOLD = 0.008;
 
   constructor(options: {
     acquired: AcquiredCaptureStream;
     onChunk: (chunk: AudioChunkPayload) => void;
     onLevel?: (rms: number, isActive: boolean) => void;
+    onSpectrum?: (bins: number[]) => void;
     onStreamEnded?: (reason: string) => void;
   }) {
     this.fullStream = options.acquired.fullStream;
     this.audioStream = options.acquired.audioStream;
     this.onChunk = options.onChunk;
     this.onLevel = options.onLevel;
+    this.onSpectrum = options.onSpectrum;
     this.onStreamEnded = options.onStreamEnded;
   }
 
@@ -334,15 +415,25 @@ export class AudioCapturePipeline {
     const ctx = new AudioContextClass();
     this.audioCtx = ctx;
     if (ctx.state === "suspended") {
-      await ctx.resume();
+      await ctx.resume().catch(() => {});
     }
 
+    ctx.onstatechange = () => {
+      if (!this.stopped && !this.paused && ctx.state === "suspended") {
+        ctx.resume().catch(() => {});
+      }
+    };
+
     const source = ctx.createMediaStreamSource(this.audioStream);
+    const analyser = ctx.createAnalyser();
+    analyser.fftSize = 128;
+    analyser.smoothingTimeConstant = 0.78;
     const processor = ctx.createScriptProcessor(4096, 1, 1);
     const silence = ctx.createGain();
     silence.gain.value = 0;
 
     this.sourceNode = source;
+    this.analyserNode = analyser;
     this.processorNode = processor;
     this.silenceGain = silence;
 
@@ -373,11 +464,38 @@ export class AudioCapturePipeline {
       }
     };
 
+    // Single AudioContext graph handles both capture & spectrum metering cleanly
+    source.connect(analyser);
     source.connect(processor);
     processor.connect(silence);
     silence.connect(ctx.destination);
 
-    // Watch for browser stopping capture (e.g., user clicks "Stop sharing" in Chrome bar or unplugs mic)
+    if (this.onSpectrum) {
+      const freqData = new Uint8Array(analyser.frequencyBinCount);
+      let lastEmit = 0;
+      const updateSpectrum = (now: number) => {
+        if (this.stopped) return;
+        if (now - lastEmit >= 45) {
+          lastEmit = now;
+          if (this.paused || this.muted) {
+            this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
+          } else {
+            analyser.getByteFrequencyData(freqData);
+            const usableBins = Math.min(freqData.length, WAVEFORM_BAR_COUNT);
+            const next = Array.from({ length: WAVEFORM_BAR_COUNT }, (_, i) => {
+              const binIndex = Math.floor((i / WAVEFORM_BAR_COUNT) * usableBins);
+              const normalized = freqData[binIndex] / 255;
+              return Math.max(0.12, Math.min(1, normalized * 1.25));
+            });
+            this.onSpectrum?.(next);
+          }
+        }
+        this.spectrumRafId = requestAnimationFrame(updateSpectrum);
+      };
+      this.spectrumRafId = requestAnimationFrame(updateSpectrum);
+    }
+
+    // Watch for browser stopping capture (user stops sharing or unplugs mic)
     for (const track of this.fullStream.getTracks()) {
       track.addEventListener("ended", () => {
         if (!this.stopped) {
@@ -395,6 +513,8 @@ export class AudioCapturePipeline {
   setPaused(paused: boolean) {
     if (paused && !this.paused) {
       this.emitBufferedChunk(true);
+      this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
+      this.onLevel?.(0, false);
     }
     this.paused = paused;
   }
@@ -402,6 +522,8 @@ export class AudioCapturePipeline {
   setMuted(muted: boolean) {
     if (muted && !this.muted) {
       this.emitBufferedChunk(true);
+      this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
+      this.onLevel?.(0, false);
     }
     this.muted = muted;
     for (const track of this.audioStream.getAudioTracks()) {
@@ -452,8 +574,18 @@ export class AudioCapturePipeline {
     this.stopped = true;
     this.emitBufferedChunk(true);
 
+    if (this.spectrumRafId !== null) {
+      cancelAnimationFrame(this.spectrumRafId);
+      this.spectrumRafId = null;
+    }
+    this.onSpectrum?.(EMPTY_SPECTRUM_BINS);
+    this.onLevel?.(0, false);
+
     try {
       this.processorNode?.disconnect();
+    } catch {}
+    try {
+      this.analyserNode?.disconnect();
     } catch {}
     try {
       this.sourceNode?.disconnect();
@@ -463,10 +595,12 @@ export class AudioCapturePipeline {
     } catch {}
 
     this.processorNode = null;
+    this.analyserNode = null;
     this.sourceNode = null;
     this.silenceGain = null;
 
     if (this.audioCtx && this.audioCtx.state !== "closed") {
+      this.audioCtx.onstatechange = null;
       await this.audioCtx.close().catch(() => {});
       this.audioCtx = null;
     }
@@ -476,7 +610,13 @@ export class AudioCapturePipeline {
   }
 }
 
-// --- Resilient WebSocket Client with Reconnect & Chunk Queue ---
+// --- Bounded, Heartbeat-Protected WebSocket Client ---
+
+const MAX_RECONNECT_ATTEMPTS = 5;
+const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 8000, 12000];
+const CONNECT_TIMEOUT_MS = 8000;
+const HEARTBEAT_INTERVAL_MS = 20000;
+const MAX_PENDING_MESSAGES = 20;
 
 export class MeetingCaptureSocket {
   private ws: WebSocket | null = null;
@@ -484,6 +624,9 @@ export class MeetingCaptureSocket {
   private closedByClient = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimeoutTimer: ReturnType<typeof setTimeout> | null = null;
+  private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
+  private currentState: WsConnectionState = "idle";
 
   private sessionId: string;
   private getSyncPayload: () => {
@@ -494,7 +637,8 @@ export class MeetingCaptureSocket {
     lastSeq: number;
   };
   private onMessage: (msg: ServerWsMessage) => void;
-  private onStateChange: (state: WsConnectionState) => void;
+  private onStateChange: (state: WsConnectionState, attempt?: number) => void;
+  private onReconnectExhausted?: (reason: string) => void;
   private hasStartedOnce = false;
 
   constructor(options: {
@@ -507,33 +651,117 @@ export class MeetingCaptureSocket {
       lastSeq: number;
     };
     onMessage: (msg: ServerWsMessage) => void;
-    onStateChange: (state: WsConnectionState) => void;
+    onStateChange: (state: WsConnectionState, attempt?: number) => void;
+    onReconnectExhausted?: (reason: string) => void;
   }) {
     this.sessionId = options.sessionId;
     this.getSyncPayload = options.getSyncPayload;
     this.onMessage = options.onMessage;
     this.onStateChange = options.onStateChange;
+    this.onReconnectExhausted = options.onReconnectExhausted;
+  }
+
+  private setState(state: WsConnectionState, attempt?: number) {
+    this.currentState = state;
+    this.onStateChange(state, attempt);
   }
 
   connect() {
     this.closedByClient = false;
+    this.reconnectAttempt = 0;
     this.openSocket();
+  }
+
+  retryConnect() {
+    if (this.closedByClient) return;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.reconnectAttempt = 0;
+    this.openSocket();
+  }
+
+  private clearTimers() {
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.connectTimeoutTimer) {
+      clearTimeout(this.connectTimeoutTimer);
+      this.connectTimeoutTimer = null;
+    }
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+  }
+
+  private startHeartbeat(ws: WebSocket) {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+    }
+    this.heartbeatTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(
+            JSON.stringify({
+              type: "session:ping",
+              sessionId: this.sessionId,
+              ts: Date.now(),
+            } satisfies ClientWsMessage)
+          );
+        } catch {
+          // Handled by onclose
+        }
+      }
+    }, HEARTBEAT_INTERVAL_MS);
   }
 
   private openSocket() {
     if (this.closedByClient) return;
-    this.onStateChange(this.hasStartedOnce ? "reconnecting" : "connecting");
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
+      return;
+    }
+
+    this.setState(
+      this.hasStartedOnce ? "reconnecting" : "connecting",
+      this.reconnectAttempt
+    );
 
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     const wsUrl = `${protocol}//${window.location.host}/ws/meeting-capture`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
-    ws.onopen = () => {
-      this.reconnectAttempt = 0;
-      this.onStateChange("connected");
-      const sync = this.getSyncPayload();
+    this.connectTimeoutTimer = setTimeout(() => {
+      if (ws.readyState === WebSocket.CONNECTING) {
+        try {
+          ws.close(4000, "Connection timeout");
+        } catch {}
+      }
+    }, CONNECT_TIMEOUT_MS);
 
+    ws.onopen = () => {
+      if (this.connectTimeoutTimer) {
+        clearTimeout(this.connectTimeoutTimer);
+        this.connectTimeoutTimer = null;
+      }
+      if (this.closedByClient || this.ws !== ws) {
+        try {
+          ws.close();
+        } catch {}
+        return;
+      }
+
+      this.reconnectAttempt = 0;
+      this.setState("connected");
+      this.startHeartbeat(ws);
+
+      const sync = this.getSyncPayload();
       if (!this.hasStartedOnce) {
         this.hasStartedOnce = true;
         ws.send(
@@ -558,7 +786,6 @@ export class MeetingCaptureSocket {
         );
       }
 
-      // Flush queued messages
       while (this.outboundQueue.length > 0 && ws.readyState === WebSocket.OPEN) {
         const next = this.outboundQueue.shift();
         if (next) {
@@ -570,6 +797,9 @@ export class MeetingCaptureSocket {
     ws.onmessage = (event) => {
       try {
         const parsed = JSON.parse(event.data) as ServerWsMessage;
+        if (parsed.type === "session:pong") {
+          return;
+        }
         this.onMessage(parsed);
       } catch {
         // Ignore invalid frame
@@ -577,18 +807,46 @@ export class MeetingCaptureSocket {
     };
 
     ws.onclose = () => {
+      if (this.connectTimeoutTimer) {
+        clearTimeout(this.connectTimeoutTimer);
+        this.connectTimeoutTimer = null;
+      }
+      if (this.heartbeatTimer) {
+        clearInterval(this.heartbeatTimer);
+        this.heartbeatTimer = null;
+      }
+      if (this.ws === ws) {
+        this.ws = null;
+      }
+
       if (this.closedByClient) {
-        this.onStateChange("closed");
+        this.setState("closed");
         return;
       }
-      this.onStateChange("reconnecting");
-      const delay = Math.min(8000, 1000 * Math.pow(2, this.reconnectAttempt));
+
+      if (this.reconnectAttempt >= MAX_RECONNECT_ATTEMPTS) {
+        this.outboundQueue = [];
+        this.setState("failed", this.reconnectAttempt);
+        this.onReconnectExhausted?.(
+          "Lost connection to the live transcription stream after 5 attempts. Your audio capture and existing transcript remain safe."
+        );
+        return;
+      }
+
+      const delay =
+        RECONNECT_DELAYS_MS[
+          Math.min(this.reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)
+        ];
       this.reconnectAttempt += 1;
-      this.reconnectTimer = setTimeout(() => this.openSocket(), delay);
+      this.setState("reconnecting", this.reconnectAttempt);
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = null;
+        this.openSocket();
+      }, delay);
     };
 
     ws.onerror = () => {
-      // onclose handles reconnect
+      // onclose drives bounded retry or failed state cleanly
     };
   }
 
@@ -597,12 +855,14 @@ export class MeetingCaptureSocket {
   }
 
   send(msg: ClientWsMessage) {
+    if (this.closedByClient || this.currentState === "failed" || this.currentState === "closed") {
+      return;
+    }
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       this.ws.send(JSON.stringify(msg));
       return;
     }
-    // Buffer up to 45 frames during brief disconnects
-    if (this.outboundQueue.length >= 45) {
+    if (this.outboundQueue.length >= MAX_PENDING_MESSAGES) {
       this.outboundQueue.shift();
     }
     this.outboundQueue.push(msg);
@@ -610,17 +870,14 @@ export class MeetingCaptureSocket {
 
   close() {
     this.closedByClient = true;
-    if (this.reconnectTimer) {
-      clearTimeout(this.reconnectTimer);
-      this.reconnectTimer = null;
-    }
+    this.clearTimers();
     if (this.ws) {
       try {
-        this.ws.close();
+        this.ws.close(1000, "Client closed session");
       } catch {}
       this.ws = null;
     }
     this.outboundQueue = [];
-    this.onStateChange("closed");
+    this.setState("closed");
   }
 }

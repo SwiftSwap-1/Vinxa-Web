@@ -23,6 +23,7 @@ interface StartMeetingModalProps {
   isOpen: boolean;
   initialTitle: string;
   defaultSource: CaptureSource;
+  defaultMicDeviceId?: string;
   busySource: CaptureSource | null;
   errorMessage: string;
   onClose: () => void;
@@ -35,6 +36,7 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
   isOpen,
   initialTitle,
   defaultSource,
+  defaultMicDeviceId = "",
   busySource,
   errorMessage,
   onClose,
@@ -44,9 +46,10 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
 }) => {
   const [title, setTitle] = useState(initialTitle);
   const [localError, setLocalError] = useState("");
+  const [consentConfirmed, setConsentConfirmed] = useState(false);
   const [micPermission, setMicPermission] = useState<MicPermissionState>("unknown");
   const [micDevices, setMicDevices] = useState<AudioInputDeviceOption[]>([]);
-  const [selectedDeviceId, setSelectedDeviceId] = useState<string>("");
+  const [selectedDeviceId, setSelectedDeviceId] = useState<string>(defaultMicDeviceId);
   const [detectingMics, setDetectingMics] = useState(false);
 
   const tabSupported = isTabAudioCaptureSupported();
@@ -56,6 +59,8 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
     if (!isOpen) return;
     setTitle(initialTitle);
     setLocalError("");
+    setConsentConfirmed(false);
+    setSelectedDeviceId(defaultMicDeviceId);
 
     let active = true;
     const loadMicState = async () => {
@@ -65,24 +70,32 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
       const devices = await listAudioInputDevices();
       if (!active) return;
       setMicDevices(devices);
-      if (devices.length > 0 && !selectedDeviceId) {
-        setSelectedDeviceId(devices[0].deviceId);
+      if (devices.length > 0) {
+        setSelectedDeviceId((prev) =>
+          prev && devices.some((d) => d.deviceId === prev) ? prev : devices[0].deviceId
+        );
       }
     };
     loadMicState();
     return () => {
       active = false;
     };
-  }, [isOpen, initialTitle]);
+  }, [isOpen, initialTitle, defaultMicDeviceId]);
 
   if (!isOpen) return null;
 
   const activeError = errorMessage || localError;
 
-  const validateTitle = (): string | null => {
+  const validateBeforeStart = (): string | null => {
     const trimmed = title.trim();
     if (!trimmed) {
       setLocalError("Please enter a meeting title before starting capture.");
+      return null;
+    }
+    if (!consentConfirmed) {
+      setLocalError(
+        "Please confirm participant recording consent before capturing audio."
+      );
       return null;
     }
     setLocalError("");
@@ -109,13 +122,13 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
   };
 
   const handleStartTab = async () => {
-    const finalTitle = validateTitle();
+    const finalTitle = validateBeforeStart();
     if (!finalTitle) return;
     await onStartTabCapture(finalTitle);
   };
 
   const handleStartMic = async () => {
-    const finalTitle = validateTitle();
+    const finalTitle = validateBeforeStart();
     if (!finalTitle) return;
     const chosen = micDevices.find((d) => d.deviceId === selectedDeviceId);
     await onStartMicCapture(finalTitle, selectedDeviceId || undefined, chosen?.label);
@@ -140,7 +153,7 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
               Start New Meeting
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              Choose an audio capture method to launch the Live Meeting Studio.
+              Confirm recording consent and choose an audio source to launch the Live Meeting Studio.
             </p>
           </div>
           <button
@@ -176,6 +189,28 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
               autoFocus
             />
           </div>
+
+          {/* Mandatory Participant Recording Consent Prompt */}
+          <label className="flex items-start gap-3 p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={consentConfirmed}
+              onChange={(e) => {
+                setConsentConfirmed(e.target.checked);
+                if (localError) setLocalError("");
+              }}
+              className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500 shrink-0"
+            />
+            <div className="space-y-0.5 text-xs">
+              <p className="font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-1.5">
+                <ShieldCheck className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                <span>Participant Recording Consent</span>
+              </p>
+              <p className="text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                I confirm that all meeting participants have been informed and have consented to audio capture and real-time transcription for this session.
+              </p>
+            </div>
+          </label>
 
           {activeError && (
             <div
@@ -323,11 +358,14 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
                       className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1 whitespace-nowrap"
                     >
                       <RefreshCw className={`w-3 h-3 ${detectingMics ? "animate-spin" : ""}`} />
-                      <span>{micPermission === "granted" ? "Refresh Devices" : "Check Microphones"}</span>
+                      <span>
+                        {micPermission === "granted" ? "Refresh Devices" : "Check Microphones"}
+                      </span>
                     </button>
                   </div>
 
-                  {micDevices.length > 0 && micDevices.some((d) => !d.label.startsWith("Microphone ")) || micPermission === "granted" ? (
+                  {(micDevices.length > 0 && micDevices.some((d) => !d.label.startsWith("Microphone "))) ||
+                  micPermission === "granted" ? (
                     <select
                       id="mic-device-select"
                       value={selectedDeviceId}
@@ -353,9 +391,8 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
               </div>
 
               <div className="space-y-2 pt-1">
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex items-center gap-1.5">
-                  <ShieldCheck className="w-3.5 h-3.5 text-zinc-400 shrink-0" />
-                  <span>Recording begins only after you grant microphone access.</span>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                  Browser microphone permission is requested immediately after clicking Start.
                 </p>
                 <button
                   type="button"

@@ -1,5 +1,17 @@
 export type CaptureSource = "tab" | "microphone";
 
+export type RecordingLifecycleState =
+  | "idle"
+  | "requesting_permission"
+  | "connecting"
+  | "recording"
+  | "paused"
+  | "reconnecting"
+  | "stopping"
+  | "processing"
+  | "completed"
+  | "error";
+
 export interface TranscriptItem {
   id: string;
   speaker: string;
@@ -7,6 +19,15 @@ export interface TranscriptItem {
   timestamp: string;
   chunkSeq?: number;
   isSystemNote?: boolean;
+  isFinal?: boolean;
+  highlighted?: boolean;
+}
+
+export interface InterimTranscriptState {
+  seq: number;
+  speaker: string;
+  text: string;
+  timestamp: string;
 }
 
 export interface ActionItem {
@@ -66,6 +87,24 @@ export interface MeetingRecord {
   keyPoints?: string[];
   unresolvedQuestions?: string[];
   uncertainties?: string[];
+  status?: "completed" | "partial";
+  shareEnabled?: boolean;
+  shareToken?: string;
+  sharedAt?: string;
+  createdAtMs?: number;
+}
+
+export interface SearchSnippetMatch {
+  field: "title" | "summary" | "transcript" | "decision" | "action_item" | "topic";
+  speaker?: string;
+  timestamp?: string;
+  excerpt: string;
+}
+
+export interface SearchResultItem {
+  meeting: MeetingRecord;
+  matchCount: number;
+  matches: SearchSnippetMatch[];
 }
 
 export type ServerWsMessage =
@@ -73,6 +112,10 @@ export type ServerWsMessage =
       type: "session:started";
       sessionId: string;
       apiConfigured: boolean;
+    }
+  | {
+      type: "session:pong";
+      ts: number;
     }
   | {
       type: "session:synced";
@@ -86,6 +129,13 @@ export type ServerWsMessage =
       type: "processing:state";
       inFlightChunks: number;
       lastSeq: number;
+    }
+  | {
+      type: "transcript:interim";
+      seq: number;
+      speaker: string;
+      text: string;
+      timestamp: string;
     }
   | {
       type: "transcript:append";
@@ -124,6 +174,11 @@ export type ClientWsMessage =
       source: CaptureSource;
     }
   | {
+      type: "session:ping";
+      sessionId: string;
+      ts: number;
+    }
+  | {
       type: "session:sync";
       sessionId: string;
       title: string;
@@ -152,6 +207,12 @@ export type ClientWsMessage =
       newName: string;
       scope: "all" | "single";
       itemId?: string;
+    }
+  | {
+      type: "utterance:highlight";
+      sessionId: string;
+      itemId: string;
+      highlighted: boolean;
     }
   | {
       type: "manual:utterance";

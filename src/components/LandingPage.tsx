@@ -13,12 +13,10 @@ import {
   Download,
   ListChecks,
   MessageSquare,
-  Bot,
-  Wifi,
   Share2,
   Sliders,
   AudioLines,
-  BookUser
+  Star,
 } from "lucide-react";
 import { BrandMark } from "./BrandMark";
 
@@ -109,15 +107,15 @@ const FEATURES_CATALOG: FeatureItem[] = [
     icon: MessageSquare
   },
   {
-    id: "floating-assistant",
+    id: "highlight-moments",
     number: "07",
     category: "intelligence",
     categoryLabel: "Intelligence",
-    title: "Context-Aware Floating Assistant",
+    title: "Live Moment Highlighting & Citations",
     description:
-      "A draggable workspace assistant that stays aware of your active view, live transcript, participants, summary, and open action items.",
-    highlights: ["Draggable anywhere on screen", "Live & review context awareness", "One-click reply copy"],
-    icon: Bot
+      "Bookmark pivotal statements during live meetings or post-meeting review and carry highlighted moments into reports, search, and exports.",
+    highlights: ["One-click highlight bookmark", "Highlighted-only transcript filter", "Included in PDF & Markdown"],
+    icon: Star
   },
   {
     id: "action-queue",
@@ -131,15 +129,15 @@ const FEATURES_CATALOG: FeatureItem[] = [
     icon: ListChecks
   },
   {
-    id: "contacts-archive",
+    id: "keyword-search",
     number: "09",
     category: "workspace",
     categoryLabel: "Workspace",
-    title: "Contacts Directory & Searchable Archive",
+    title: "Full-Text Search & Shared Notes",
     description:
-      "Maintain a reusable team contact list for quick meeting launches and search past meetings by title, summary, speaker, or tone.",
-    highlights: ["Quick-connect participant picker", "1:1 instant launch from contacts", "Sentiment & keyword archive filters"],
-    icon: BookUser
+      "Search across titles, summaries, decisions, tasks, speakers, and transcripts with excerpt matches, and publish or revoke read-only share links.",
+    highlights: ["Timestamped transcript search", "Cryptographic read-only URLs", "Instant share link revocation"],
+    icon: Search
   },
   {
     id: "pdf-md-export",
@@ -709,8 +707,8 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                   Ready to run your next meeting in Vinxa Live?
                 </h2>
                 <p className="text-sm text-zinc-600 dark:text-zinc-400 leading-relaxed max-w-xl">
-                  Your meetings, transcripts, contacts, and action items remain isolated to your
-                  authenticated account with automatic cloud persistence.
+                  Your meetings, transcripts, decisions, and action items remain isolated to your
+                  authenticated account with consent-first capture and full export or delete controls.
                 </p>
                 <ul className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1 text-xs text-zinc-700 dark:text-zinc-300">
                   <li className="flex items-center gap-2">

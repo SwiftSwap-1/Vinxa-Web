@@ -1,46 +1,146 @@
 import http from "http";
-import express from "express";
+import express, { type NextFunction, type Request, type Response } from "express";
 import { createServer as createViteServer } from "vite";
 import path from "path";
 import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { ThinkingLevel } from "@google/genai";
 import { askAcrossMeetings } from "./server/askMeetingsService";
 import {
   attachMeetingCaptureWebSocket,
   extractGeminiErrorMessage,
   generateFinalMeetingReport,
+  getServerGenAIClient,
 } from "./server/meetingCaptureService";
+import {
+  deleteAllMeetingsForUser,
+  deleteMeetingPermanently,
+  enableShareForMeeting,
+  getSharedMeetingByToken,
+  listSharedMeetingsForUser,
+  revokeShareForMeeting,
+  searchMeetingsForUser,
+  syncMeetingsForUser,
+  verifyFirebaseBearerToken,
+} from "./server/meetingsStore";
 
 dotenv.config();
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
+interface AuthenticatedRequest extends Request {
+  authUser?: { uid: string; email: string };
+}
+
+async function requireAuth(
+  req: AuthenticatedRequest,
+  res: Response,
+  next: NextFunction
+) {
+  const identity = await verifyFirebaseBearerToken(req.headers.authorization);
+  if (!identity) {
+    return res.status(401).json({ error: "Authentication required." });
+  }
+  req.authUser = identity;
+  return next();
+}
+
 async function startServer() {
   const app = express();
   const httpServer = http.createServer(app);
-  const wss = new WebSocketServer({ server: httpServer, path: "/ws/meeting-capture" });
+  const wss = new WebSocketServer({
+    server: httpServer,
+    path: "/ws/meeting-capture",
+  });
   attachMeetingCaptureWebSocket(wss);
 
   app.use(express.json({ limit: "15mb" }));
 
-  const createAiClient = () => {
-    const apiKey = process.env.GEMINI_API_KEY?.trim();
-    if (!apiKey) {
-      return null;
-    }
-    return new GoogleGenAI({
-      apiKey,
-      httpOptions: {
-        headers: {
-          "User-Agent": "aistudio-build",
-        },
-      },
-    });
-  };
+  // --- Authenticated Meeting Archive, Search, Sharing & Deletion APIs ---
 
-  // API Routes
+  app.post("/api/meetings/sync", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const incoming = Array.isArray(req.body?.meetings)
+      ? req.body.meetings
+      : req.body?.meeting
+      ? [req.body.meeting]
+      : [];
+    syncMeetingsForUser(uid, incoming);
+    return res.json({ ok: true, count: incoming.length });
+  });
+
+  app.get("/api/meetings/search", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const q = String(req.query.q || "");
+    const sentiment = String(req.query.sentiment || "All");
+    const results = searchMeetingsForUser(uid, q, sentiment);
+    return res.json({ results });
+  });
+
+  app.get("/api/meetings/shared", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const meetings = listSharedMeetingsForUser(uid);
+    return res.json({ meetings });
+  });
+
+  app.post(
+    "/api/meetings/:id/share",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const uid = req.authUser!.uid;
+      const meetingId = req.params.id;
+      const result = enableShareForMeeting(uid, meetingId, req.body?.meeting);
+      if (!result) {
+        return res.status(404).json({ error: "Meeting record not found." });
+      }
+      return res.json({
+        token: result.token,
+        sharedAt: result.sharedAt,
+        meeting: result.meeting,
+      });
+    }
+  );
+
+  app.delete(
+    "/api/meetings/:id/share",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const uid = req.authUser!.uid;
+      const updated = revokeShareForMeeting(uid, req.params.id);
+      if (!updated) {
+        return res.status(404).json({ error: "Meeting record not found." });
+      }
+      return res.json({ meeting: updated });
+    }
+  );
+
+  app.delete("/api/meetings/:id", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const deleted = deleteMeetingPermanently(uid, req.params.id);
+    return res.json({ ok: true, deleted });
+  });
+
+  app.delete("/api/meetings", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const deletedCount = deleteAllMeetingsForUser(uid);
+    return res.json({ ok: true, deletedCount });
+  });
+
+  // --- Public Read-Only Shared Meeting Endpoint ---
+  app.get("/api/shared/:token", (req, res) => {
+    const meeting = getSharedMeetingByToken(req.params.token);
+    if (!meeting) {
+      return res.status(404).json({
+        error:
+          "This shared meeting note link is invalid, private, or has been revoked.",
+      });
+    }
+    return res.json({ meeting });
+  });
+
+  // --- Gemini Meeting Intelligence Endpoints (No Mock Fallbacks) ---
+
   app.post("/api/gemini/summarize", async (req, res) => {
     try {
       const { title, transcript, participants } = req.body;
@@ -54,170 +154,65 @@ async function startServer() {
         participants: Array.isArray(participants) ? participants : [],
       });
 
-      res.json(report);
+      return res.json(report);
     } catch (error: any) {
       const info = extractGeminiErrorMessage(error);
       console.error("Gemini summarize error:", info.message);
-      res.status(info.status).json({
-        error: info.message,
-      });
+      return res.status(info.status).json({ error: info.message });
     }
   });
 
   app.post("/api/gemini/qa", async (req, res) => {
     try {
-      const ai = createAiClient();
+      const ai = getServerGenAIClient();
       const { question, transcript, summary } = req.body;
 
-      if (!question) {
+      if (!question || typeof question !== "string" || !question.trim()) {
         return res.status(400).json({ error: "Question is required." });
       }
 
-      if (!ai) {
-        const qLower = question.toLowerCase();
-        let matchText = summary || "";
-        if (transcript && Array.isArray(transcript)) {
-          const found = transcript.find((t: any) => t.text && t.text.toLowerCase().includes(qLower));
-          if (found) {
-            matchText = `According to ${found.speaker} at ${found.timestamp}: "${found.text}"`;
-          }
-        }
-        return res.json({
-          answer: matchText || `Based on the meeting records regarding "${question}": ${summary || "Discussed during the session."}`
-        });
-      }
-
-      const transcriptText = transcript
-        ? transcript.map((item: any) => `[${item.timestamp}] ${item.speaker}: ${item.text}`).join("\n")
+      const transcriptText = Array.isArray(transcript)
+        ? transcript
+            .map((item: any) => `[${item.timestamp}] ${item.speaker}: ${item.text}`)
+            .join("\n")
         : "";
 
-      const prompt = `Based on the meeting summary and transcript below, answer the user's question accurately and helpfully.
+      const prompt = `Based strictly on the meeting summary and transcript below, answer the user's question accurately. If the answer is not in the transcript or summary, clearly say so instead of guessing.
 
 Meeting Summary: ${summary || "N/A"}
 
 Transcript:
 ${transcriptText}
 
-User Question: ${question}`;
+User Question: ${question.trim()}`;
 
       const response = await ai.models.generateContent({
         model: "gemini-4-hydrogen",
         contents: prompt,
         config: {
           systemInstruction:
-            "You are a helpful meeting analyst. Answer concisely and accurately based on the provided transcript and summary.",
+            "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
         },
       });
 
-      res.json({ answer: response.text || "I couldn't find an answer in the meeting transcript." });
-    } catch (error: any) {
-      console.error("Gemini QA error:", error);
-      res.status(error?.status || 500).json({ error: error.message || "Failed to answer question." });
-    }
-  });
-
-  app.post("/api/gemini/assistant", async (req, res) => {
-    try {
-      const ai = createAiClient();
-      const { query, history, context } = req.body;
-      if (!query || typeof query !== "string" || !query.trim()) {
-        return res.status(400).json({ error: "Query is required." });
-      }
-
-      if (!ai) {
-        const q = query.toLowerCase();
-        let reply = "I'm your Vinxa Live assistant. How can I help you with your meetings?";
-        if (q.includes("summary") && context?.summary) {
-          reply = `Here is the summary of ${context.meetingTitle || "the meeting"}:\n\n${context.summary}`;
-        } else if (q.includes("action") && context?.actionItems) {
-          reply = `Action items for ${context.meetingTitle || "the meeting"}:\n` + context.actionItems.map((a: any) => `- [${a.completed ? "Done" : "Open"}] ${a.task} (@${a.assignee})`).join("\n");
-        } else if (q.includes("participant") && context?.participants) {
-          reply = `Participants: ${context.participants.join(", ")}`;
-        } else {
-          reply = `Regarding "${query}", I've analyzed your current session "${context?.meetingTitle || "Active Meeting"}". Let me know if you need specific action item summaries or transcript search!`;
-        }
-        return res.json({ reply });
-      }
-
-      const contextLines: string[] = [];
-      if (context?.activeView) {
-        contextLines.push(`Current Workspace View: ${context.activeView}`);
-      }
-      if (context?.meetingTitle) {
-        contextLines.push(`Active/Selected Meeting: ${context.meetingTitle}`);
-      }
-      if (Array.isArray(context?.participants) && context.participants.length > 0) {
-        contextLines.push(`Participants: ${context.participants.join(", ")}`);
-      }
-      if (context?.summary) {
-        contextLines.push(`Meeting Summary: ${context.summary}`);
-      }
-      if (Array.isArray(context?.actionItems) && context.actionItems.length > 0) {
-        contextLines.push(
-          `Action Items:\n${context.actionItems
-            .slice(0, 12)
-            .map((a: any) => `- [${a.completed ? "Done" : "Open"}] ${a.task} (@${a.assignee}, due ${a.deadline})`)
-            .join("\n")}`
-        );
-      }
-      if (Array.isArray(context?.transcript) && context.transcript.length > 0) {
-        contextLines.push(
-          `Recent Transcript:\n${context.transcript
-            .slice(-25)
-            .map((t: any) => `[${t.timestamp}] ${t.speaker}: ${t.text}`)
-            .join("\n")}`
-        );
-      }
-
-      const formattedHistory = Array.isArray(history)
-        ? history
-            .slice(-10)
-            .map((m: any) => `${m.role === "assistant" ? "Assistant" : "User"}: ${m.text}`)
-            .join("\n")
-        : "";
-
-      const promptParts = [];
-      if (contextLines.length > 0) {
-        promptParts.push(`Workspace Context:\n${contextLines.join("\n")}`);
-      }
-      if (formattedHistory) {
-        promptParts.push(`Conversation History:\n${formattedHistory}`);
-      }
-      promptParts.push(`User Query: ${query.trim()}`);
-
-      const response = await ai.models.generateContent({
-        model: "gemini-4-hydrogen",
-        contents: promptParts.join("\n\n"),
-        config: {
-          systemInstruction:
-            "You are a fast, helpful general & meeting assistant inside Vinxa Live. Answer all user queries clearly and concisely. When workspace or meeting context is provided and relevant to the query, reference it accurately; for general questions, answer directly and helpfully.",
-          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
-        },
+      return res.json({
+        answer:
+          response.text || "I couldn't find an answer in the meeting transcript.",
       });
-
-      res.json({ reply: response.text || "No response generated." });
     } catch (error: any) {
-      console.error("Gemini assistant error:", error);
-      res.status(error?.status || 500).json({
-        error: error.message || "Assistant request failed.",
-      });
+      const info = extractGeminiErrorMessage(error);
+      console.error("Gemini QA error:", info.message);
+      return res.status(info.status).json({ error: info.message });
     }
   });
 
   app.post("/api/gemini/transcribe", async (req, res) => {
     try {
-      const ai = createAiClient();
+      const ai = getServerGenAIClient();
       const { audioBase64, mimeType } = req.body;
       if (!audioBase64 || typeof audioBase64 !== "string") {
         return res.status(400).json({ error: "Audio payload is required." });
-      }
-
-      if (!ai) {
-        return res.status(503).json({
-          error:
-            "Gemini API key is not configured. Please add GEMINI_API_KEY in Settings > Secrets.",
-        });
       }
 
       const response = await ai.models.generateContent({
@@ -250,24 +245,28 @@ User Question: ${question}`;
         return res.json({ text: "" });
       }
 
-      res.json({ text });
+      return res.json({ text });
     } catch (error: any) {
-      console.error("Gemini transcribe error:", error);
-      res.status(error?.status || 500).json({
-        error: error.message || "Audio transcription failed.",
-      });
+      const info = extractGeminiErrorMessage(error);
+      console.error("Gemini transcribe error:", info.message);
+      return res.status(info.status).json({ error: info.message });
     }
   });
 
   app.post("/api/gemini/ask-meetings", async (req, res) => {
     try {
       const { question, meetings, history } = req.body;
-      const result = await askAcrossMeetings(question, meetings || [], history || []);
-      res.json(result);
+      const result = await askAcrossMeetings(
+        question,
+        meetings || [],
+        history || []
+      );
+      return res.json(result);
     } catch (error: any) {
-      console.error("Ask across meetings error:", error);
-      res.status(error?.status || 500).json({
-        error: error.message || "Failed to query saved meetings.",
+      const status = error?.status || 500;
+      console.error("Ask across meetings error:", error?.message || error);
+      return res.status(status).json({
+        error: error?.message || "Failed to query saved meetings.",
       });
     }
   });

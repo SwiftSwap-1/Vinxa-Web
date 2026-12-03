@@ -7,6 +7,7 @@ export interface PdfTranscriptItem {
   text: string;
   timestamp: string;
   isSystemNote?: boolean;
+  highlighted?: boolean;
 }
 
 export interface PdfActionItem {
@@ -436,7 +437,9 @@ export function exportMeetingToPdf(meeting: PdfMeetingData): void {
   } else {
     for (let i = 0; i < meeting.transcript.length; i++) {
       const entry = meeting.transcript[i];
-      const speaker = sanitizePdfText(entry.speaker || "Speaker");
+      const speaker = sanitizePdfText(
+        `${entry.speaker || "Speaker"}${entry.highlighted ? "  [HIGHLIGHTED]" : ""}`
+      );
       const timestamp = sanitizePdfText(entry.timestamp || "");
       const bodyLines = doc.splitTextToSize(sanitizePdfText(entry.text || ""), contentWidth - 4);
       const blockHeight = 5.5 + bodyLines.length * 4.5 + 3.5;
