@@ -129,12 +129,16 @@ function isRetryableStatus(err: any): boolean {
   const msg = String(err?.message || "").toLowerCase();
   return (
     status === 429 ||
-    status === 503 ||
     status === 502 ||
+    status === 503 ||
+    status === 504 ||
     msg.includes("resource exhausted") ||
     msg.includes("temporarily unavailable") ||
+    msg.includes("high demand") ||
+    msg.includes("unavailable") ||
     msg.includes("fetch failed") ||
-    msg.includes("econnreset")
+    msg.includes("econnreset") ||
+    msg.includes("timed out")
   );
 }
 

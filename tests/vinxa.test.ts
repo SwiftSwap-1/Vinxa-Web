@@ -675,3 +675,62 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
     globalThis.fetch = realFetch;
   }
 });
+
+test("Worker failover & client 405 static-host fallback: fails over to gemini-3.1-flash-lite on 503 and recovers from HTTP 405", async () => {
+  const realFetch = globalThis.fetch;
+  const workerCalls: string[] = [];
+
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/models/gemini-4-hydrogen:generateContent")) {
+      workerCalls.push("gemini-4-hydrogen");
+      return new Response(
+        JSON.stringify({ error: { message: "This model is currently experiencing high demand." } }),
+        { status: 503 }
+      );
+    }
+    if (url.includes("/models/gemini-3.1-flash-lite:generateContent")) {
+      workerCalls.push("gemini-3.1-flash-lite");
+      return new Response(
+        JSON.stringify({
+          candidates: [{ content: { parts: [{ text: "Fallback answer from flash-lite." }] } }],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url === "/api/gemini/qa") {
+      return new Response("", { status: 405 });
+    }
+    if (url === "https://mock-worker.test/api/gemini/qa") {
+      return new Response(JSON.stringify({ answer: "Worker answered after 405." }), { status: 200 });
+    }
+    return new Response("Not mocked", { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const env = { GEMINI_API_KEY: "test-key" };
+    const qaRes = await workerModule.fetch(
+      new Request("https://worker.test/api/gemini/qa", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ question: "What happened?", transcript: [] }),
+      }),
+      env
+    );
+    assert.equal(qaRes.status, 200);
+    const qaJson = (await qaRes.json()) as any;
+    assert.equal(qaJson.answer, "Fallback answer from flash-lite.");
+    assert.deepEqual(workerCalls, ["gemini-4-hydrogen", "gemini-3.1-flash-lite"]);
+
+    const clientData = await postGeminiApi<{ answer: string }>(
+      "/api/gemini/qa",
+      { "Content-Type": "application/json" },
+      { question: "Test", transcript: [] },
+      "QA failed.",
+      "https://mock-worker.test"
+    );
+    assert.equal(clientData.answer, "Worker answered after 405.");
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

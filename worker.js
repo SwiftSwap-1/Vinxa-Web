@@ -197,7 +197,16 @@ export default {
 
     try {
       if (path === "/api/health") {
-        return jsonResponse({ status: "ok", service: "Vinxa Live Cloudflare Worker" });
+        return jsonResponse({
+          status: "ok",
+          service: "Vinxa Live Cloudflare Worker",
+          version: "2026-12-03-r2",
+          models: {
+            transcribe: PRIMARY_TRANSCRIBE_MODEL,
+            primaryReasoning: PRIMARY_REASONING_MODEL,
+            fallbackReasoning: FALLBACK_REASONING_MODEL,
+          },
+        });
       }
 
       const contentLen = Number(request.headers.get("content-length") || 0);
@@ -261,14 +270,39 @@ export default {
             ...(Object.keys(genConfig).length > 0 ? { generationConfig: genConfig } : {}),
           };
 
-          const res = await fetch(endpoint, {
-            method: "POST",
-            headers: {
-              "Content-Type": "application/json",
-              "User-Agent": "aistudio-build",
-            },
-            body: JSON.stringify(payload),
-          });
+          let res;
+          try {
+            const fetchInit = {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                "User-Agent": "aistudio-build",
+              },
+              body: JSON.stringify(payload),
+              ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+                ? { signal: AbortSignal.timeout(15000) }
+                : {}),
+            };
+            res = await fetch(endpoint, fetchInit);
+          } catch (fetchErr) {
+            lastStatus = 504;
+            lastError =
+              fetchErr?.name === "TimeoutError" || fetchErr?.name === "AbortError"
+                ? `Upstream model ${model} timed out.`
+                : fetchErr?.message || "Failed to reach Gemini API.";
+            if (fallbackModel && model !== fallbackModel) {
+              model = fallbackModel;
+              continue;
+            }
+            if (attempt < 3) {
+              model = primaryModel;
+              await new Promise((r) => setTimeout(r, 350 * (attempt + 1)));
+              continue;
+            }
+            const err = new Error(lastError);
+            err.status = lastStatus;
+            throw err;
+          }
 
           const data = await res.json().catch(() => ({}));
           if (res.ok) {
@@ -277,17 +311,24 @@ export default {
 
           lastStatus = res.status;
           lastError = data?.error?.message || `Gemini API error (${res.status})`;
-          if (
-            fallbackModel &&
-            model !== fallbackModel &&
-            (res.status === 404 || res.status === 429 || res.status === 503)
-          ) {
+          const isTransient =
+            res.status === 404 ||
+            res.status === 429 ||
+            res.status === 502 ||
+            res.status === 503 ||
+            res.status === 504 ||
+            res.status === 524;
+
+          if (fallbackModel && model !== fallbackModel && isTransient) {
             model = fallbackModel;
-            await new Promise((r) => setTimeout(r, 250));
+            await new Promise((r) => setTimeout(r, 150));
             continue;
           }
-          if (attempt < 3 && (res.status === 429 || res.status === 503)) {
-            const delayMs = 500 * Math.pow(2, attempt) + Math.floor(Math.random() * 200);
+          if (attempt < 3 && (res.status === 429 || res.status >= 500)) {
+            if (fallbackModel && model === fallbackModel && attempt === 1) {
+              model = primaryModel;
+            }
+            const delayMs = 350 * (attempt + 1) + Math.floor(Math.random() * 150);
             await new Promise((r) => setTimeout(r, delayMs));
             continue;
           }

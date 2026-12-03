@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 
 export interface SavedMeetingTranscriptItem {
   id: string;
@@ -192,14 +192,20 @@ Follow these strict rules without exception:
     response = await ai.models.generateContent({
       model: "gemini-4-hydrogen",
       contents: prompt,
-      config: requestConfig,
+      config: {
+        ...requestConfig,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+      },
     });
   } catch (err: any) {
     const status = err?.status || err?.code;
     const message = String(err?.message || "");
     const shouldFallback =
       status === 404 ||
+      status === 429 ||
+      status === 502 ||
       status === 503 ||
+      status === 504 ||
       message.includes("NOT_FOUND") ||
       message.includes("not found") ||
       message.includes("UNAVAILABLE") ||

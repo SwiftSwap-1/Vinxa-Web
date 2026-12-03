@@ -739,7 +739,8 @@ function VinxaApp() {
         await syncMeetingsToServer(meetings);
         const results = await searchMeetingsApi(
           dedicatedSearchQuery,
-          dedicatedSearchSentiment
+          dedicatedSearchSentiment,
+          meetings
         );
         if (active) {
           setDedicatedSearchResults(results);
@@ -2213,27 +2214,45 @@ ${
     try {
       const res = await enableMeetingShareApi(meeting);
       const updated = res.meeting;
-      setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
-      setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       if (currentUser && db) {
-        await updateMeetingShareInFirestore(
-          currentUser.uid,
-          updated.id,
-          true,
-          res.token,
-          res.sharedAt
-        ).catch(() => {});
         const snapshotSource =
           selectedMeeting?.id === updated.id && selectedMeeting.transcript.length > updated.transcript.length
             ? { ...updated, transcript: selectedMeeting.transcript }
             : updated;
-        await publishSharedMeetingSnapshot(
-          currentUser.uid,
-          res.token,
-          res.sharedAt,
-          snapshotSource
-        ).catch(() => {});
+        if (res.usedFallback) {
+          await updateMeetingShareInFirestore(
+            currentUser.uid,
+            updated.id,
+            true,
+            res.token,
+            res.sharedAt
+          );
+          await publishSharedMeetingSnapshot(
+            currentUser.uid,
+            res.token,
+            res.sharedAt,
+            snapshotSource
+          );
+        } else {
+          await updateMeetingShareInFirestore(
+            currentUser.uid,
+            updated.id,
+            true,
+            res.token,
+            res.sharedAt
+          ).catch(() => {});
+          await publishSharedMeetingSnapshot(
+            currentUser.uid,
+            res.token,
+            res.sharedAt,
+            snapshotSource
+          ).catch(() => {});
+        }
+      } else if (res.usedFallback) {
+        throw new Error("Sign in with cloud sync enabled to publish a read-only share link.");
       }
+      setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
+      setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
     } catch (err: any) {
       setShareError(err?.message || "Could not create share link.");
     } finally {
@@ -2249,23 +2268,36 @@ ${
       (selectedMeeting?.id === meetingId ? selectedMeeting : null);
     const prevToken = existingTarget?.shareToken;
     try {
-      const res = await revokeMeetingShareApi(meetingId);
+      const res = await revokeMeetingShareApi(meetingId, existingTarget || undefined);
       const updated = res.meeting;
+      if (currentUser && db) {
+        if (res.usedFallback) {
+          await updateMeetingShareInFirestore(
+            currentUser.uid,
+            updated.id,
+            false,
+            "",
+            ""
+          );
+          if (prevToken) {
+            await revokeSharedMeetingSnapshot(prevToken);
+          }
+        } else {
+          await updateMeetingShareInFirestore(
+            currentUser.uid,
+            updated.id,
+            false,
+            "",
+            ""
+          ).catch(() => {});
+          if (prevToken) {
+            await revokeSharedMeetingSnapshot(prevToken).catch(() => {});
+          }
+        }
+      }
       setSelectedMeeting((prev) => (prev?.id === updated.id ? updated : prev));
       setMeetings((prev) => prev.map((m) => (m.id === updated.id ? updated : m)));
       setShareLinkCopied(false);
-      if (currentUser && db) {
-        await updateMeetingShareInFirestore(
-          currentUser.uid,
-          updated.id,
-          false,
-          "",
-          ""
-        ).catch(() => {});
-        if (prevToken) {
-          await revokeSharedMeetingSnapshot(prevToken).catch(() => {});
-        }
-      }
     } catch (err: any) {
       setShareError(err?.message || "Could not revoke share link.");
     } finally {
