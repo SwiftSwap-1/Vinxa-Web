@@ -913,3 +913,445 @@ test("Ask Meetings archive helpers: merges client + server archives and generate
   assert.equal(liveLinks.isLiveRoom, true);
   assert.equal(liveLinks.url, "https://vinxa.app/room/room-live-9");
 });
+
+// --- Audio Source Logic & Permission Scenarios (A–F) ---
+
+import {
+  AudioCapturePipeline,
+  acquireCombinedTabAndMic,
+  acquireMicrophoneStream,
+  getActiveCaptureStreamCount,
+  getPermissionRecoveryInstructions,
+  requestMicAccessForDeviceList,
+  stopAllActiveCaptureStreams,
+} from "../src/services/meetingCaptureClient";
+import type { CaptureSourcesSnapshot } from "../src/types/meeting";
+
+class FakeTrack {
+  id: string;
+  kind = "audio";
+  label: string;
+  deviceId?: string;
+  readyState: "live" | "ended" = "live";
+  enabled = true;
+  muted = false;
+  stoppedCount = 0;
+  private listeners = new Map<string, Set<() => void>>();
+
+  constructor(opts: { id: string; label: string; deviceId?: string; muted?: boolean }) {
+    this.id = opts.id;
+    this.label = opts.label;
+    this.deviceId = opts.deviceId;
+    this.muted = Boolean(opts.muted);
+  }
+
+  getSettings() {
+    return { deviceId: this.deviceId };
+  }
+
+  addEventListener(type: string, fn: () => void) {
+    if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+    this.listeners.get(type)!.add(fn);
+  }
+
+  removeEventListener(type: string, fn: () => void) {
+    this.listeners.get(type)?.delete(fn);
+  }
+
+  trigger(type: "ended" | "mute" | "unmute") {
+    if (type === "ended") this.readyState = "ended";
+    if (type === "mute") this.muted = true;
+    if (type === "unmute") this.muted = false;
+    this.listeners.get(type)?.forEach((fn) => fn());
+  }
+
+  stop() {
+    this.stoppedCount += 1;
+    this.readyState = "ended";
+  }
+}
+
+class FakeMediaStream {
+  private tracks: FakeTrack[];
+  constructor(tracks: FakeTrack[] = []) {
+    this.tracks = tracks;
+  }
+  getTracks() {
+    return [...this.tracks];
+  }
+  getAudioTracks() {
+    return this.tracks.filter((t) => t.kind === "audio");
+  }
+}
+
+class FakeAudioContext {
+  state: "running" | "suspended" | "closed" = "running";
+  sampleRate = 48000;
+  onstatechange: (() => void) | null = null;
+  connectedSources: Array<{ stream: MediaStream; tracks: FakeTrack[] }> = [];
+  destination = {};
+  private intervalHandle: ReturnType<typeof setInterval> | null = null;
+
+  async resume() {
+    if (this.state === "suspended") this.state = "running";
+  }
+
+  async close() {
+    this.state = "closed";
+    if (this.intervalHandle) {
+      clearInterval(this.intervalHandle);
+      this.intervalHandle = null;
+    }
+  }
+
+  createGain() {
+    return { gain: { value: 1 }, connect() {}, disconnect() {} };
+  }
+
+  createDynamicsCompressor() {
+    return {
+      threshold: { value: 0 },
+      knee: { value: 0 },
+      ratio: { value: 0 },
+      attack: { value: 0 },
+      release: { value: 0 },
+      connect() {},
+      disconnect() {},
+    };
+  }
+
+  createAnalyser() {
+    return {
+      fftSize: 128,
+      smoothingTimeConstant: 0.78,
+      frequencyBinCount: 64,
+      getByteFrequencyData(arr: Uint8Array) {
+        arr.fill(32);
+      },
+      getFloatTimeDomainData(arr: Float32Array) {
+        arr.fill(0.05);
+      },
+      connect() {},
+      disconnect() {},
+    };
+  }
+
+  createMediaStreamSource(stream: MediaStream) {
+    const tracks = (stream.getAudioTracks() as unknown) as FakeTrack[];
+    this.connectedSources.push({ stream, tracks });
+    return { connect() {}, disconnect() {} };
+  }
+
+  createMediaStreamDestination() {
+    return {
+      stream: new FakeMediaStream([
+        new FakeTrack({ id: "mix-dest-track", label: "Mixed Output" }),
+      ]) as unknown as MediaStream,
+    };
+  }
+
+  createScriptProcessor() {
+    const node: any = {
+      onaudioprocess: null as ((ev: any) => void) | null,
+      connect: () => {
+        if (this.intervalHandle) clearInterval(this.intervalHandle);
+        const frame = makeSineWave(220, this.sampleRate, 4096 / this.sampleRate, 0.12);
+        this.intervalHandle = setInterval(() => {
+          if (this.state !== "running" || !node.onaudioprocess) return;
+          node.onaudioprocess({
+            inputBuffer: {
+              getChannelData: () => frame,
+            },
+          });
+        }, 12);
+      },
+      disconnect: () => {
+        if (this.intervalHandle) {
+          clearInterval(this.intervalHandle);
+          this.intervalHandle = null;
+        }
+      },
+    };
+    return node;
+  }
+}
+
+const activeFakeContexts = new Set<FakeAudioContext>();
+
+class TrackedFakeAudioContext extends FakeAudioContext {
+  constructor() {
+    super();
+    activeFakeContexts.add(this);
+  }
+  override async close() {
+    activeFakeContexts.delete(this);
+    await super.close();
+  }
+}
+
+async function withAudioEnv(run: () => Promise<void>) {
+  const prevMediaStream = (globalThis as any).MediaStream;
+  const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  (globalThis as any).MediaStream = FakeMediaStream;
+  stopAllActiveCaptureStreams();
+  try {
+    await run();
+  } finally {
+    for (const c of Array.from(activeFakeContexts)) {
+      await c.close().catch(() => {});
+    }
+    stopAllActiveCaptureStreams();
+    (globalThis as any).MediaStream = prevMediaStream;
+    if (prevNav) {
+      Object.defineProperty(globalThis, "navigator", prevNav);
+    }
+  }
+}
+
+test("Scenario A: Browser tab audio + microphone voice combine into one synchronized pipeline without duplicate streams", async () => {
+  await withAudioEnv(async () => {
+    const tabTrack = new FakeTrack({ id: "tab-track-1", label: "Google Meet Tab" });
+    const micTrack = new FakeTrack({ id: "mic-track-1", label: "USB Headset Mic", deviceId: "mic-usb" });
+
+    let displayCalls = 0;
+    let micCalls = 0;
+
+    const outcome = await acquireCombinedTabAndMic({
+      deviceId: "mic-usb",
+      queryPermission: async () => "granted",
+      getDisplayMedia: async () => {
+        displayCalls += 1;
+        return new FakeMediaStream([tabTrack]) as unknown as MediaStream;
+      },
+      getUserMedia: async () => {
+        micCalls += 1;
+        return new FakeMediaStream([micTrack]) as unknown as MediaStream;
+      },
+    });
+
+    assert.equal(displayCalls, 1);
+    assert.equal(micCalls, 1);
+    assert.equal(outcome.stage, "ready");
+    assert.equal(getActiveCaptureStreamCount(), 2, "Both tab and mic streams stay tracked concurrently");
+
+    const ctx = new TrackedFakeAudioContext();
+    const snapshots: CaptureSourcesSnapshot[] = [];
+    const pipeline = new AudioCapturePipeline({
+      mode: "tab",
+      tabAcquired: outcome.tab,
+      micAcquired: outcome.mic,
+      initialMicPermission: "granted",
+      audioContext: ctx as unknown as AudioContext,
+      onSourcesChange: (snap) => snapshots.push(snap),
+      onChunk: () => {},
+    });
+
+    await pipeline.start();
+    const snap = pipeline.getSourcesSnapshot();
+    assert.equal(snap.mode, "tab");
+    assert.equal(snap.tab.active, true);
+    assert.equal(snap.microphone.active, true);
+    assert.equal(snap.combinedActive, true);
+    assert.equal(ctx.connectedSources.length, 2, "Tab and Mic attached once each without duplicates");
+    assert.equal(snapshots.some((s) => s.combinedActive), true);
+
+    // Muting mic in combined mode mutes ONLY mic while Tab audio stays active
+    pipeline.setMuted(true);
+    const mutedSnap = pipeline.getSourcesSnapshot();
+    assert.equal(mutedSnap.tab.active, true);
+    assert.equal(mutedSnap.microphone.state, "muted");
+    assert.equal(mutedSnap.microphone.active, false);
+    assert.equal(mutedSnap.combinedActive, false);
+
+    await pipeline.stop();
+    assert.equal(tabTrack.stoppedCount >= 1, true);
+    assert.equal(micTrack.stoppedCount >= 1, true);
+    assert.equal(getActiveCaptureStreamCount(), 0);
+  });
+});
+
+test("Scenario B: Browser tab audio without microphone permission falls back cleanly to Tab-Only mode", async () => {
+  await withAudioEnv(async () => {
+    const tabTrack = new FakeTrack({ id: "tab-track-2", label: "Zoom Web Tab" });
+    let userMediaCalls = 0;
+
+    // 1. Pre-denied mic permission does NOT spam getUserMedia and returns clear recovery choice
+    const outcome = await acquireCombinedTabAndMic({
+      queryPermission: async () => "denied",
+      getDisplayMedia: async () => new FakeMediaStream([tabTrack]) as unknown as MediaStream,
+      getUserMedia: async () => {
+        userMediaCalls += 1;
+        throw new Error("Should not prompt again when denied");
+      },
+    });
+
+    assert.equal(userMediaCalls, 0);
+    assert.equal(outcome.stage, "needs_mic_fallback");
+    assert.equal(outcome.micPermission, "denied");
+    assert.ok(outcome.reason.includes("Site settings"));
+
+    // 2. Starting pipeline with Tab Audio only marks Tab active and Microphone denied (never falsely combined)
+    const ctx = new TrackedFakeAudioContext();
+    const pipeline = new AudioCapturePipeline({
+      mode: "tab",
+      tabAcquired: outcome.tab,
+      micAcquired: null,
+      initialMicPermission: outcome.micPermission,
+      audioContext: ctx as unknown as AudioContext,
+      onChunk: () => {},
+    });
+
+    await pipeline.start();
+    const snap = pipeline.getSourcesSnapshot();
+    assert.equal(snap.tab.active, true);
+    assert.equal(snap.tab.state, "active");
+    assert.equal(snap.microphone.active, false);
+    assert.equal(snap.microphone.state, "denied");
+    assert.equal(snap.combinedActive, false);
+
+    await pipeline.stop();
+    assert.equal(getActiveCaptureStreamCount(), 0);
+  });
+});
+
+test("Scenario C: Microphone-only mode respects selected deviceId, never triggers tab sharing, and rejects muted/unverified mic", async () => {
+  await withAudioEnv(async () => {
+    const micTrack = new FakeTrack({
+      id: "mic-only-1",
+      label: "Studio Condenser",
+      deviceId: "dev-condenser-42",
+    });
+
+    let requestedConstraints: MediaStreamConstraints | undefined;
+    const acquired = await acquireMicrophoneStream("dev-condenser-42", {
+      getUserMedia: async (c) => {
+        requestedConstraints = c;
+        return new FakeMediaStream([micTrack]) as unknown as MediaStream;
+      },
+    });
+
+    assert.equal((requestedConstraints?.audio as MediaTrackConstraints)?.deviceId && (requestedConstraints?.audio as any).deviceId.exact, "dev-condenser-42");
+    assert.equal(acquired.deviceId, "dev-condenser-42");
+    assert.equal(acquired.sourceLabel, "Studio Condenser");
+
+    const ctx = new TrackedFakeAudioContext();
+    const pipeline = new AudioCapturePipeline({
+      mode: "microphone",
+      micAcquired: acquired,
+      initialMicPermission: "granted",
+      audioContext: ctx as unknown as AudioContext,
+      onChunk: () => {},
+    });
+
+    await pipeline.start();
+    const snap = pipeline.getSourcesSnapshot();
+    assert.equal(snap.mode, "microphone");
+    assert.equal(snap.tab.requested, false);
+    assert.equal(snap.tab.active, false);
+    assert.equal(snap.microphone.active, true);
+    assert.equal(snap.combinedActive, false);
+    await pipeline.stop();
+
+    // Also verify a hardware-muted mic fails verification and cleans up without entering active recording
+    const mutedTrack = new FakeTrack({
+      id: "mic-muted-1",
+      label: "Muted Mic",
+      muted: true,
+    });
+    const mutedAcq = await acquireMicrophoneStream(undefined, {
+      getUserMedia: async () => new FakeMediaStream([mutedTrack]) as unknown as MediaStream,
+    });
+    const failCtx = new TrackedFakeAudioContext();
+    const failPipeline = new AudioCapturePipeline({
+      mode: "microphone",
+      micAcquired: mutedAcq,
+      initialMicPermission: "granted",
+      audioContext: failCtx as unknown as AudioContext,
+      onChunk: () => {},
+    });
+
+    await assert.rejects(() => failPipeline.start(), /muted at the system or hardware level/i);
+    assert.equal(mutedTrack.stoppedCount >= 1, true);
+    assert.equal(getActiveCaptureStreamCount(), 0);
+  });
+});
+
+test("Scenario D: Denied microphone permission prevents unnecessary repeat prompts and returns clear recovery guidance", async () => {
+  await withAudioEnv(async () => {
+    let getUserMediaAttempts = 0;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        userAgent: "Mozilla/5.0 Chrome/130.0.0.0",
+        permissions: {
+          query: async () => ({ state: "denied" }),
+        },
+        mediaDevices: {
+          enumerateDevices: async () => [],
+          getUserMedia: async () => {
+            getUserMediaAttempts += 1;
+            const err = new Error("Permission denied");
+            err.name = "NotAllowedError";
+            throw err;
+          },
+        },
+      },
+    });
+
+    const res = await requestMicAccessForDeviceList();
+    assert.equal(res.permission, "denied");
+    assert.equal(getUserMediaAttempts, 0, "Should not prompt again once Permissions API reports denied");
+    assert.ok(res.error && res.error.includes("Microphone access is blocked"));
+    assert.ok(getPermissionRecoveryInstructions("microphone", "denied").includes("Allow"));
+  });
+});
+
+test("Scenario E & F: Tab sharing stopped mid-recording & full session stop clean up all tracks, nodes, and streams", async () => {
+  await withAudioEnv(async () => {
+    const tabTrack = new FakeTrack({ id: "tab-live-e", label: "Meet Call" });
+    const micTrack = new FakeTrack({ id: "mic-live-e", label: "Built-in Mic" });
+
+    const outcome = await acquireCombinedTabAndMic({
+      queryPermission: async () => "granted",
+      getDisplayMedia: async () => new FakeMediaStream([tabTrack]) as unknown as MediaStream,
+      getUserMedia: async () => new FakeMediaStream([micTrack]) as unknown as MediaStream,
+    });
+    assert.equal(outcome.stage, "ready");
+
+    const ctx = new TrackedFakeAudioContext();
+    let endedReason = "";
+    const latestSnapshots: CaptureSourcesSnapshot[] = [];
+
+    const pipeline = new AudioCapturePipeline({
+      mode: "tab",
+      tabAcquired: outcome.tab,
+      micAcquired: outcome.mic,
+      initialMicPermission: "granted",
+      audioContext: ctx as unknown as AudioContext,
+      onSourcesChange: (s) => latestSnapshots.push(s),
+      onStreamEnded: (reason) => {
+        endedReason = reason;
+      },
+      onChunk: () => {},
+    });
+
+    await pipeline.start();
+    assert.equal(pipeline.getSourcesSnapshot().combinedActive, true);
+
+    // Scenario E: User clicks Chrome's "Stop sharing" button on the shared browser tab
+    tabTrack.trigger("ended");
+    assert.equal(endedReason, "Browser tab sharing was stopped.");
+    const afterEndSnap = latestSnapshots[latestSnapshots.length - 1];
+    assert.equal(afterEndSnap.tab.active, false);
+    assert.equal(afterEndSnap.tab.state, "revoked");
+    assert.equal(afterEndSnap.microphone.active, false);
+    assert.equal(afterEndSnap.combinedActive, false);
+    assert.equal(micTrack.stoppedCount >= 1, true, "Mic stream stops when tab sharing stops");
+
+    // Scenario F: Pipeline stop guarantees full stream + AudioContext cleanup
+    await pipeline.stop();
+    assert.equal(ctx.state, "closed");
+    assert.equal(getActiveCaptureStreamCount(), 0);
+  });
+});
+

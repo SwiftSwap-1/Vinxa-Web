@@ -82,7 +82,10 @@ import {
 } from "./components/AskMeetingsDrawer";
 import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
-import { StartMeetingModal } from "./components/StartMeetingModal";
+import {
+  StartMeetingModal,
+  type PendingTabCaptureStep,
+} from "./components/StartMeetingModal";
 import { LiveMeetingStudio } from "./components/LiveMeetingStudio";
 import { SharedMeetingView } from "./components/SharedMeetingView";
 import { AudioWaveformBar } from "./components/AudioWaveformBar";
@@ -90,13 +93,17 @@ import {
   AudioCapturePipeline,
   EMPTY_SPECTRUM_BINS,
   MeetingCaptureSocket,
+  acquireCombinedTabAndMic,
   acquireMicrophoneStream,
-  acquireTabAudioStream,
+  classifyMediaErrorPermission,
+  createEmptySourcesSnapshot,
+  getPermissionRecoveryInstructions,
   listAudioInputDevices,
   queryMicrophonePermission,
   requestMicAccessForDeviceList,
   startMicrophoneInputTest,
   stopAllActiveCaptureStreams,
+  stopStreamTracks,
   unlockAudioContextSync,
   type AcquiredCaptureStream,
   type AudioInputDeviceOption,
@@ -142,10 +149,12 @@ import {
 } from "./services/firestoreMeetings";
 import type {
   CaptureSource,
+  CaptureSourcesSnapshot,
   InterimTranscriptState,
   LiveIntelligence,
   MeetingRecord,
   MeetingSummaryReport,
+  PermissionStatus,
   RecordingLifecycleState,
   SearchResultItem,
   ServerWsMessage,
@@ -658,6 +667,7 @@ function VinxaApp() {
   const [launchTitle, setLaunchTitle] = useState("");
   const [launchBusySource, setLaunchBusySource] = useState<CaptureSource | null>(null);
   const [launchError, setLaunchError] = useState("");
+  const [pendingTabStep, setPendingTabStep] = useState<PendingTabCaptureStep | null>(null);
   const [liveAlert, setLiveAlert] = useState<{ title: string; source: CaptureSource } | null>(
     null
   );
@@ -680,6 +690,9 @@ function VinxaApp() {
   );
   const [sourceLabel, setSourceLabel] = useState<string>(() =>
     initialActiveRoom?.sourceLabel || "Microphone"
+  );
+  const [captureSources, setCaptureSources] = useState<CaptureSourcesSnapshot>(() =>
+    createEmptySourcesSnapshot(initialActiveRoom?.captureSource || "microphone")
   );
   const [hasActiveAudio, setHasActiveAudio] = useState(false);
   const [spectrumBins, setSpectrumBins] = useState<number[]>(EMPTY_SPECTRUM_BINS);
@@ -739,6 +752,14 @@ function VinxaApp() {
   const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const pipelineRef = useRef<AudioCapturePipeline | null>(null);
   const socketRef = useRef<MeetingCaptureSocket | null>(null);
+  const pendingTabCaptureRef = useRef<{
+    tab: AcquiredCaptureStream;
+    audioContext: AudioContext | null;
+    title: string;
+    micDeviceId?: string;
+    micDeviceLabel?: string;
+    cleanupTrackListener?: () => void;
+  } | null>(null);
   const sessionIdRef = useRef<string>(initialActiveRoom?.sessionId || "");
   const lastChunkSeqRef = useRef<number>(0);
   const captureLockRef = useRef<boolean>(false);
@@ -980,17 +1001,18 @@ function VinxaApp() {
     const autoResumeMic = async () => {
       if (captureLockRef.current) return;
       const perm = await queryMicrophonePermission().catch(() => "unknown" as const);
-      if (cancelled || perm === "denied" || perm === "unsupported") return;
+      // Only silently auto-resume after reload when microphone permission is already granted
+      if (cancelled || perm !== "granted") return;
       if (pipelineRef.current || sessionIdRef.current !== activeId) return;
 
       captureLockRef.current = true;
       try {
         const acquired = await acquireMicrophoneStream(defaultMicDeviceId || undefined);
         if (cancelled || sessionIdRef.current !== activeId) {
-          acquired.fullStream.getTracks().forEach((t) => t.stop());
+          stopStreamTracks(acquired.fullStream);
           return;
         }
-        await attachAudioPipeline(acquired, "microphone", null);
+        await attachAudioPipeline(acquired, "microphone", null, undefined, "granted");
         if (cancelled || sessionIdRef.current !== activeId) return;
         setSourceLabel(acquired.sourceLabel);
         setRecordingState("recording");
@@ -1182,6 +1204,7 @@ function VinxaApp() {
         meetingTitleRef.current = snapshot.meetingTitle;
         setCaptureSource(snapshot.captureSource);
         captureSourceRef.current = snapshot.captureSource;
+        setCaptureSources(createEmptySourcesSnapshot(snapshot.captureSource));
         setSourceLabel(snapshot.sourceLabel || "Microphone");
         setSpeakers(snapshot.speakers || []);
         speakersRef.current = snapshot.speakers || [];
@@ -2073,13 +2096,32 @@ function VinxaApp() {
     }
   };
 
+  const clearPendingTabCapture = (stopStreams = true) => {
+    const pending = pendingTabCaptureRef.current;
+    if (!pending) return;
+    pendingTabCaptureRef.current = null;
+    try {
+      pending.cleanupTrackListener?.();
+    } catch {}
+    if (stopStreams) {
+      stopStreamTracks(pending.tab.fullStream);
+      stopStreamTracks(pending.tab.audioStream);
+      if (pending.audioContext && pending.audioContext.state !== "closed") {
+        pending.audioContext.close().catch(() => {});
+      }
+    }
+  };
+
   const handleLogout = async () => {
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
     await pipelineRef.current?.stop().catch(() => {});
     pipelineRef.current = null;
     socketRef.current?.close();
     socketRef.current = null;
     await stopMicTestRef.current?.().catch(() => {});
     stopMicTestRef.current = null;
+    stopAllActiveCaptureStreams();
     clearSavedActiveRoom(sessionIdRef.current || undefined);
     sessionIdRef.current = "";
     try {
@@ -2092,6 +2134,7 @@ function VinxaApp() {
     setPendingRoomId(null);
     setPendingReviewId(null);
     setHasActiveAudio(false);
+    setCaptureSources(createEmptySourcesSnapshot("microphone"));
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setRecordingState("idle");
     recordingStateRef.current = "idle";
@@ -2112,7 +2155,30 @@ function VinxaApp() {
 
   // --- Unified 10-State Recording Engine ---
 
+  const isLiveRecordingSessionActive = (): boolean => {
+    const st = recordingStateRef.current;
+    return (
+      Boolean(pipelineRef.current) ||
+      st === "requesting_permission" ||
+      st === "connecting" ||
+      st === "recording" ||
+      st === "reconnecting" ||
+      st === "paused" ||
+      st === "stopping" ||
+      st === "processing"
+    );
+  };
+
   const openStartMeetingPopup = (presetTitle?: string) => {
+    if (isLiveRecordingSessionActive() && sessionIdRef.current) {
+      navigateToView("live", { roomId: sessionIdRef.current });
+      setStudioError(
+        "A recording session is already active. Stop or finish this meeting before starting another."
+      );
+      return;
+    }
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
     setLaunchTitle(presetTitle || `Team Sync — ${new Date().toLocaleDateString()}`);
     setLaunchError("");
     setLaunchBusySource(null);
@@ -2200,20 +2266,52 @@ function VinxaApp() {
   const attachAudioPipeline = async (
     acquired: AcquiredCaptureStream,
     source: CaptureSource,
-    audioContext?: AudioContext | null
+    audioContext?: AudioContext | null,
+    micAcquiredForTab?: AcquiredCaptureStream | null,
+    initialMicPermission?: PermissionStatus
   ) => {
     if (pipelineRef.current) {
       await pipelineRef.current.stop().catch(() => {});
       pipelineRef.current = null;
     }
 
-    setHasActiveAudio(true);
+    setHasActiveAudio(false);
     setStreamEndedReason("");
     setInterruptionReason("");
+    setCaptureSources(createEmptySourcesSnapshot(source));
 
     const pipeline = new AudioCapturePipeline({
-      acquired,
+      mode: source,
+      tabAcquired: source === "tab" ? acquired : null,
+      micAcquired: source === "tab" ? micAcquiredForTab || null : acquired,
+      initialMicPermission,
       audioContext,
+      onSourcesChange: (snapshot) => {
+        setCaptureSources(snapshot);
+        setHasActiveAudio(snapshot.tab.active || snapshot.microphone.active);
+      },
+      onSourceEvent: (ev) => {
+        const timeStr = new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+          second: "2-digit",
+        });
+        if (ev.kind === "disconnected" || ev.kind === "revoked") {
+          setStudioError(ev.message);
+        } else if (ev.kind === "reconnected") {
+          setStudioError("");
+        }
+        setTranscript((prev) => [
+          ...prev,
+          {
+            id: `sys-src-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+            speaker: "System",
+            text: ev.message,
+            timestamp: timeStr,
+            isSystemNote: true,
+          },
+        ]);
+      },
       onChunk: async (chunk) => {
         lastChunkSeqRef.current = chunk.seq;
         if (socketRef.current && socketRef.current.isOpen()) {
@@ -2356,6 +2454,9 @@ function VinxaApp() {
 
     await pipeline.start();
     pipelineRef.current = pipeline;
+    const snap = pipeline.getSourcesSnapshot();
+    setCaptureSources(snap);
+    setHasActiveAudio(snap.tab.active || snap.microphone.active);
   };
 
   const beginLiveSessionWithStream = async (
@@ -2363,7 +2464,9 @@ function VinxaApp() {
     source: CaptureSource,
     sourceName: string,
     acquired: AcquiredCaptureStream,
-    audioContext?: AudioContext | null
+    audioContext?: AudioContext | null,
+    micAcquiredForTab?: AcquiredCaptureStream | null,
+    initialMicPermission?: PermissionStatus
   ) => {
     await pipelineRef.current?.stop().catch(() => {});
     socketRef.current?.close();
@@ -2380,6 +2483,7 @@ function VinxaApp() {
     setCaptureSource(source);
     captureSourceRef.current = source;
     setSourceLabel(sourceName);
+    setCaptureSources(createEmptySourcesSnapshot(source));
     setSpeakers([]);
     speakersRef.current = [];
     setTranscript([]);
@@ -2447,15 +2551,29 @@ function VinxaApp() {
     socket.connect();
 
     try {
-      await attachAudioPipeline(acquired, source, audioContext);
+      await attachAudioPipeline(
+        acquired,
+        source,
+        audioContext,
+        micAcquiredForTab,
+        initialMicPermission
+      );
     } catch (err) {
       socket.close();
       socketRef.current = null;
       sessionIdRef.current = "";
+      stopStreamTracks(acquired.fullStream);
+      stopStreamTracks(acquired.audioStream);
+      if (micAcquiredForTab) {
+        stopStreamTracks(micAcquiredForTab.fullStream);
+        stopStreamTracks(micAcquiredForTab.audioStream);
+      }
       stopAllActiveCaptureStreams();
       if (audioContext && audioContext.state !== "closed") {
         audioContext.close().catch(() => {});
       }
+      setHasActiveAudio(false);
+      setCaptureSources(createEmptySourcesSnapshot(source));
       throw err;
     }
 
@@ -2489,6 +2607,7 @@ function VinxaApp() {
 
     setRecordingState("recording");
     setShowStartModal(false);
+    setPendingTabStep(null);
     setLiveAlert({ title, source });
     saveActiveRoom({
       sessionId: roomId,
@@ -2516,23 +2635,90 @@ function VinxaApp() {
     navigateToView("live", { roomId });
   };
 
-  const handleStartTabCapture = async (title: string) => {
+  const watchPendingTabEnded = (tab: AcquiredCaptureStream): (() => void) => {
+    const cleanups: Array<() => void> = [];
+    for (const track of tab.fullStream.getTracks()) {
+      const onEnded = () => {
+        if (!pendingTabCaptureRef.current) return;
+        clearPendingTabCapture(true);
+        setPendingTabStep(null);
+        setLaunchBusySource(null);
+        setRecordingState("idle");
+        setLaunchError(
+          "Browser tab sharing was stopped before recording started. Select a tab again to record."
+        );
+      };
+      track.addEventListener("ended", onEnded);
+      cleanups.push(() => track.removeEventListener("ended", onEnded));
+    }
+    return () => {
+      cleanups.forEach((fn) => fn());
+    };
+  };
+
+  const handleStartTabCapture = async (
+    title: string,
+    micDeviceId?: string,
+    micDeviceLabel?: string
+  ) => {
     if (captureLockRef.current) return;
+    if (isLiveRecordingSessionActive()) {
+      setLaunchError(
+        "A recording session is already running. Stop the current meeting before starting another."
+      );
+      return;
+    }
     captureLockRef.current = true;
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
     const unlockedCtx = unlockAudioContextSync();
     setLaunchBusySource("tab");
     setLaunchError("");
     setRecordingState("requesting_permission");
     try {
-      const acquired = await acquireTabAudioStream();
-      await beginLiveSessionWithStream(
+      const resolvedDeviceId = micDeviceId || defaultMicDeviceId || undefined;
+      const outcome = await acquireCombinedTabAndMic({
+        deviceId: resolvedDeviceId,
+        autoRequestMicIfPrompt: false,
+      });
+
+      if (outcome.stage === "ready") {
+        await beginLiveSessionWithStream(
+          title,
+          "tab",
+          outcome.mic.sourceLabel || outcome.tab.sourceLabel,
+          outcome.tab,
+          unlockedCtx,
+          outcome.mic,
+          "granted"
+        );
+        return;
+      }
+
+      const cleanupTrackListener = watchPendingTabEnded(outcome.tab);
+      pendingTabCaptureRef.current = {
+        tab: outcome.tab,
+        audioContext: unlockedCtx,
         title,
-        "tab",
-        acquired.sourceLabel,
-        acquired,
-        unlockedCtx
-      );
+        micDeviceId: resolvedDeviceId,
+        micDeviceLabel,
+        cleanupTrackListener,
+      };
+      setPendingTabStep({
+        stage:
+          outcome.stage === "needs_mic_fallback"
+            ? "mic_fallback_choice"
+            : "explain_mic_permission",
+        title,
+        tabLabel: outcome.tab.sourceLabel,
+        micPermission: outcome.micPermission,
+        micDeviceId: resolvedDeviceId,
+        micDeviceLabel,
+        reason: outcome.stage === "needs_mic_fallback" ? outcome.reason : undefined,
+      });
+      setRecordingState("idle");
     } catch (err: any) {
+      clearPendingTabCapture(true);
       if (unlockedCtx && unlockedCtx.state !== "closed") {
         unlockedCtx.close().catch(() => {});
       }
@@ -2544,18 +2730,187 @@ function VinxaApp() {
     }
   };
 
+  const handleConfirmPendingTabAllowMic = async () => {
+    const pending = pendingTabCaptureRef.current;
+    if (!pending || captureLockRef.current) return;
+    const tabAlive = pending.tab.audioStream
+      .getAudioTracks()
+      .some((t) => t.readyState === "live");
+    if (!tabAlive) {
+      clearPendingTabCapture(true);
+      setPendingTabStep(null);
+      setLaunchError("Shared browser tab was closed. Please choose your tab again.");
+      return;
+    }
+
+    captureLockRef.current = true;
+    setLaunchBusySource("tab");
+    setLaunchError("");
+    setRecordingState("requesting_permission");
+    try {
+      const currentPerm = await queryMicrophonePermission().catch(() => "unknown" as const);
+      if (
+        currentPerm === "denied" ||
+        currentPerm === "revoked" ||
+        currentPerm === "unsupported"
+      ) {
+        setPendingTabStep((prev) =>
+          prev
+            ? {
+                ...prev,
+                stage: "mic_fallback_choice",
+                micPermission: currentPerm,
+                reason: getPermissionRecoveryInstructions("microphone", currentPerm),
+              }
+            : null
+        );
+        setRecordingState("idle");
+        return;
+      }
+
+      let mic: AcquiredCaptureStream;
+      try {
+        mic = await acquireMicrophoneStream(pending.micDeviceId, {
+          preserveExistingStreams: true,
+        });
+      } catch (micErr: any) {
+        const perm = classifyMediaErrorPermission(micErr, "microphone");
+        const finalPerm: PermissionStatus = perm !== "unknown" ? perm : "unavailable";
+        setPendingTabStep((prev) =>
+          prev
+            ? {
+                ...prev,
+                stage: "mic_fallback_choice",
+                micPermission: finalPerm,
+                reason:
+                  micErr?.message ||
+                  getPermissionRecoveryInstructions("microphone", finalPerm),
+              }
+            : null
+        );
+        setRecordingState("idle");
+        return;
+      }
+
+      pending.cleanupTrackListener?.();
+      pendingTabCaptureRef.current = null;
+      await beginLiveSessionWithStream(
+        pending.title,
+        "tab",
+        mic.sourceLabel || pending.tab.sourceLabel,
+        pending.tab,
+        pending.audioContext,
+        mic,
+        "granted"
+      );
+    } catch (err: any) {
+      clearPendingTabCapture(true);
+      setPendingTabStep(null);
+      setLaunchError(err?.message || "Unable to start combined recording.");
+      setRecordingState("idle");
+    } finally {
+      setLaunchBusySource(null);
+      captureLockRef.current = false;
+    }
+  };
+
+  const handleConfirmPendingTabOnly = async () => {
+    const pending = pendingTabCaptureRef.current;
+    if (!pending || captureLockRef.current) return;
+    const tabAlive = pending.tab.audioStream
+      .getAudioTracks()
+      .some((t) => t.readyState === "live");
+    if (!tabAlive) {
+      clearPendingTabCapture(true);
+      setPendingTabStep(null);
+      setLaunchError("Shared browser tab was closed. Please choose your tab again.");
+      return;
+    }
+
+    const currentMicPerm = pendingTabStep?.micPermission || "denied";
+    captureLockRef.current = true;
+    setLaunchBusySource("tab");
+    setLaunchError("");
+    try {
+      pending.cleanupTrackListener?.();
+      pendingTabCaptureRef.current = null;
+      await beginLiveSessionWithStream(
+        pending.title,
+        "tab",
+        pending.tab.sourceLabel,
+        pending.tab,
+        pending.audioContext,
+        null,
+        currentMicPerm
+      );
+    } catch (err: any) {
+      setPendingTabStep(null);
+      setLaunchError(err?.message || "Unable to start browser tab capture.");
+      setRecordingState("idle");
+    } finally {
+      setLaunchBusySource(null);
+      captureLockRef.current = false;
+    }
+  };
+
+  const handleRetryPendingTabMicCheck = async () => {
+    const pending = pendingTabCaptureRef.current;
+    if (!pending || captureLockRef.current) return;
+    const res = await requestMicAccessForDeviceList();
+    if (res.permission === "granted") {
+      await handleConfirmPendingTabAllowMic();
+      return;
+    }
+    setPendingTabStep((prev) =>
+      prev
+        ? {
+            ...prev,
+            stage: "mic_fallback_choice",
+            micPermission: res.permission,
+            reason:
+              res.error ||
+              getPermissionRecoveryInstructions("microphone", res.permission),
+          }
+        : null
+    );
+  };
+
+  const handleCancelPendingTabStep = () => {
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
+    setLaunchBusySource(null);
+    setLaunchError("");
+    setRecordingState("idle");
+  };
+
   const handleStartMicCapture = async (
     title: string,
     deviceId?: string,
     deviceLabel?: string
   ) => {
     if (captureLockRef.current) return;
+    if (isLiveRecordingSessionActive()) {
+      setLaunchError(
+        "A recording session is already running. Stop the current meeting before starting another."
+      );
+      return;
+    }
     captureLockRef.current = true;
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
     const unlockedCtx = unlockAudioContextSync();
     setLaunchBusySource("microphone");
     setLaunchError("");
     setRecordingState("requesting_permission");
     try {
+      const currentPerm = await queryMicrophonePermission().catch(() => "unknown" as const);
+      if (
+        currentPerm === "denied" ||
+        currentPerm === "revoked" ||
+        currentPerm === "unsupported"
+      ) {
+        throw new Error(getPermissionRecoveryInstructions("microphone", currentPerm));
+      }
       const acquired = await acquireMicrophoneStream(
         deviceId || defaultMicDeviceId || undefined
       );
@@ -2564,7 +2919,9 @@ function VinxaApp() {
         "microphone",
         deviceLabel || acquired.sourceLabel,
         acquired,
-        unlockedCtx
+        unlockedCtx,
+        null,
+        "granted"
       );
     } catch (err: any) {
       if (unlockedCtx && unlockedCtx.state !== "closed") {
@@ -2584,9 +2941,19 @@ function VinxaApp() {
     const unlockedCtx = unlockAudioContextSync();
     setStudioError("");
     try {
-      const acquired = await acquireTabAudioStream();
-      await attachAudioPipeline(acquired, "tab", unlockedCtx);
-      setSourceLabel(acquired.sourceLabel);
+      const outcome = await acquireCombinedTabAndMic({
+        deviceId: defaultMicDeviceId || undefined,
+        autoRequestMicIfPrompt: false,
+      });
+      const micForTab = outcome.stage === "ready" ? outcome.mic : null;
+      await attachAudioPipeline(
+        outcome.tab,
+        "tab",
+        unlockedCtx,
+        micForTab,
+        outcome.micPermission
+      );
+      setSourceLabel(micForTab?.sourceLabel || outcome.tab.sourceLabel);
       setRecordingState("recording");
       setStreamEndedReason("");
     } catch (err: any) {
@@ -2599,6 +2966,28 @@ function VinxaApp() {
     }
   };
 
+  const handleConnectMicInLiveStudio = async () => {
+    if (!pipelineRef.current || captureSource !== "tab" || captureLockRef.current) return;
+    captureLockRef.current = true;
+    setStudioError("");
+    try {
+      const perm = await queryMicrophonePermission().catch(() => "unknown" as const);
+      if (perm === "denied" || perm === "revoked" || perm === "unsupported") {
+        setStudioError(getPermissionRecoveryInstructions("microphone", perm));
+        return;
+      }
+      const mic = await acquireMicrophoneStream(defaultMicDeviceId || undefined, {
+        preserveExistingStreams: true,
+      });
+      pipelineRef.current.attachMicrophone(mic);
+      setIsMicMuted(false);
+    } catch (err: any) {
+      setStudioError(err?.message || "Could not connect microphone to this meeting.");
+    } finally {
+      captureLockRef.current = false;
+    }
+  };
+
   const handleResumeMicAudio = async (deviceId?: string) => {
     if (captureLockRef.current) return;
     captureLockRef.current = true;
@@ -2606,10 +2995,14 @@ function VinxaApp() {
     const unlockedCtx = unlockAudioContextSync();
     setStudioError("");
     try {
+      const perm = await queryMicrophonePermission().catch(() => "unknown" as const);
+      if (perm === "denied" || perm === "revoked" || perm === "unsupported") {
+        throw new Error(getPermissionRecoveryInstructions("microphone", perm));
+      }
       const acquired = await acquireMicrophoneStream(
         deviceId || defaultMicDeviceId || undefined
       );
-      await attachAudioPipeline(acquired, "microphone", unlockedCtx);
+      await attachAudioPipeline(acquired, "microphone", unlockedCtx, null, "granted");
       setSourceLabel(acquired.sourceLabel);
       setRecordingState("recording");
       setStreamEndedReason("");
@@ -2974,10 +3367,14 @@ function VinxaApp() {
     setInterimTranscript(null);
 
     const activeRoomId = sessionIdRef.current;
+    clearPendingTabCapture(true);
+    setPendingTabStep(null);
     const recordedAudio: RecordedAudioResult | null =
       (await pipelineRef.current?.stop().catch(() => null)) || null;
     pipelineRef.current = null;
+    stopAllActiveCaptureStreams();
     setHasActiveAudio(false);
+    setCaptureSources(createEmptySourcesSnapshot(captureSourceRef.current));
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setLiveRmsLevel(0);
     setInterruptionReason("");
@@ -3499,12 +3896,16 @@ ${
       }
       await pipelineRef.current?.stop().catch(() => {});
       pipelineRef.current = null;
+      clearPendingTabCapture(true);
+      setPendingTabStep(null);
+      stopAllActiveCaptureStreams();
       socketRef.current?.close();
       socketRef.current = null;
       sessionIdRef.current = "";
       manualPausedRoomRef.current = false;
       setPendingRoomId(null);
       setHasActiveAudio(false);
+      setCaptureSources(createEmptySourcesSnapshot("microphone"));
       setSpectrumBins(EMPTY_SPECTRUM_BINS);
       setLiveRmsLevel(0);
       setInterimTranscript(null);
@@ -4879,6 +5280,7 @@ ${
                 onChangeTitle={handleTitleChangeInStudio}
                 captureSource={captureSource}
                 sourceLabel={sourceLabel}
+                captureSources={captureSources}
                 hasActiveAudio={hasActiveAudio}
                 spectrumBins={spectrumBins}
                 liveRmsLevel={liveRmsLevel}
@@ -4899,6 +5301,7 @@ ${
                 onToggleMute={handleToggleMute}
                 onReshareTab={handleReshareTabAudio}
                 onResumeAudio={handleResumeAudio}
+                onConnectMic={handleConnectMicInLiveStudio}
                 onDeleteRoom={() => {
                   const activeId = sessionIdRef.current || pendingRoomId;
                   if (activeId) handleDeleteMeeting(activeId);
@@ -6707,8 +7110,17 @@ ${
         defaultMicDeviceId={defaultMicDeviceId}
         busySource={launchBusySource}
         errorMessage={launchError}
+        pendingTabStep={pendingTabStep}
+        onConfirmPendingTabAllowMic={handleConfirmPendingTabAllowMic}
+        onConfirmPendingTabOnly={handleConfirmPendingTabOnly}
+        onRetryPendingTabMicCheck={handleRetryPendingTabMicCheck}
+        onCancelPendingTabStep={handleCancelPendingTabStep}
         onClose={() => {
-          if (launchBusySource === null) setShowStartModal(false);
+          if (launchBusySource === null) {
+            clearPendingTabCapture(true);
+            setPendingTabStep(null);
+            setShowStartModal(false);
+          }
         }}
         onClearError={() => setLaunchError("")}
         onStartTabCapture={handleStartTabCapture}

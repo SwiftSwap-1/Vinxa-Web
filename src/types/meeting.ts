@@ -1,5 +1,43 @@
 export type CaptureSource = "tab" | "microphone";
 
+export type PermissionStatus =
+  | "unknown"
+  | "prompt"
+  | "granted"
+  | "denied"
+  | "unavailable"
+  | "revoked"
+  | "unsupported";
+
+export type SourceTrackState =
+  | "off"
+  | "requesting"
+  | "active"
+  | "muted"
+  | "paused"
+  | "denied"
+  | "unavailable"
+  | "revoked"
+  | "disconnected";
+
+export interface SourceChannelStatus {
+  requested: boolean;
+  active: boolean;
+  state: SourceTrackState;
+  label: string;
+  deviceId?: string;
+  permission: PermissionStatus;
+  rmsLevel: number;
+  soundDetected: boolean;
+}
+
+export interface CaptureSourcesSnapshot {
+  mode: CaptureSource;
+  tab: SourceChannelStatus;
+  microphone: SourceChannelStatus;
+  combinedActive: boolean;
+}
+
 export type RecordingLifecycleState =
   | "idle"
   | "requesting_permission"

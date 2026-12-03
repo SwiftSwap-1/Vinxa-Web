@@ -27,9 +27,11 @@ import { SpeakerPill } from "./SpeakerPill";
 import type { WsConnectionState } from "../services/meetingCaptureClient";
 import type {
   CaptureSource,
+  CaptureSourcesSnapshot,
   InterimTranscriptState,
   LiveIntelligence,
   RecordingLifecycleState,
+  SourceTrackState,
   TranscriptItem,
 } from "../types/meeting";
 
@@ -38,6 +40,7 @@ interface LiveMeetingStudioProps {
   onChangeTitle: (title: string) => void;
   captureSource: CaptureSource;
   sourceLabel: string;
+  captureSources?: CaptureSourcesSnapshot;
   hasActiveAudio: boolean;
   spectrumBins: number[];
   liveRmsLevel: number;
@@ -68,6 +71,7 @@ interface LiveMeetingStudioProps {
   onToggleHighlight: (itemId: string, highlighted: boolean) => void;
   onAddManualUtterance: (speaker: string, text: string) => void;
   onResumeAudio?: () => void;
+  onConnectMic?: () => Promise<void>;
   onDeleteRoom?: () => void;
 }
 
@@ -88,6 +92,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onChangeTitle,
   captureSource,
   sourceLabel,
+  captureSources,
   hasActiveAudio,
   spectrumBins,
   liveRmsLevel,
@@ -113,12 +118,14 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onToggleHighlight,
   onAddManualUtterance,
   onResumeAudio,
+  onConnectMic,
   onDeleteRoom,
 }) => {
   const [manualText, setManualText] = useState("");
   const [manualSpeaker, setManualSpeaker] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
+  const [connectingMicBusy, setConnectingMicBusy] = useState(false);
   const [mobilePanel, setMobilePanel] = useState<
     "participants" | "transcript" | "intelligence"
   >("transcript");
@@ -136,6 +143,98 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   const lastSpokenItem = spokenTranscript[spokenTranscript.length - 1];
   const activeSpeakerName = lastSpokenItem?.speaker || "";
   const isSoundActive = !isPaused && !isMuted && hasActiveAudio && liveRmsLevel >= 0.0028;
+
+  const formatTrackState = (state: SourceTrackState | undefined, requested: boolean): string => {
+    if (!requested) return "Not Used";
+    switch (state) {
+      case "active":
+        return "Active";
+      case "paused":
+        return "Paused";
+      case "muted":
+        return "Muted";
+      case "denied":
+        return "Denied";
+      case "revoked":
+        return "Revoked";
+      case "unavailable":
+        return "Unavailable";
+      case "disconnected":
+        return "Disconnected";
+      case "requesting":
+        return "Requesting";
+      default:
+        return "Off";
+    }
+  };
+
+  const trackStateClasses = (state: SourceTrackState | undefined, requested: boolean): string => {
+    if (!requested) {
+      return "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 text-zinc-500 dark:text-zinc-400";
+    }
+    switch (state) {
+      case "active":
+        return "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      case "paused":
+      case "muted":
+      case "requesting":
+        return "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300";
+      case "denied":
+      case "revoked":
+      case "unavailable":
+      case "disconnected":
+        return "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300";
+      default:
+        return "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-600 dark:text-zinc-400";
+    }
+  };
+
+  const effectiveTabState: SourceTrackState =
+    captureSource !== "tab"
+      ? "off"
+      : captureSources?.tab.state || (isPaused ? "paused" : hasActiveAudio ? "active" : "off");
+
+  const effectiveMicState: SourceTrackState =
+    captureSources?.microphone.state ||
+    (captureSource === "microphone"
+      ? isPaused
+        ? "paused"
+        : isMuted
+        ? "muted"
+        : hasActiveAudio
+        ? "active"
+        : "off"
+      : "off");
+
+  const isCombinedRecording = Boolean(
+    captureSource === "tab" &&
+      captureSources?.combinedActive &&
+      effectiveTabState === "active" &&
+      effectiveMicState === "active" &&
+      hasActiveAudio &&
+      !isPaused &&
+      !isMuted
+  );
+
+  const micAttachedForMute =
+    captureSource === "microphone" ||
+    effectiveMicState === "active" ||
+    effectiveMicState === "muted";
+
+  const waveformMuted =
+    captureSource === "microphone"
+      ? isMuted
+      : effectiveTabState !== "active" && isMuted;
+
+  const handleConnectMicClick = async () => {
+    if (!onConnectMic || connectingMicBusy) return;
+    setConnectingMicBusy(true);
+    try {
+      await onConnectMic();
+    } finally {
+      setConnectingMicBusy(false);
+    }
+  };
 
   useEffect(() => {
     if (!manualSpeaker && speakers.length > 0) {
@@ -261,17 +360,53 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             className="flex-1 min-w-[180px] max-w-md px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
           />
 
-          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap max-w-[230px]">
-            {captureSource === "tab" ? (
-              <Monitor className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
-            ) : (
-              <Mic className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              title={
+                captureSource === "tab"
+                  ? `Tab Audio (${captureSources?.tab.label || "Browser Tab"}): ${formatTrackState(effectiveTabState, true)}`
+                  : "Tab sharing is not requested in Microphone-only mode"
+              }
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs whitespace-nowrap max-w-[200px] ${trackStateClasses(
+                effectiveTabState,
+                captureSource === "tab"
+              )}`}
+            >
+              <Monitor className="w-3.5 h-3.5 shrink-0" />
+              <span className="font-medium truncate">
+                Tab:{" "}
+                {captureSource === "tab"
+                  ? formatTrackState(effectiveTabState, true)
+                  : "Off"}
+              </span>
+            </div>
+
+            <div
+              title={`Microphone (${captureSources?.microphone.label || sourceLabel || "Microphone"}): ${formatTrackState(effectiveMicState, true)}`}
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs whitespace-nowrap max-w-[220px] ${trackStateClasses(
+                effectiveMicState,
+                true
+              )}`}
+            >
+              {effectiveMicState === "muted" ||
+              effectiveMicState === "denied" ||
+              effectiveMicState === "revoked" ||
+              effectiveMicState === "disconnected" ? (
+                <MicOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <Mic className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="font-medium truncate">
+                Mic: {formatTrackState(effectiveMicState, true)}
+              </span>
+            </div>
+
+            {isCombinedRecording && (
+              <span className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-indigo-500/30 bg-indigo-500/10 text-[11px] font-medium text-indigo-700 dark:text-indigo-300 whitespace-nowrap">
+                <span className="w-1.5 h-1.5 rounded-full bg-indigo-500" />
+                <span>Combined Tab + Mic</span>
+              </span>
             )}
-            <span className="truncate">
-              {captureSource === "tab"
-                ? "Browser Tab Audio"
-                : sourceLabel || "Microphone"}
-            </span>
           </div>
 
           <span
@@ -329,7 +464,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             </button>
           ) : (
             <>
-              {captureSource === "microphone" && (
+              {micAttachedForMute && (
                 <button
                   type="button"
                   onClick={onToggleMute}
@@ -345,7 +480,15 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                   ) : (
                     <Mic className="w-3.5 h-3.5" />
                   )}
-                  <span>{isMuted ? "Unmute" : "Mute"}</span>
+                  <span>
+                    {captureSource === "tab"
+                      ? isMuted
+                        ? "Unmute Mic"
+                        : "Mute Mic"
+                      : isMuted
+                      ? "Unmute"
+                      : "Mute"}
+                  </span>
                 </button>
               )}
 
@@ -553,16 +696,114 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             </span>
           </div>
 
-          <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2">
+          <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2.5">
             <AudioWaveformBar
               source={captureSource}
               isRecording={isActivelyRecording}
-              isMuted={isMuted}
+              isMuted={waveformMuted}
               isPaused={isPaused}
               hasActiveAudio={hasActiveAudio}
               spectrumBins={spectrumBins}
               liveRmsLevel={liveRmsLevel}
             />
+
+            {/* Separate Live Audio Source Indicators */}
+            <div className="space-y-1.5 text-[11px]">
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <Monitor className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+                  <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                    Tab Audio
+                  </span>
+                </div>
+                <span
+                  className={`font-medium whitespace-nowrap ${
+                    effectiveTabState === "active"
+                      ? captureSources?.tab.soundDetected
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-indigo-600 dark:text-indigo-400"
+                      : effectiveTabState === "paused"
+                      ? "text-amber-600 dark:text-amber-400"
+                      : effectiveTabState === "revoked" || effectiveTabState === "disconnected"
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-zinc-400 dark:text-zinc-500"
+                  }`}
+                >
+                  {captureSource !== "tab"
+                    ? "Off (Mic Mode)"
+                    : effectiveTabState === "active"
+                    ? captureSources?.tab.soundDetected
+                      ? "Active · Remote Sound"
+                      : "Active · Listening"
+                    : formatTrackState(effectiveTabState, true)}
+                </span>
+              </div>
+
+              <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border border-zinc-200/80 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {effectiveMicState === "muted" ||
+                  effectiveMicState === "denied" ||
+                  effectiveMicState === "revoked" ||
+                  effectiveMicState === "disconnected" ? (
+                    <MicOff className="w-3.5 h-3.5 text-rose-500 shrink-0" />
+                  ) : (
+                    <Mic className="w-3.5 h-3.5 text-emerald-500 shrink-0" />
+                  )}
+                  <span className="font-medium text-zinc-800 dark:text-zinc-200 truncate">
+                    {captureSources?.microphone.label || (captureSource === "microphone" ? sourceLabel : "Microphone")}
+                  </span>
+                </div>
+                <span
+                  className={`font-medium whitespace-nowrap ${
+                    effectiveMicState === "active"
+                      ? captureSources?.microphone.soundDetected
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-indigo-600 dark:text-indigo-400"
+                      : effectiveMicState === "paused" || effectiveMicState === "muted"
+                      ? "text-amber-600 dark:text-amber-400"
+                      : effectiveMicState === "denied" ||
+                        effectiveMicState === "revoked" ||
+                        effectiveMicState === "unavailable" ||
+                        effectiveMicState === "disconnected"
+                      ? "text-rose-600 dark:text-rose-400"
+                      : "text-zinc-400 dark:text-zinc-500"
+                  }`}
+                >
+                  {effectiveMicState === "active"
+                    ? captureSources?.microphone.soundDetected
+                      ? "Active · Voice"
+                      : "Active · Listening"
+                    : formatTrackState(effectiveMicState, true)}
+                </span>
+              </div>
+
+              {captureSource === "tab" &&
+                effectiveTabState === "active" &&
+                effectiveMicState !== "active" &&
+                effectiveMicState !== "muted" &&
+                effectiveMicState !== "paused" &&
+                onConnectMic &&
+                !isFinalizing && (
+                  <button
+                    type="button"
+                    onClick={handleConnectMicClick}
+                    disabled={connectingMicBusy}
+                    className="w-full py-1.5 px-2.5 rounded-lg border border-indigo-500/30 bg-indigo-500/10 hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 font-medium flex items-center justify-center gap-1.5 transition-colors disabled:opacity-50"
+                  >
+                    {connectingMicBusy ? (
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Mic className="w-3 h-3" />
+                    )}
+                    <span>
+                      {effectiveMicState === "disconnected" || effectiveMicState === "revoked"
+                        ? "Reconnect Microphone"
+                        : "Add Microphone Voice"}
+                    </span>
+                  </button>
+                )}
+            </div>
+
             <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
               Click any speaker label below or in the transcript to rename across the session.
             </p>
