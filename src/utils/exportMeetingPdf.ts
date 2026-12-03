@@ -49,7 +49,7 @@ const sanitizePdfText = (input: string): string => {
     .trim();
 };
 
-export function exportMeetingToPdf(meeting: PdfMeetingData): void {
+export function buildMeetingPdfDoc(meeting: PdfMeetingData): jsPDF {
   const doc = new jsPDF({
     orientation: "portrait",
     unit: "mm",
@@ -503,10 +503,37 @@ export function exportMeetingToPdf(meeting: PdfMeetingData): void {
     });
   }
 
+  return doc;
+}
+
+export function exportMeetingToPdf(meeting: PdfMeetingData): void {
+  const doc = buildMeetingPdfDoc(meeting);
   const fileName = `${(meeting.title || "vinxa_meeting")
     .replace(/[^a-z0-9]+/gi, "_")
     .replace(/^_|_$/g, "")
     .toLowerCase()}_meeting_report.pdf`;
 
   doc.save(fileName);
+}
+
+export function previewPdfMeetingData(meeting: PdfMeetingData): void {
+  const doc = buildMeetingPdfDoc(meeting);
+  try {
+    const blobUrl = doc.output("bloburl");
+    const win = window.open(blobUrl, "_blank");
+    if (!win) {
+      // Fallback if pop-up blocked by browser
+      const fileName = `${(meeting.title || "vinxa_meeting")
+        .replace(/[^a-z0-9]+/gi, "_")
+        .replace(/^_|_$/g, "")
+        .toLowerCase()}_meeting_report.pdf`;
+      doc.save(fileName);
+    }
+  } catch {
+    const fileName = `${(meeting.title || "vinxa_meeting")
+      .replace(/[^a-z0-9]+/gi, "_")
+      .replace(/^_|_$/g, "")
+      .toLowerCase()}_meeting_report.pdf`;
+    doc.save(fileName);
+  }
 }

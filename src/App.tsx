@@ -38,6 +38,7 @@ import {
   Star,
   ExternalLink,
   Volume2,
+  Eye,
 } from "lucide-react";
 import {
   onAuthStateChanged,
@@ -142,7 +143,10 @@ import type {
   ServerWsMessage,
   TranscriptItem,
 } from "./types/meeting";
-import { exportMeetingToPdf } from "./utils/exportMeetingPdf";
+import {
+  exportMeetingToPdf,
+  previewPdfMeetingData,
+} from "./utils/exportMeetingPdf";
 import {
   applyBulkSpeakerMappingsToMeeting,
   applySpeakerRenameToLiveIntelligence,
@@ -295,7 +299,8 @@ function VinxaApp() {
   // Workspace Preferences & Settings state
   const [showAskMeetingsDrawer, setShowAskMeetingsDrawer] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
-  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "md" | "json">("");
+  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "pdf-preview" | "md" | "json">("");
+  const [pdfExportMode, setPdfExportMode] = useState<"download" | "preview">("download");
   const [updateUsername, setUpdateUsername] = useState("");
   const [currentPasswordInput, setCurrentPasswordInput] = useState("");
   const [newPasswordInput, setNewPasswordInput] = useState("");
@@ -2180,9 +2185,15 @@ ${
     setTimeout(() => setExportStatus(""), 2500);
   };
 
-  const handleExportPdf = (meeting: MeetingRecord) => {
-    exportMeetingToPdf(meeting);
-    setExportStatus("pdf");
+  const handleExportPdf = (meeting: MeetingRecord, mode?: "download" | "preview") => {
+    const targetMode = mode || pdfExportMode;
+    if (targetMode === "preview") {
+      previewPdfMeetingData(meeting);
+      setExportStatus("pdf-preview");
+    } else {
+      exportMeetingToPdf(meeting);
+      setExportStatus("pdf");
+    }
     setTimeout(() => setExportStatus(""), 2500);
   };
 
@@ -3345,13 +3356,32 @@ ${
                               <span className="font-mono tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
                                 {meeting.duration}
                               </span>
-                              <button
-                                type="button"
-                                onClick={() => handleExportPdf(meeting)}
-                                className="px-2 py-1 rounded border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-                              >
-                                PDF
-                              </button>
+                              <div className="inline-flex rounded border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium divide-x divide-zinc-200 dark:divide-zinc-800 overflow-hidden shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleExportPdf(meeting, "preview");
+                                  }}
+                                  title="Open in Browser PDF Viewer"
+                                  className="px-2 py-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 transition-colors"
+                                >
+                                  <Eye className="w-3 h-3 text-indigo-500" />
+                                  <span>View</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleExportPdf(meeting, "download");
+                                  }}
+                                  title="Direct Download PDF"
+                                  className="px-2 py-1 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 transition-colors"
+                                >
+                                  <Download className="w-3 h-3" />
+                                  <span>PDF</span>
+                                </button>
+                              </div>
                             </div>
                           </div>
 
@@ -3577,19 +3607,32 @@ ${
                     )}
                     <span>{exportStatus === "md" ? "MD Exported" : "Export MD"}</span>
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => handleExportPdf(selectedMeeting)}
-                    disabled={isSummarizing}
-                    className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5 disabled:opacity-50"
-                  >
-                    {exportStatus === "pdf" ? (
-                      <Check className="w-3.5 h-3.5" />
-                    ) : (
-                      <FileText className="w-3.5 h-3.5" />
-                    )}
-                    <span>{exportStatus === "pdf" ? "PDF Exported" : "Export PDF"}</span>
-                  </button>
+                  <div className="inline-flex items-stretch rounded-lg shadow-sm border border-indigo-700/50 bg-indigo-600 divide-x divide-indigo-700/60 overflow-hidden">
+                    <button
+                      type="button"
+                      onClick={() => handleExportPdf(selectedMeeting, "preview")}
+                      disabled={isSummarizing}
+                      title="Open in Browser PDF Viewer"
+                      className="px-3 py-1.5 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1.5 disabled:opacity-50 transition-colors"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      <span>{exportStatus === "pdf-preview" ? "Opening..." : "View PDF"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleExportPdf(selectedMeeting, "download")}
+                      disabled={isSummarizing}
+                      title="Direct Download PDF File"
+                      className="px-2.5 py-1.5 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1 disabled:opacity-50 transition-colors"
+                    >
+                      {exportStatus === "pdf" ? (
+                        <Check className="w-3.5 h-3.5 text-emerald-300" />
+                      ) : (
+                        <Download className="w-3.5 h-3.5" />
+                      )}
+                      <span>{exportStatus === "pdf" ? "Exported" : "Download"}</span>
+                    </button>
+                  </div>
                   {confirmDeleteId === selectedMeeting.id ? (
                     <div className="flex items-center gap-1">
                       <button
@@ -4338,14 +4381,26 @@ ${
                                 {meeting.participants.length} speakers
                               </span>
                               <div className="flex items-center gap-2">
-                                <button
-                                  type="button"
-                                  onClick={() => handleExportPdf(meeting)}
-                                  className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1"
-                                >
-                                  <Download className="w-3.5 h-3.5" />
-                                  <span>PDF</span>
-                                </button>
+                                <div className="inline-flex rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-medium divide-x divide-zinc-200 dark:divide-zinc-800 overflow-hidden shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportPdf(meeting, "preview")}
+                                    title="Open in Browser PDF Viewer"
+                                    className="px-2.5 py-1.5 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 transition-colors"
+                                  >
+                                    <Eye className="w-3.5 h-3.5 text-indigo-500" />
+                                    <span>View PDF</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleExportPdf(meeting, "download")}
+                                    title="Direct Download PDF"
+                                    className="px-2.5 py-1.5 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 transition-colors"
+                                  >
+                                    <Download className="w-3.5 h-3.5" />
+                                    <span>Download</span>
+                                  </button>
+                                </div>
                                 <button
                                   type="button"
                                   onClick={() => openMeetingReview(meeting)}
@@ -4908,6 +4963,25 @@ ${
                     >
                       <option value="microphone">Microphone</option>
                       <option value="tab">Browser Tab</option>
+                    </select>
+                  </div>
+
+                  <div className="py-3 flex items-center justify-between gap-4">
+                    <div>
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Default PDF Export Behavior
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        Default action when exporting: open in browser viewer tab or save file directly
+                      </p>
+                    </div>
+                    <select
+                      value={pdfExportMode}
+                      onChange={(e) => setPdfExportMode(e.target.value as "download" | "preview")}
+                      className="w-36 h-8 px-2 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 text-xs"
+                    >
+                      <option value="download">Direct Download</option>
+                      <option value="preview">Browser PDF Viewer</option>
                     </select>
                   </div>
                 </div>

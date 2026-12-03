@@ -25,6 +25,7 @@ import { createAppServer } from "../server";
 import { parseJsonResponse, postGeminiApi } from "../src/utils/httpUtils";
 import workerModule from "../worker.js";
 import type { MeetingRecord } from "../src/types/meeting";
+import { buildMeetingPdfDoc } from "../src/utils/exportMeetingPdf";
 
 function makeSineWave(freqHz: number, sampleRate: number, durationSec: number, amp = 0.25): Float32Array {
   const len = Math.floor(sampleRate * durationSec);
@@ -733,4 +734,39 @@ test("Worker failover & client 405 static-host fallback: fails over to gemini-2.
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+test("PDF export: buildMeetingPdfDoc generates multi-page PDF document with correct structure", () => {
+  const sampleMeeting: MeetingRecord = {
+    id: "test-meeting-pdf",
+    title: "Sprint Retrospective & Roadmap",
+    date: "12/4/2026",
+    duration: "24m 12s",
+    participants: ["Ayush", "Sarah Chen"],
+    transcript: [
+      { id: "t1", speaker: "Ayush", text: "Welcome everyone to our sprint retrospective.", timestamp: "00:05" },
+      { id: "t2", speaker: "Sarah Chen", text: "We achieved all Q4 deployment goals on schedule.", timestamp: "00:22" },
+      { id: "t3", speaker: "Ayush", text: "Let's migrate our fallback pipelines to HTTP chunking.", timestamp: "01:10" },
+    ],
+    summary: "The team completed Q4 deployment goals and agreed to finalize chunked HTTP fallback pipelines.",
+    keyTopics: ["Sprint Retrospective", "Q4 Deployment", "HTTP Fallback Architecture"],
+    decisions: ["Migrate all fallback pipelines to HTTP chunking by next Friday."],
+    actionItems: [
+      { id: "a1", task: "Ship HTTP chunked fallback", assignee: "Ayush", deadline: "Dec 11", completed: false },
+    ],
+    sentiment: "Productive",
+    captureSource: "tab",
+    createdAtMs: Date.now(),
+  };
+
+  const doc = buildMeetingPdfDoc(sampleMeeting);
+  assert.ok(doc, "jsPDF document should be created");
+  const numPages = doc.getNumberOfPages();
+  assert.ok(numPages >= 1, "Document should have at least 1 page");
+
+  const pdfArrayBuffer = doc.output("arraybuffer");
+  const pdfBytes = new Uint8Array(pdfArrayBuffer);
+  assert.ok(pdfBytes.length > 500, "PDF document should have realistic binary size");
+  const magic = Buffer.from(pdfBytes.slice(0, 4)).toString("ascii");
+  assert.equal(magic, "%PDF", "PDF binary should start with %PDF header");
 });

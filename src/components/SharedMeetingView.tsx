@@ -17,12 +17,16 @@ import {
   RefreshCw,
   Star,
   Sun,
+  Eye,
 } from "lucide-react";
 import { BrandMark } from "./BrandMark";
 import { SpeakerPill } from "./SpeakerPill";
 import { fetchSharedMeetingByTokenApi } from "../services/meetingsApi";
 import type { MeetingRecord, TranscriptItem } from "../types/meeting";
-import { exportMeetingToPdf } from "../utils/exportMeetingPdf";
+import {
+  exportMeetingToPdf,
+  previewPdfMeetingData,
+} from "../utils/exportMeetingPdf";
 
 interface SharedMeetingViewProps {
   token: string;
@@ -44,7 +48,7 @@ export const SharedMeetingView: React.FC<SharedMeetingViewProps> = ({
     "chronological"
   );
   const [onlyHighlighted, setOnlyHighlighted] = useState(false);
-  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "md">("");
+  const [exportStatus, setExportStatus] = useState<"" | "pdf" | "pdf-preview" | "md">("");
 
   useEffect(() => {
     let active = true;
@@ -231,22 +235,38 @@ ${m.transcript
                   )}
                   <span>{exportStatus === "md" ? "MD Exported" : "Export MD"}</span>
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    exportMeetingToPdf(meeting);
-                    setExportStatus("pdf");
-                    setTimeout(() => setExportStatus(""), 2500);
-                  }}
-                  className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium flex items-center gap-1.5"
-                >
-                  {exportStatus === "pdf" ? (
-                    <Check className="w-3.5 h-3.5" />
-                  ) : (
-                    <FileText className="w-3.5 h-3.5" />
-                  )}
-                  <span>{exportStatus === "pdf" ? "PDF Exported" : "Export PDF"}</span>
-                </button>
+                <div className="inline-flex items-stretch rounded-lg shadow-sm border border-indigo-700/50 bg-indigo-600 divide-x divide-indigo-700/60 overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      previewPdfMeetingData(meeting);
+                      setExportStatus("pdf-preview");
+                      setTimeout(() => setExportStatus(""), 2500);
+                    }}
+                    title="Open in Browser PDF Viewer"
+                    className="px-3 py-1.5 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1.5 transition-colors"
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    <span>{exportStatus === "pdf-preview" ? "Opening..." : "View PDF"}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      exportMeetingToPdf(meeting);
+                      setExportStatus("pdf");
+                      setTimeout(() => setExportStatus(""), 2500);
+                    }}
+                    title="Direct Download PDF File"
+                    className="px-2.5 py-1.5 hover:bg-indigo-500 text-white text-xs font-medium flex items-center gap-1 transition-colors"
+                  >
+                    {exportStatus === "pdf" ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-300" />
+                    ) : (
+                      <Download className="w-3.5 h-3.5" />
+                    )}
+                    <span>{exportStatus === "pdf" ? "Exported" : "Download"}</span>
+                  </button>
+                </div>
               </div>
             </div>
 
