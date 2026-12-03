@@ -2351,9 +2351,9 @@ ${
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex selection:bg-indigo-500 selection:text-white">
-      {/* Desktop Sidebar */}
-      <aside className="hidden lg:flex w-60 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] no-print">
-        <div className="h-14 px-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center">
+      {/* Desktop Sidebar — pinned to viewport height so brand header and bottom controls never scroll away */}
+      <aside className="hidden lg:flex lg:sticky lg:top-0 lg:h-screen w-60 shrink-0 flex-col border-r border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] no-print">
+        <div className="h-14 shrink-0 px-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center">
           <button
             type="button"
             onClick={() => setCurrentView("dashboard")}
@@ -2366,7 +2366,7 @@ ${
           </button>
         </div>
 
-        <nav className="p-3 flex-1 space-y-1" aria-label="Workspace navigation">
+        <nav className="p-3 flex-1 overflow-y-auto space-y-1" aria-label="Workspace navigation">
           {navItems.map((item) => {
             const IconComp = item.icon;
             const active = currentView === item.id;
@@ -2430,7 +2430,7 @@ ${
           )}
         </nav>
 
-        <div className="p-3 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
+        <div className="p-3 shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
           <div className="px-2 py-1.5">
             <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
               {currentUser.username}

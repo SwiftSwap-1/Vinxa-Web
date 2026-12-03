@@ -832,8 +832,17 @@ export const LandingPage: React.FC<LandingPageProps> = ({
             </button>
           </nav>
 
-          {/* Zone 3: 1 Primary CTA (+ mobile drawer toggle on < md) */}
+          {/* Zone 3: Theme toggle + 1 Primary CTA (+ mobile drawer toggle on < md) */}
           <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={onToggleDarkMode}
+              className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
+              aria-label={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+              title={darkMode ? "Switch to light mode" : "Switch to dark mode"}
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
             <button
               type="button"
               onClick={() => onOpenAuth("signup")}
@@ -969,42 +978,6 @@ export const LandingPage: React.FC<LandingPageProps> = ({
                         </p>
                       </div>
                     </div>
-                  </div>
-                </div>
-
-                {/* 4-Column Full-Width Grounded Specification Strip */}
-                <div className="mt-12 grid grid-cols-2 lg:grid-cols-4 border border-zinc-200 dark:border-zinc-800 rounded-xl bg-white dark:bg-[#111114] divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-800">
-                  <div className="p-5">
-                    <p className="font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-                      &lt; 2s
-                    </p>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-                      Live speech-to-transcript update cadence
-                    </p>
-                  </div>
-                  <div className="p-5">
-                    <p className="font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-                      2 Sources
-                    </p>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-                      Browser meeting tab audio and local microphones
-                    </p>
-                  </div>
-                  <div className="p-5">
-                    <p className="font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-                      PDF &amp; MD
-                    </p>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-                      Structured report export plus private audio replay
-                    </p>
-                  </div>
-                  <div className="p-5">
-                    <p className="font-mono tabular-nums text-2xl font-semibold text-zinc-900 dark:text-zinc-100">
-                      Isolated
-                    </p>
-                    <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
-                      Per-user Firestore records &amp; owner-locked Storage
-                    </p>
                   </div>
                 </div>
               </div>
