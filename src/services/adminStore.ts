@@ -2,6 +2,7 @@ import {
   type PlatformUserRecord,
   type SubAdminRecord,
   type AuditLogEntry,
+  type SubAdminPermission,
   SUPER_ADMIN_EMAILS,
 } from "../types/admin";
 
@@ -223,6 +224,58 @@ export function saveSubAdmins(subAdmins: SubAdminRecord[]): void {
     localStorage.setItem(SUBADMINS_STORAGE_KEY, JSON.stringify(subAdmins));
     emitAdminStorageEvent(SUBADMINS_STORAGE_KEY);
   } catch {}
+}
+
+export function checkUserIsAdmin(email?: string | null): {
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  isSubAdmin: boolean;
+  subAdminRecord?: SubAdminRecord;
+  permissions: SubAdminPermission[];
+} {
+  if (!email) {
+    return {
+      isAdmin: false,
+      isSuperAdmin: false,
+      isSubAdmin: false,
+      permissions: [],
+    };
+  }
+  const clean = email.toLowerCase().trim();
+  if (SUPER_ADMIN_EMAILS.includes(clean)) {
+    return {
+      isAdmin: true,
+      isSuperAdmin: true,
+      isSubAdmin: false,
+      permissions: [
+        "view_users",
+        "ban_users",
+        "delete_data",
+        "manage_ai_limits",
+        "send_mails",
+        "view_audit_logs",
+      ],
+    };
+  }
+  const subAdmins = getSubAdmins();
+  const found = subAdmins.find(
+    (s) => s.email.toLowerCase().trim() === clean && s.status === "active"
+  );
+  if (found) {
+    return {
+      isAdmin: true,
+      isSuperAdmin: false,
+      isSubAdmin: true,
+      subAdminRecord: found,
+      permissions: found.permissions || [],
+    };
+  }
+  return {
+    isAdmin: false,
+    isSuperAdmin: false,
+    isSubAdmin: false,
+    permissions: [],
+  };
 }
 
 export function checkUserBanned(emailOrUid?: string | null): boolean {

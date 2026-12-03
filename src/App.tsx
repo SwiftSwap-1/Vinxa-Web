@@ -84,7 +84,7 @@ import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
 import { SUPER_ADMIN_EMAILS } from "./types/admin";
-import { checkUserBanned, syncCurrentSignedInUser } from "./services/adminStore";
+import { checkUserBanned, checkUserIsAdmin, syncCurrentSignedInUser } from "./services/adminStore";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -4522,9 +4522,8 @@ ${
     );
   }
 
-  const isSuperAdminUser =
-    currentUser &&
-    SUPER_ADMIN_EMAILS.includes(currentUser.email.toLowerCase().trim());
+  const adminAuth = currentUser ? checkUserIsAdmin(currentUser.email) : { isAdmin: false };
+  const canAccessAdminPortal = adminAuth.isAdmin;
 
   const navItems: Array<{
     id: WorkspaceView | "ask_meetings";
@@ -4545,7 +4544,7 @@ ${
       onClick: () => setShowAskMeetingsDrawer(true),
     },
     { id: "settings", label: "Settings", icon: Settings },
-    ...(isSuperAdminUser
+    ...(canAccessAdminPortal
       ? [{ id: "admin" as WorkspaceView, label: "Admin Portal", icon: Shield }]
       : []),
   ];
@@ -4572,6 +4571,41 @@ ${
         return selectedMeeting?.title || "Meeting Review";
     }
   })();
+
+  // Standalone Dedicated Admin Portal View
+  if (currentView === "admin" && currentUser) {
+    if (!canAccessAdminPortal) {
+      return (
+        <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 flex items-center justify-center p-6 selection:bg-indigo-500 selection:text-white">
+          <div className="max-w-md w-full p-6 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 text-center space-y-4 shadow-xl">
+            <div className="w-12 h-12 rounded-xl bg-rose-500/10 border border-rose-500/20 text-rose-500 flex items-center justify-center mx-auto">
+              <Shield className="w-6 h-6" />
+            </div>
+            <h2 className="text-lg font-bold">Administrative Access Denied</h2>
+            <p className="text-xs text-zinc-500 dark:text-zinc-400">
+              The signed-in account ({currentUser.email}) is not authorized as a Super Administrator or Sub-Admin on Vinxa Live.
+            </p>
+            <button
+              onClick={() => navigateToView("dashboard")}
+              className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium shadow-xs"
+            >
+              Return to Workspace
+            </button>
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <AdminPanel
+        currentUserEmail={currentUser.email}
+        currentUserName={currentUser.username}
+        darkMode={darkMode}
+        onToggleDarkMode={() => setDarkMode(!darkMode)}
+        onBackToApp={() => navigateToView("dashboard")}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen bg-zinc-50 dark:bg-[#09090B] text-zinc-900 dark:text-zinc-100 flex selection:bg-indigo-500 selection:text-white">
@@ -7088,14 +7122,6 @@ ${
                 </form>
               </section>
             </div>
-          )}
-
-          {/* 9. ADMIN PORTAL VIEW */}
-          {currentView === "admin" && currentUser && (
-            <AdminPanel
-              currentUserEmail={currentUser.email}
-              currentUserName={currentUser.username}
-            />
           )}
         </main>
 
