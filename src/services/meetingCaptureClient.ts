@@ -1121,8 +1121,15 @@ export class MeetingCaptureSocket {
       this.reconnectAttempt
     );
 
+    const envWorkerUrl =
+      typeof import.meta !== "undefined" && (import.meta as any).env?.VITE_AI_WORKER_URL
+        ? String((import.meta as any).env.VITE_AI_WORKER_URL).trim()
+        : "";
+    const wsHost = envWorkerUrl
+      ? envWorkerUrl.replace(/^https?:\/\//i, "")
+      : window.location.host;
     const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const wsUrl = `${protocol}//${window.location.host}/ws/meeting-capture`;
+    const wsUrl = `${protocol}//${wsHost}/ws/meeting-capture`;
     const ws = new WebSocket(wsUrl);
     this.ws = ws;
 
