@@ -82,6 +82,8 @@ import {
 } from "./components/AskMeetingsDrawer";
 import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
+import { AdminPanel } from "./components/AdminPanel";
+import { SUPER_ADMIN_EMAILS } from "./types/admin";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -186,7 +188,8 @@ type WorkspaceView =
   | "search"
   | "tasks"
   | "shared"
-  | "settings";
+  | "settings"
+  | "admin";
 
 function parseDurationSeconds(duration: string): number {
   const parts = (duration || "").split(":").map((p) => Number(p));
@@ -261,6 +264,7 @@ const WORKSPACE_VIEW_PATHS: Record<Exclude<WorkspaceView, "live" | "review">, st
   tasks: "/tasks",
   shared: "/shared-notes",
   settings: "/settings",
+  admin: "/admin",
 };
 
 interface ParsedWorkspaceLocation {
@@ -324,6 +328,7 @@ function parseWorkspaceLocation(useSessionFallback = true): ParsedWorkspaceLocat
       return { view: "shared", isWorkspaceRoute: true };
     }
     if (pathname === "/settings") return { view: "settings", isWorkspaceRoute: true };
+    if (pathname === "/admin") return { view: "admin", isWorkspaceRoute: true };
 
     const viewParam = params.get("view");
     if (viewParam === "live") {
@@ -4493,6 +4498,10 @@ ${
     );
   }
 
+  const isSuperAdminUser =
+    currentUser &&
+    SUPER_ADMIN_EMAILS.includes(currentUser.email.toLowerCase().trim());
+
   const navItems: Array<{
     id: WorkspaceView | "ask_meetings";
     label: string;
@@ -4512,6 +4521,9 @@ ${
       onClick: () => setShowAskMeetingsDrawer(true),
     },
     { id: "settings", label: "Settings", icon: Settings },
+    ...(isSuperAdminUser
+      ? [{ id: "admin" as WorkspaceView, label: "Admin Portal", icon: Shield }]
+      : []),
   ];
 
   const activeBreadcrumbLabel = (() => {
@@ -4528,6 +4540,8 @@ ${
         return "Shared Notes";
       case "settings":
         return "Settings & Privacy";
+      case "admin":
+        return "Admin Portal";
       case "live":
         return meetingTitle;
       case "review":
@@ -7032,6 +7046,14 @@ ${
                 </form>
               </section>
             </div>
+          )}
+
+          {/* 9. ADMIN PORTAL VIEW */}
+          {currentView === "admin" && currentUser && (
+            <AdminPanel
+              currentUserEmail={currentUser.email}
+              currentUserName={currentUser.username}
+            />
           )}
         </main>
 
