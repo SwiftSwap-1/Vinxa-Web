@@ -2514,26 +2514,13 @@ ${
         {/* Top Navigation Bar */}
         <header className="h-14 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-[#0D0D10] sticky top-0 z-30 px-4 sm:px-6 flex items-center justify-between gap-3 no-print">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="lg:hidden flex items-center gap-2 shrink-0">
-              <button
-                type="button"
-                onClick={() => setMobileMenuOpen(!mobileMenuOpen)}
-                className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
-                aria-label={mobileMenuOpen ? "Close navigation menu" : "Open navigation menu"}
-              >
-                {mobileMenuOpen ? <X className="w-4 h-4" /> : <Menu className="w-4 h-4" />}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setCurrentView("dashboard");
-                  setMobileMenuOpen(false);
-                }}
-                className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap"
-              >
-                Vinxa Live
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setCurrentView("dashboard")}
+              className="lg:hidden font-semibold text-sm text-zinc-900 dark:text-zinc-100 whitespace-nowrap"
+            >
+              Vinxa Live
+            </button>
 
             <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
               <button
@@ -2599,10 +2586,7 @@ ${
             {isLiveSessionRunning ? (
               <button
                 type="button"
-                onClick={() => {
-                  setCurrentView("live");
-                  setMobileMenuOpen(false);
-                }}
+                onClick={() => setCurrentView("live")}
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <span>Live Room</span>
@@ -2611,10 +2595,7 @@ ${
             ) : (
               <button
                 type="button"
-                onClick={() => {
-                  setMobileMenuOpen(false);
-                  openStartMeetingPopup();
-                }}
+                onClick={() => openStartMeetingPopup()}
                 className="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <VideoIcon className="w-3.5 h-3.5" />
@@ -2625,88 +2606,54 @@ ${
           </div>
         </header>
 
-        {/* Mobile Drawer */}
-        {mobileMenuOpen && (
-          <div className="md:hidden border-b border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#0D0D10] px-4 py-3 space-y-1.5 no-print">
-            {navItems.map((item) => {
-              const IconComp = item.icon;
-              return (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setCurrentView(item.id);
-                    setMobileMenuOpen(false);
-                  }}
-                  className={`w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium ${
-                    currentView === item.id
-                      ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
-                      : "text-zinc-600 dark:text-zinc-400"
-                  }`}
-                >
-                  <span className="flex items-center gap-2.5">
-                    <IconComp className="w-4 h-4" />
-                    <span>{item.label}</span>
-                  </span>
-                  {typeof item.badge === "number" ? (
-                    <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-                      {item.badge}
-                    </span>
-                  ) : (
-                    <ChevronRight className="w-3.5 h-3.5 opacity-60" />
-                  )}
-                </button>
-              );
-            })}
-
+        {/* Mobile Bottom Navigation Bar (PWA Native App Feel) */}
+        <nav
+          className="fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#0D0D10]/95 backdrop-blur-md border-t border-zinc-200 dark:border-zinc-800/80 px-2 py-1.5 flex items-center justify-around lg:hidden no-print shadow-lg"
+          aria-label="Mobile Bottom Navigation"
+        >
+          {[
+            { id: "dashboard" as WorkspaceView, label: "Overview", icon: LayoutGrid },
+            { id: "history" as WorkspaceView, label: "Meetings", icon: History },
+            { id: "search" as WorkspaceView, label: "Search", icon: Search },
+            { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks },
+            { id: "settings" as WorkspaceView, label: "Settings", icon: Settings },
+          ].map((tab) => {
+            const IconComp = tab.icon;
+            const active = currentView === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setCurrentView(tab.id)}
+                className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-colors min-w-[56px] ${
+                  active
+                    ? "text-indigo-600 dark:text-indigo-400 font-semibold"
+                    : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200 font-medium"
+                }`}
+              >
+                <IconComp className="w-5 h-5 mb-0.5" />
+                <span className="text-[10px] tracking-tight">{tab.label}</span>
+              </button>
+            );
+          })}
+          {isLiveSessionRunning && (
             <button
               type="button"
-              onClick={() => {
-                setMobileMenuOpen(false);
-                setShowAskMeetingsDrawer(true);
-              }}
-              className="w-full min-h-[44px] px-3 rounded-lg flex items-center justify-between text-xs font-medium text-indigo-600 dark:text-indigo-400"
+              onClick={() => setCurrentView("live")}
+              className={`flex flex-col items-center justify-center py-1 px-2 rounded-xl transition-colors min-w-[56px] ${
+                currentView === "live"
+                  ? "text-rose-600 dark:text-rose-400 font-semibold"
+                  : "text-rose-500 dark:text-rose-400 font-medium animate-pulse"
+              }`}
             >
-              <span className="flex items-center gap-2.5">
-                <MessageSquare className="w-4 h-4" />
-                <span>Ask Your Meetings</span>
-              </span>
-              <ChevronRight className="w-3.5 h-3.5 opacity-60" />
+              <Mic className="w-5 h-5 mb-0.5" />
+              <span className="text-[10px] tracking-tight">Live</span>
             </button>
-
-            <div className="pt-2 mt-2 border-t border-zinc-200 dark:border-zinc-800 flex items-center justify-between gap-2">
-              <div className="min-w-0">
-                <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                  {currentUser.username}
-                </p>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                  {currentUser.email}
-                </p>
-              </div>
-              <div className="flex items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setDarkMode(!darkMode)}
-                  className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400"
-                  aria-label="Toggle theme"
-                >
-                  {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-                </button>
-                <button
-                  type="button"
-                  onClick={handleLogout}
-                  className="px-3 py-2 rounded-lg border border-rose-500/30 text-rose-600 dark:text-rose-400 text-xs font-medium flex items-center gap-1.5"
-                >
-                  <LogOut className="w-3.5 h-3.5" />
-                  <span>Sign Out</span>
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
+          )}
+        </nav>
 
         {/* Main Workspace Viewport */}
-        <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 flex flex-col">
+        <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 pb-24 lg:pb-6 flex flex-col">
           {liveAlert && (
             <div
               role="alert"
