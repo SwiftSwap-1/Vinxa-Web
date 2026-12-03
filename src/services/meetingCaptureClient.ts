@@ -207,7 +207,21 @@ export async function acquireMicrophoneStream(
           },
     });
   } catch (err: any) {
-    throw new Error(mapMediaError(err, "microphone"));
+    if (deviceId && (err?.name === "OverconstrainedError" || err?.name === "NotFoundError")) {
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+          },
+        });
+      } catch (fallbackErr: any) {
+        throw new Error(mapMediaError(fallbackErr, "microphone"));
+      }
+    } else {
+      throw new Error(mapMediaError(err, "microphone"));
+    }
   }
 
   const audioTracks = stream.getAudioTracks();
