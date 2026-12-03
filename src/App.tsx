@@ -227,6 +227,9 @@ function removeLocalPendingMeeting(meetingId: string): void {
     } else {
       localStorage.setItem(PENDING_MEETINGS_KEY, JSON.stringify(remaining));
     }
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
 const ACTIVE_ROOM_SESSION_KEY = "vinxa_active_room_session";
