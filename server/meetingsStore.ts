@@ -6,6 +6,7 @@ import type {
   SearchResultItem,
   SearchSnippetMatch,
 } from "../src/types/meeting";
+import { VINXA_WEB_FIREBASE_CONFIG } from "../src/lib/firebaseWebConfig";
 
 interface StoredMeetingEntry {
   ownerId: string;
@@ -25,7 +26,7 @@ export function getFirebaseAuthApiKey(): string {
   return (
     process.env.FIREBASE_WEB_API_KEY ||
     process.env.VITE_FIREBASE_API_KEY ||
-    ""
+    VINXA_WEB_FIREBASE_CONFIG.apiKey
   ).trim();
 }
 

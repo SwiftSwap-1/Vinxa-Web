@@ -33,10 +33,9 @@
    ```bash
    npm install
    ```
-2. Configure environment variables in `.env` (see `.env.example`):
+2. Configure server secrets (see `.env.example` for optional overrides):
    - `GEMINI_API_KEY` (required on the server for speech-to-text transcription, summaries, and meeting Q&A)
-   - `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_STORAGE_BUCKET`, `VITE_FIREBASE_MESSAGING_SENDER_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_MEASUREMENT_ID`
-   - `FIREBASE_WEB_API_KEY` (server-side token verification key matching your Firebase Web API key)
+   - Firebase Web client configuration (`vinxa-web`) is initialized in `src/lib/firebase.ts` and can optionally be overridden via `VITE_FIREBASE_*` environment variables.
 3. Deploy Firestore rules, composite indexes, and Storage rules (`firestore.rules`, `firestore.indexes.json`, `storage.rules`) to your Firebase project.
 4. Start the development server:
    ```bash

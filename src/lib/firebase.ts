@@ -9,39 +9,48 @@ import {
 } from "firebase/auth";
 import { doc, getDocFromServer, getFirestore, type Firestore } from "firebase/firestore";
 import { getStorage, type FirebaseStorage } from "firebase/storage";
+import { VINXA_WEB_FIREBASE_CONFIG } from "./firebaseWebConfig";
 
 const env = import.meta.env;
 
-const REQUIRED_FIREBASE_VARS = [
-  "VITE_FIREBASE_API_KEY",
-  "VITE_FIREBASE_AUTH_DOMAIN",
-  "VITE_FIREBASE_PROJECT_ID",
-  "VITE_FIREBASE_STORAGE_BUCKET",
-  "VITE_FIREBASE_MESSAGING_SENDER_ID",
-  "VITE_FIREBASE_APP_ID",
+const firebaseConfig = {
+  apiKey: String(env.VITE_FIREBASE_API_KEY || VINXA_WEB_FIREBASE_CONFIG.apiKey).trim(),
+  authDomain: String(
+    env.VITE_FIREBASE_AUTH_DOMAIN || VINXA_WEB_FIREBASE_CONFIG.authDomain
+  ).trim(),
+  projectId: String(
+    env.VITE_FIREBASE_PROJECT_ID || VINXA_WEB_FIREBASE_CONFIG.projectId
+  ).trim(),
+  storageBucket: String(
+    env.VITE_FIREBASE_STORAGE_BUCKET || VINXA_WEB_FIREBASE_CONFIG.storageBucket
+  ).trim(),
+  messagingSenderId: String(
+    env.VITE_FIREBASE_MESSAGING_SENDER_ID || VINXA_WEB_FIREBASE_CONFIG.messagingSenderId
+  ).trim(),
+  appId: String(env.VITE_FIREBASE_APP_ID || VINXA_WEB_FIREBASE_CONFIG.appId).trim(),
+  measurementId: String(
+    env.VITE_FIREBASE_MEASUREMENT_ID || VINXA_WEB_FIREBASE_CONFIG.measurementId
+  ).trim(),
+};
+
+const REQUIRED_FIELDS = [
+  ["apiKey", firebaseConfig.apiKey],
+  ["authDomain", firebaseConfig.authDomain],
+  ["projectId", firebaseConfig.projectId],
+  ["storageBucket", firebaseConfig.storageBucket],
+  ["messagingSenderId", firebaseConfig.messagingSenderId],
+  ["appId", firebaseConfig.appId],
 ] as const;
 
-export const missingFirebaseEnvVars: string[] = REQUIRED_FIREBASE_VARS.filter(
-  (key) => !String(env[key] || "").trim()
-);
+export const missingFirebaseEnvVars: string[] = REQUIRED_FIELDS
+  .filter(([, val]) => !val)
+  .map(([key]) => key);
 
 export const isFirebaseConfigured = missingFirebaseEnvVars.length === 0;
 
 export const firebaseInitError: string | null = isFirebaseConfigured
   ? null
-  : `Missing required Firebase environment variables: ${missingFirebaseEnvVars.join(", ")}. Configure them in .env and restart the server.`;
-
-const firebaseConfig = {
-  apiKey: String(env.VITE_FIREBASE_API_KEY || "").trim(),
-  authDomain: String(env.VITE_FIREBASE_AUTH_DOMAIN || "").trim(),
-  projectId: String(env.VITE_FIREBASE_PROJECT_ID || "").trim(),
-  storageBucket: String(env.VITE_FIREBASE_STORAGE_BUCKET || "").trim(),
-  messagingSenderId: String(env.VITE_FIREBASE_MESSAGING_SENDER_ID || "").trim(),
-  appId: String(env.VITE_FIREBASE_APP_ID || "").trim(),
-  ...(String(env.VITE_FIREBASE_MEASUREMENT_ID || "").trim()
-    ? { measurementId: String(env.VITE_FIREBASE_MEASUREMENT_ID || "").trim() }
-    : {}),
-};
+  : `Missing required Firebase configuration fields: ${missingFirebaseEnvVars.join(", ")}.`;
 
 let appInstance: FirebaseApp | null = null;
 let authInstance: Auth | null = null;
