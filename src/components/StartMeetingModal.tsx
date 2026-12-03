@@ -2,10 +2,12 @@ import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
   CheckCircle2,
+  FileText,
   Mic,
   Monitor,
   RefreshCw,
   ShieldCheck,
+  Sparkles,
   X,
 } from "lucide-react";
 import {
@@ -17,7 +19,8 @@ import {
   type AudioInputDeviceOption,
   type MicPermissionState,
 } from "../services/meetingCaptureClient";
-import type { CaptureSource } from "../types/meeting";
+import { getStoredMeetingTemplates } from "../services/meetingTemplates";
+import type { CaptureSource, MeetingTemplate } from "../types/meeting";
 
 interface StartMeetingModalProps {
   isOpen: boolean;
@@ -51,6 +54,8 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
   const [micDevices, setMicDevices] = useState<AudioInputDeviceOption[]>([]);
   const [selectedDeviceId, setSelectedDeviceId] = useState<string>(defaultMicDeviceId);
   const [detectingMics, setDetectingMics] = useState(false);
+  const [templates, setTemplates] = useState<MeetingTemplate[]>([]);
+  const [selectedTemplateId, setSelectedTemplateId] = useState<string>("");
 
   const tabSupported = isTabAudioCaptureSupported();
   const micSupported = isMicCaptureSupported();
@@ -61,6 +66,9 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
     setLocalError("");
     setConsentConfirmed(false);
     setSelectedDeviceId(defaultMicDeviceId);
+    const loadedTemplates = getStoredMeetingTemplates();
+    setTemplates(loadedTemplates);
+    setSelectedTemplateId("");
 
     let active = true;
     const loadMicState = async () => {
@@ -101,6 +109,17 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
     setLocalError("");
     onClearError();
     return trimmed;
+  };
+
+  const handleApplyTemplate = (template: MeetingTemplate) => {
+    setSelectedTemplateId(template.id);
+    const dateStr = new Date().toLocaleDateString([], {
+      month: "numeric",
+      day: "numeric",
+      year: "numeric",
+    });
+    setTitle(`${template.suggestedTitlePrefix} — ${dateStr}`);
+    if (localError) setLocalError("");
   };
 
   const handleDetectMicrophones = async () => {
@@ -153,7 +172,7 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
               Start New Meeting
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-0.5">
-              Confirm recording consent and choose an audio source to launch the Live Meeting Studio.
+              Choose a structured template, confirm consent, and select your audio source.
             </p>
           </div>
           <button
@@ -168,6 +187,39 @@ export const StartMeetingModal: React.FC<StartMeetingModalProps> = ({
         </div>
 
         <div className="p-6 overflow-y-auto space-y-5">
+          {/* Meeting Templates Picker */}
+          <div className="space-y-2">
+            <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300 flex items-center gap-1.5">
+              <Sparkles className="w-3.5 h-3.5 text-indigo-500" />
+              <span>Meeting Templates (Optional)</span>
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+              {templates.map((tpl) => {
+                const isSelected = selectedTemplateId === tpl.id;
+                return (
+                  <button
+                    key={tpl.id}
+                    type="button"
+                    onClick={() => handleApplyTemplate(tpl)}
+                    className={`p-2.5 rounded-lg border text-left transition-all flex flex-col justify-between gap-1 ${
+                      isSelected
+                        ? "border-indigo-500 bg-indigo-500/10 text-indigo-900 dark:text-indigo-200 ring-1 ring-indigo-500/50"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-900/50 text-zinc-800 dark:text-zinc-200 hover:border-zinc-300 dark:hover:border-zinc-700"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-semibold truncate">{tpl.name}</span>
+                      {isSelected && <CheckCircle2 className="w-3 h-3 text-indigo-600 dark:text-indigo-400 shrink-0" />}
+                    </div>
+                    <p className="text-[10px] text-zinc-500 dark:text-zinc-400 line-clamp-1">
+                      {tpl.description}
+                    </p>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
           {/* Meeting Title */}
           <div className="space-y-1.5">
             <label

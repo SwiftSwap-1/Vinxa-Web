@@ -97,6 +97,13 @@ import {
   type WsConnectionState,
 } from "./services/meetingCaptureClient";
 import {
+  getStoredMeetingTemplates,
+  saveMeetingTemplate,
+  deleteMeetingTemplate,
+} from "./services/meetingTemplates";
+import type { MeetingTemplate } from "./types/meeting";
+import {
+
   deleteAllMeetingsServerApi,
   deleteMeetingServerApi,
   enableMeetingShareApi,
@@ -271,6 +278,36 @@ function VinxaApp() {
   // Privacy Delete All confirmation
   const [confirmDeleteAll, setConfirmDeleteAll] = useState(false);
   const [deletingAllBusy, setDeletingAllBusy] = useState(false);
+
+  const [templates, setTemplates] = useState<MeetingTemplate[]>(() => getStoredMeetingTemplates());
+  const [newTplName, setNewTplName] = useState("");
+  const [newTplDesc, setNewTplDesc] = useState("");
+  const [newTplPrefix, setNewTplPrefix] = useState("");
+
+  const handleAddTemplate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!newTplName.trim()) return;
+    const newTpl: MeetingTemplate = {
+      id: `tpl-${Date.now()}`,
+      name: newTplName.trim(),
+      description: newTplDesc.trim() || "Custom meeting structure",
+      defaultCaptureSource: "tab",
+      suggestedTitlePrefix: newTplPrefix.trim() || newTplName.trim(),
+      agendaItems: ["Agenda discussion", "Decisions & next steps"],
+    };
+    const updated = saveMeetingTemplate(newTpl);
+    setTemplates(updated);
+    setNewTplName("");
+    setNewTplDesc("");
+    setNewTplPrefix("");
+    setSettingsSuccess("Meeting template added successfully.");
+  };
+
+  const handleDeleteTemplate = (id: string) => {
+    const updated = deleteMeetingTemplate(id);
+    setTemplates(updated);
+    setSettingsSuccess("Meeting template removed.");
+  };
 
   const [darkMode, setDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_dark_mode");
@@ -4381,6 +4418,84 @@ ${
                     </select>
                   </div>
                 </div>
+              </section>
+
+              {/* Section 2.5: Meeting Templates Management */}
+              <section className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-4">
+                <div className="flex items-center gap-2 border-b border-zinc-100 dark:border-zinc-800 pb-3">
+                  <FileText className="w-4 h-4 text-indigo-500" />
+                  <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                    Meeting Templates
+                  </h2>
+                </div>
+                <p className="text-xs text-zinc-600 dark:text-zinc-400">
+                  Manage common meeting structures and presets for your sessions.
+                </p>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {templates.map((tpl) => (
+                    <div
+                      key={tpl.id}
+                      className="p-3 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex items-start justify-between gap-3"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <p className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                          {tpl.name}
+                        </p>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-2">
+                          {tpl.description}
+                        </p>
+                        <p className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400">
+                          Prefix: {tpl.suggestedTitlePrefix}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => handleDeleteTemplate(tpl.id)}
+                        className="p-1 rounded text-zinc-400 hover:text-rose-500 transition-colors"
+                        aria-label="Delete template"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+
+                {/* Add Custom Template Form */}
+                <form onSubmit={handleAddTemplate} className="space-y-3 pt-3 border-t border-zinc-100 dark:border-zinc-800">
+                  <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                    Add Custom Meeting Template
+                  </p>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      placeholder="Template Name (e.g. Design Review)"
+                      value={newTplName}
+                      onChange={(e) => setNewTplName(e.target.value)}
+                      className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Short Description"
+                      value={newTplDesc}
+                      onChange={(e) => setNewTplDesc(e.target.value)}
+                      className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                    />
+                    <input
+                      type="text"
+                      placeholder="Title Prefix (e.g. Design Review)"
+                      value={newTplPrefix}
+                      onChange={(e) => setNewTplPrefix(e.target.value)}
+                      className="px-3 py-2 text-xs border border-zinc-200 dark:border-zinc-800 rounded-lg bg-white dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-500 text-white rounded-lg text-xs font-medium transition-colors"
+                  >
+                    Save New Template
+                  </button>
+                </form>
               </section>
 
               {/* Section 3: Data & Privacy Controls */}

@@ -232,3 +232,12 @@ export type ClientWsMessage =
       sessionId: string;
       autoSummarize: boolean;
     };
+
+export interface MeetingTemplate {
+  id: string;
+  name: string;
+  description: string;
+  defaultCaptureSource: CaptureSource;
+  suggestedTitlePrefix: string;
+  agendaItems: string[];
+}
