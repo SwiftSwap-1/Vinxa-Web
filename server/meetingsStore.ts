@@ -17,6 +17,7 @@ interface StoredMeetingEntry {
 interface StoreFileShape {
   meetings: Record<string, StoredMeetingEntry>; // key: `${ownerId}::${meetingId}`
   shareTokens: Record<string, { ownerId: string; meetingId: string; createdAt: string }>;
+  roomRedirects?: Record<string, string>; // key: `${ownerId}::${roomId}` -> finalMeetingId
 }
 
 const DATA_DIR = path.resolve(process.cwd(), ".data");
@@ -38,6 +39,7 @@ const verifiedTokenCache = new Map<
 let store: StoreFileShape = {
   meetings: {},
   shareTokens: {},
+  roomRedirects: {},
 };
 
 function loadStoreFromDisk() {
@@ -50,6 +52,10 @@ function loadStoreFromDisk() {
         meetings: parsed.meetings && typeof parsed.meetings === "object" ? parsed.meetings : {},
         shareTokens:
           parsed.shareTokens && typeof parsed.shareTokens === "object" ? parsed.shareTokens : {},
+        roomRedirects:
+          parsed.roomRedirects && typeof parsed.roomRedirects === "object"
+            ? parsed.roomRedirects
+            : {},
       };
     }
   } catch (err) {
@@ -165,6 +171,42 @@ export function syncMeetingsForUser(uid: string, meetings: MeetingRecord[]) {
 export function upsertMeetingForUser(uid: string, meeting: MeetingRecord): MeetingRecord {
   syncMeetingsForUser(uid, [meeting]);
   return store.meetings[makeKey(uid, meeting.id)]?.meeting || meeting;
+}
+
+export function getMeetingForUser(
+  uid: string,
+  meetingId: string
+): { meeting: MeetingRecord | null; redirectedMeetingId?: string } {
+  const key = makeKey(uid, meetingId);
+  const direct = store.meetings[key];
+  if (direct && direct.ownerId === uid) {
+    return { meeting: direct.meeting };
+  }
+  const redirectedId = store.roomRedirects?.[key];
+  if (redirectedId) {
+    const target = store.meetings[makeKey(uid, redirectedId)];
+    if (target && target.ownerId === uid) {
+      return { meeting: target.meeting, redirectedMeetingId: redirectedId };
+    }
+  }
+  return { meeting: null };
+}
+
+export function finalizeRoomRedirectForUser(
+  uid: string,
+  roomId: string,
+  meeting: MeetingRecord
+): void {
+  syncMeetingsForUser(uid, [meeting]);
+  if (roomId && roomId !== meeting.id) {
+    const roomKey = makeKey(uid, roomId);
+    delete store.meetings[roomKey];
+    if (!store.roomRedirects) {
+      store.roomRedirects = {};
+    }
+    store.roomRedirects[roomKey] = meeting.id;
+    saveStoreToDisk();
+  }
 }
 
 function buildExcerpt(text: string, qLower: string): string {

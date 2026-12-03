@@ -19,6 +19,8 @@ import {
   deleteAllMeetingsForUser,
   deleteMeetingPermanently,
   enableShareForMeeting,
+  finalizeRoomRedirectForUser,
+  getMeetingForUser,
   getSharedMeetingByToken,
   listSharedMeetingsForUser,
   revokeShareForMeeting,
@@ -267,6 +269,26 @@ export async function createAppServer(options?: {
     const uid = req.authUser!.uid;
     const meetings = listSharedMeetingsForUser(uid);
     return res.json({ meetings });
+  });
+
+  app.post("/api/meetings/finalize-room", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const roomId = String(req.body?.roomId || "").trim();
+    const meeting = req.body?.meeting as MeetingRecord | undefined;
+    if (!meeting?.id) {
+      return res.status(400).json({ error: "Meeting payload is required." });
+    }
+    finalizeRoomRedirectForUser(uid, roomId, meeting);
+    return res.json({ ok: true, meeting });
+  });
+
+  app.get("/api/meetings/:id", requireAuth, (req: AuthenticatedRequest, res) => {
+    const uid = req.authUser!.uid;
+    const { meeting, redirectedMeetingId } = getMeetingForUser(uid, req.params.id);
+    if (!meeting) {
+      return res.status(404).json({ error: "Meeting record not found." });
+    }
+    return res.json({ meeting, redirectedMeetingId });
   });
 
   app.post(

@@ -110,6 +110,8 @@ import {
   deleteAllMeetingsServerApi,
   deleteMeetingServerApi,
   enableMeetingShareApi,
+  fetchMeetingByIdApi,
+  finalizeRoomServerApi,
   getFirebaseAuthHeaders,
   postGeminiApi,
   revokeMeetingShareApi,
@@ -118,6 +120,7 @@ import {
 } from "./services/meetingsApi";
 import {
   deleteMeetingFromFirestore,
+  fetchMeetingByIdFromFirestore,
   fetchMeetingsPageFromFirestore,
   getMeetingRecordingDownloadUrl,
   loadFullMeetingTranscript,
@@ -129,6 +132,7 @@ import {
   updateMeetingActionItemsInFirestore,
   updateMeetingReportInFirestore,
   updateMeetingShareInFirestore,
+  updateMeetingTitleInFirestore,
   updateMeetingTranscriptAndSpeakersInFirestore,
   uploadMeetingRecordingToStorage,
 } from "./services/firestoreMeetings";
@@ -233,7 +237,123 @@ function removeLocalPendingMeeting(meetingId: string): void {
 }
 
 const ACTIVE_ROOM_SESSION_KEY = "vinxa_active_room_session";
+const ACTIVE_ROOM_SNAPSHOT_PREFIX = "vinxa_room_";
 const REVIEW_MEETING_ID_KEY = "vinxa_review_meeting_id";
+const LAST_WORKSPACE_ROUTE_KEY = "vinxa_last_workspace_route";
+
+const WORKSPACE_VIEW_PATHS: Record<Exclude<WorkspaceView, "live" | "review">, string> = {
+  dashboard: "/dashboard",
+  history: "/meetings",
+  search: "/search",
+  tasks: "/tasks",
+  shared: "/shared-notes",
+  settings: "/settings",
+};
+
+interface ParsedWorkspaceLocation {
+  view: WorkspaceView;
+  roomId?: string;
+  meetingId?: string;
+  isWorkspaceRoute: boolean;
+}
+
+function parseWorkspaceLocation(useSessionFallback = true): ParsedWorkspaceLocation {
+  if (typeof window === "undefined") {
+    return { view: "dashboard", isWorkspaceRoute: false };
+  }
+
+  const parsePathAndQuery = (rawPath: string, rawSearch: string): ParsedWorkspaceLocation | null => {
+    const pathname = rawPath.replace(/\/+$/, "") || "/";
+    const params = new URLSearchParams(rawSearch);
+
+    const roomMatch = pathname.match(/^\/(?:room|live)\/([^/]+)$/);
+    if (roomMatch) {
+      return {
+        view: "live",
+        roomId: decodeURIComponent(roomMatch[1]),
+        isWorkspaceRoute: true,
+      };
+    }
+    if (pathname === "/room" || pathname === "/live") {
+      return {
+        view: "live",
+        roomId: params.get("room") || undefined,
+        isWorkspaceRoute: true,
+      };
+    }
+
+    const reviewMatch = pathname.match(/^\/review\/([^/]+)$/);
+    if (reviewMatch) {
+      return {
+        view: "review",
+        meetingId: decodeURIComponent(reviewMatch[1]),
+        isWorkspaceRoute: true,
+      };
+    }
+    if (pathname === "/review") {
+      return {
+        view: "review",
+        meetingId: params.get("id") || undefined,
+        isWorkspaceRoute: true,
+      };
+    }
+
+    if (pathname === "/dashboard") return { view: "dashboard", isWorkspaceRoute: true };
+    if (pathname === "/meetings" || pathname === "/history") {
+      return { view: "history", isWorkspaceRoute: true };
+    }
+    if (pathname === "/search") return { view: "search", isWorkspaceRoute: true };
+    if (pathname === "/tasks") return { view: "tasks", isWorkspaceRoute: true };
+    if (pathname === "/shared-notes" || pathname === "/shared") {
+      return { view: "shared", isWorkspaceRoute: true };
+    }
+    if (pathname === "/settings") return { view: "settings", isWorkspaceRoute: true };
+
+    const viewParam = params.get("view");
+    if (viewParam === "live") {
+      return {
+        view: "live",
+        roomId: params.get("room") || undefined,
+        isWorkspaceRoute: true,
+      };
+    }
+    if (viewParam === "review") {
+      return {
+        view: "review",
+        meetingId: params.get("id") || undefined,
+        isWorkspaceRoute: true,
+      };
+    }
+    if (
+      viewParam === "dashboard" ||
+      viewParam === "history" ||
+      viewParam === "search" ||
+      viewParam === "tasks" ||
+      viewParam === "shared" ||
+      viewParam === "settings"
+    ) {
+      return { view: viewParam, isWorkspaceRoute: true };
+    }
+
+    return null;
+  };
+
+  const direct = parsePathAndQuery(window.location.pathname, window.location.search);
+  if (direct) return direct;
+
+  if (useSessionFallback && (window.location.pathname === "/" || window.location.pathname === "")) {
+    try {
+      const savedRoute = sessionStorage.getItem(LAST_WORKSPACE_ROUTE_KEY);
+      if (savedRoute) {
+        const url = new URL(savedRoute, window.location.origin);
+        const restored = parsePathAndQuery(url.pathname, url.search);
+        if (restored) return restored;
+      }
+    } catch {}
+  }
+
+  return { view: "dashboard", isWorkspaceRoute: false };
+}
 
 export interface ActiveRoomSnapshot {
   sessionId: string;
@@ -251,20 +371,35 @@ export interface ActiveRoomSnapshot {
   recordingState: RecordingLifecycleState;
 }
 
-function loadSavedActiveRoom(): ActiveRoomSnapshot | null {
+function isFreshRoomSnapshot(parsed: ActiveRoomSnapshot | null): parsed is ActiveRoomSnapshot {
+  return Boolean(
+    parsed &&
+      parsed.sessionId &&
+      Date.now() - (parsed.lastSavedAtMs || 0) < 24 * 3600 * 1000
+  );
+}
+
+function loadSavedActiveRoom(preferredRoomId?: string): ActiveRoomSnapshot | null {
   try {
+    if (preferredRoomId) {
+      const roomSpecific =
+        localStorage.getItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${preferredRoomId}`) ||
+        sessionStorage.getItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${preferredRoomId}`);
+      if (roomSpecific) {
+        const parsed = JSON.parse(roomSpecific) as ActiveRoomSnapshot;
+        if (isFreshRoomSnapshot(parsed)) return parsed;
+      }
+    }
+
     const raw =
       localStorage.getItem(ACTIVE_ROOM_SESSION_KEY) ||
       sessionStorage.getItem(ACTIVE_ROOM_SESSION_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as ActiveRoomSnapshot;
-    // Allow restoring sessions saved within the last 24 hours
-    if (
-      parsed &&
-      parsed.sessionId &&
-      Date.now() - (parsed.lastSavedAtMs || 0) < 24 * 3600 * 1000
-    ) {
-      return parsed;
+    if (isFreshRoomSnapshot(parsed)) {
+      if (!preferredRoomId || parsed.sessionId === preferredRoomId) {
+        return parsed;
+      }
     }
   } catch {}
   return null;
@@ -275,11 +410,26 @@ function saveActiveRoom(snapshot: ActiveRoomSnapshot): void {
     const str = JSON.stringify(snapshot);
     localStorage.setItem(ACTIVE_ROOM_SESSION_KEY, str);
     sessionStorage.setItem(ACTIVE_ROOM_SESSION_KEY, str);
+    localStorage.setItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${snapshot.sessionId}`, str);
+    sessionStorage.setItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${snapshot.sessionId}`, str);
   } catch {}
 }
 
-function clearSavedActiveRoom(): void {
+function clearSavedActiveRoom(roomId?: string): void {
   try {
+    if (roomId) {
+      localStorage.removeItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${roomId}`);
+      sessionStorage.removeItem(`${ACTIVE_ROOM_SNAPSHOT_PREFIX}${roomId}`);
+      const currentRaw =
+        localStorage.getItem(ACTIVE_ROOM_SESSION_KEY) ||
+        sessionStorage.getItem(ACTIVE_ROOM_SESSION_KEY);
+      if (currentRaw) {
+        const parsed = JSON.parse(currentRaw) as ActiveRoomSnapshot;
+        if (parsed?.sessionId && parsed.sessionId !== roomId) {
+          return;
+        }
+      }
+    }
     localStorage.removeItem(ACTIVE_ROOM_SESSION_KEY);
     sessionStorage.removeItem(ACTIVE_ROOM_SESSION_KEY);
   } catch {}
@@ -321,16 +471,12 @@ class ErrorBoundary extends React.Component<
 }
 
 function VinxaApp() {
-  // Public read-only shared route check
+  // Public read-only shared route check & initial workspace route parsing
   const [sharedRouteToken, setSharedRouteToken] = useState<string | null>(() =>
     getSharedTokenFromLocation()
   );
-
-  useEffect(() => {
-    const handlePop = () => setSharedRouteToken(getSharedTokenFromLocation());
-    window.addEventListener("popstate", handlePop);
-    return () => window.removeEventListener("popstate", handlePop);
-  }, []);
+  const initialRoute = useRef<ParsedWorkspaceLocation>(parseWorkspaceLocation(true)).current;
+  const initialUrlOnlyRoute = useRef<ParsedWorkspaceLocation>(parseWorkspaceLocation(false)).current;
 
   // Auth state
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -338,7 +484,9 @@ function VinxaApp() {
   const [authBusy, setAuthBusy] = useState(false);
 
   const [authMode, setAuthMode] = useState<"login" | "signup" | "reset">("login");
-  const [showAuthPortal, setShowAuthPortal] = useState(false);
+  const [showAuthPortal, setShowAuthPortal] = useState(
+    () => initialUrlOnlyRoute.isWorkspaceRoute
+  );
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
   const [signupUsername, setSignupUsername] = useState("");
@@ -438,31 +586,36 @@ function VinxaApp() {
   }, [defaultMicDeviceId]);
 
   // Active Room Recovery Snapshot (loaded once on component initialization)
-  const initialActiveRoom = useRef<ActiveRoomSnapshot | null>(loadSavedActiveRoom()).current;
+  const initialActiveRoom = useRef<ActiveRoomSnapshot | null>(
+    loadSavedActiveRoom(initialRoute.roomId)
+  ).current;
 
   // Navigation & Meeting Archive State
   const [currentView, setCurrentView] = useState<WorkspaceView>(() => {
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const viewParam = urlParams.get("view");
-      if (viewParam === "live" || (initialActiveRoom && initialActiveRoom.sessionId)) {
-        return "live";
-      }
-      if (
-        viewParam === "history" ||
-        viewParam === "search" ||
-        viewParam === "tasks" ||
-        viewParam === "shared" ||
-        viewParam === "settings"
-      ) {
-        return viewParam as WorkspaceView;
-      }
-      if (viewParam === "review") {
-        return "review";
-      }
-    } catch {}
+    if (initialRoute.isWorkspaceRoute) {
+      return initialRoute.view;
+    }
+    if (initialActiveRoom && initialActiveRoom.sessionId) {
+      return "live";
+    }
     return "dashboard";
   });
+  const [pendingRoomId, setPendingRoomId] = useState<string | null>(
+    () =>
+      initialRoute.roomId ||
+      (!initialRoute.isWorkspaceRoute ? initialActiveRoom?.sessionId || null : null)
+  );
+  const [pendingReviewId, setPendingReviewId] = useState<string | null>(
+    () =>
+      initialRoute.meetingId ||
+      (initialRoute.view === "review"
+        ? localStorage.getItem(REVIEW_MEETING_ID_KEY)
+        : null)
+  );
+  const [roomHydrating, setRoomHydrating] = useState(false);
+  const [roomNotFound, setRoomNotFound] = useState(false);
+  const [reviewLoading, setReviewLoading] = useState(false);
+  const [reviewNotFound, setReviewNotFound] = useState(false);
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
@@ -528,7 +681,7 @@ function VinxaApp() {
   const [inFlightChunks, setInFlightChunks] = useState(0);
   const [streamEndedReason, setStreamEndedReason] = useState(() =>
     initialActiveRoom
-      ? "Meeting room restored after page refresh. Your captured transcript and notes are preserved. Click Resume Audio Capture to reconnect audio, or Stop Meeting to finalize notes."
+      ? "Meeting room restored from database after page refresh."
       : ""
   );
   const [interruptionReason, setInterruptionReason] = useState("");
@@ -621,12 +774,105 @@ function VinxaApp() {
     return () => clearTimeout(timeout);
   }, [liveAlert]);
 
-  // Re-establish WebSocket connection if restoring an ongoing live meeting room after refresh
-  useEffect(() => {
-    if (!initialActiveRoom?.sessionId) return;
+  // Build clean URL path for a workspace view
+  const buildWorkspacePath = (
+    view: WorkspaceView,
+    opts?: { meetingId?: string; roomId?: string }
+  ): string => {
+    if (view === "live") {
+      const rid = opts?.roomId || pendingRoomId || sessionIdRef.current;
+      return rid ? `/room/${encodeURIComponent(rid)}` : "/room";
+    }
+    if (view === "review") {
+      const mid = opts?.meetingId || pendingReviewId || selectedMeeting?.id;
+      return mid ? `/review/${encodeURIComponent(mid)}` : "/review";
+    }
+    return WORKSPACE_VIEW_PATHS[view] || "/dashboard";
+  };
 
+  // Unified workspace navigation helper: keeps URL and sessionStorage stable across reloads
+  const navigateToView = (
+    view: WorkspaceView,
+    opts?: { meetingId?: string; roomId?: string; replace?: boolean }
+  ) => {
+    if (view === "live" && opts?.roomId) {
+      setPendingRoomId(opts.roomId);
+      setRoomNotFound(false);
+    }
+    if (view === "review" && opts?.meetingId) {
+      setPendingReviewId(opts.meetingId);
+      setReviewNotFound(false);
+      try {
+        localStorage.setItem(REVIEW_MEETING_ID_KEY, opts.meetingId);
+      } catch {}
+    }
+    setCurrentView(view);
+
+    if (typeof window !== "undefined") {
+      const targetPath = buildWorkspacePath(view, opts);
+      try {
+        sessionStorage.setItem(LAST_WORKSPACE_ROUTE_KEY, targetPath);
+      } catch {}
+      try {
+        const currentFull = `${window.location.pathname}${window.location.search}`;
+        if (currentFull !== targetPath) {
+          if (opts?.replace) {
+            window.history.replaceState({}, "", targetPath);
+          } else {
+            window.history.pushState({}, "", targetPath);
+          }
+        }
+      } catch {}
+    }
+  };
+
+  // Handle browser Back / Forward buttons across both public shared routes and workspace sections
+  useEffect(() => {
+    const handlePop = () => {
+      const sharedToken = getSharedTokenFromLocation();
+      setSharedRouteToken(sharedToken);
+      if (sharedToken) return;
+
+      const parsed = parseWorkspaceLocation(false);
+      if (parsed.isWorkspaceRoute) {
+        setCurrentView(parsed.view);
+        if (parsed.view === "live") {
+          setPendingRoomId(parsed.roomId || null);
+          setRoomNotFound(false);
+        }
+        if (parsed.view === "review") {
+          setPendingReviewId(
+            parsed.meetingId || localStorage.getItem(REVIEW_MEETING_ID_KEY) || null
+          );
+          setReviewNotFound(false);
+        }
+        try {
+          sessionStorage.setItem(
+            LAST_WORKSPACE_ROUTE_KEY,
+            `${window.location.pathname}${window.location.search}`
+          );
+        } catch {}
+      }
+    };
+    window.addEventListener("popstate", handlePop);
+    return () => window.removeEventListener("popstate", handlePop);
+  }, []);
+
+  // Re-establish WebSocket connection AFTER auth is ready when restoring a live room after reload
+  useEffect(() => {
+    if (!authReady || !currentUser || currentView !== "live") return;
+    if (!sessionIdRef.current || socketRef.current) return;
+    if (
+      recordingState === "stopping" ||
+      recordingState === "processing" ||
+      recordingState === "completed"
+    ) {
+      return;
+    }
+
+    const activeId = sessionIdRef.current;
     const socket = new MeetingCaptureSocket({
-      sessionId: initialActiveRoom.sessionId,
+      sessionId: activeId,
       hasStartedOnce: true,
       getAuthToken: async () =>
         auth?.currentUser ? auth.currentUser.getIdToken() : undefined,
@@ -651,9 +897,9 @@ function VinxaApp() {
     socketRef.current = socket;
     socket.connect();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [authReady, currentUser?.uid, currentView, pendingRoomId, roomHydrating, recordingState]);
 
-  // Continuous auto-save of active room session so page refresh never loses the meeting
+  // Continuous auto-save of active room session to browser storage
   useEffect(() => {
     if (
       sessionIdRef.current &&
@@ -691,6 +937,91 @@ function VinxaApp() {
     recordingState,
   ]);
 
+  // Debounced sync of live room transcript, speakers, title, and live intelligence to database (Firestore + server store)
+  useEffect(() => {
+    const activeId = sessionIdRef.current;
+    if (!authReady || !currentUser || !activeId) return;
+    if (
+      recordingState === "stopping" ||
+      recordingState === "processing" ||
+      recordingState === "completed" ||
+      recordingState === "idle"
+    ) {
+      return;
+    }
+
+    const handle = setTimeout(() => {
+      if (sessionIdRef.current !== activeId) return;
+      const nowMs = Date.now();
+      const participants = deriveParticipantsFromTranscript(
+        transcriptRef.current,
+        speakersRef.current
+      );
+      const roomRecord: MeetingRecord = {
+        id: activeId,
+        title: meetingTitleRef.current.trim() || "Untitled Meeting",
+        date: new Date().toLocaleString(),
+        duration: formatTime(recordingSeconds),
+        participants,
+        transcript: [...transcriptRef.current],
+        summary: "Live meeting session in progress...",
+        keyTopics: liveIntelligenceRef.current.topics,
+        keyPoints: liveIntelligenceRef.current.keyPoints,
+        decisions: liveIntelligenceRef.current.decisions,
+        unresolvedQuestions: liveIntelligenceRef.current.unresolvedQuestions,
+        uncertainties: [],
+        actionItems: liveIntelligenceRef.current.emergingActionItems.map((item, idx) => ({
+          id: `act-${idx}-${nowMs}`,
+          task: item.task,
+          assignee: item.assignee || "Unassigned (not specified)",
+          deadline: item.deadline || "Not specified",
+          completed: false,
+          uncertain: Boolean(item.uncertain),
+        })),
+        sentiment: "Informational",
+        captureSource: captureSourceRef.current,
+        status: "processing",
+        speakerMappings:
+          Object.keys(speakerAliasesRef.current).length > 0
+            ? { ...speakerAliasesRef.current }
+            : undefined,
+        shareEnabled: false,
+        createdAtMs: Math.max(1, nowMs - recordingSeconds * 1000),
+      };
+
+      upsertLocalPendingMeeting(roomRecord);
+      setMeetings((prev) => {
+        const exists = prev.some((m) => m.id === activeId);
+        if (!exists) return [roomRecord, ...prev];
+        return prev.map((m) =>
+          m.id === activeId
+            ? {
+                ...m,
+                title: roomRecord.title,
+                duration: roomRecord.duration,
+                participants: roomRecord.participants,
+                transcript: roomRecord.transcript,
+                keyTopics: roomRecord.keyTopics,
+                keyPoints: roomRecord.keyPoints,
+                decisions: roomRecord.decisions,
+                unresolvedQuestions: roomRecord.unresolvedQuestions,
+                actionItems: roomRecord.actionItems,
+                speakerMappings: roomRecord.speakerMappings,
+              }
+            : m
+        );
+      });
+      syncMeetingsToServer([roomRecord]);
+      if (db) {
+        updateMeetingReportInFirestore(currentUser.uid, roomRecord).catch(() => {});
+        updateMeetingTitleInFirestore(currentUser.uid, roomRecord).catch(() => {});
+      }
+    }, 1200);
+
+    return () => clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, currentUser?.uid, meetingTitle, transcript, speakers, liveIntelligence, recordingState]);
+
   // Prevent accidental page refresh while in a live meeting and guarantee synchronous flush
   useEffect(() => {
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -727,48 +1058,252 @@ function VinxaApp() {
     return () => window.removeEventListener("beforeunload", handleBeforeUnload);
   }, [sourceLabel, recordingSeconds, isMicMuted, currentView, recordingState]);
 
-  // Synchronize URL parameters with current view and meeting room
+  // Synchronize URL path and sessionStorage whenever authenticated workspace state changes
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    if (typeof window === "undefined" || !authReady || !currentUser || sharedRouteToken) return;
     try {
-      const url = new URL(window.location.href);
-      if (currentView === "live" && sessionIdRef.current) {
-        url.searchParams.set("view", "live");
-        url.searchParams.set("room", sessionIdRef.current);
-        window.history.replaceState({}, "", url.toString());
-      } else if (currentView === "review" && selectedMeeting) {
-        url.searchParams.set("view", "review");
-        url.searchParams.set("id", selectedMeeting.id);
-        localStorage.setItem(REVIEW_MEETING_ID_KEY, selectedMeeting.id);
-        window.history.replaceState({}, "", url.toString());
-      } else {
-        if (url.searchParams.has("room") || url.searchParams.get("view") === "live") {
-          url.searchParams.delete("room");
-          url.searchParams.delete("view");
-          window.history.replaceState({}, "", url.toString());
-        }
+      const targetPath = buildWorkspacePath(currentView);
+      sessionStorage.setItem(LAST_WORKSPACE_ROUTE_KEY, targetPath);
+      const currentFull = `${window.location.pathname}${window.location.search}`;
+      if (currentFull !== targetPath) {
+        window.history.replaceState({}, "", targetPath);
+      }
+      if (currentView === "review" && (selectedMeeting?.id || pendingReviewId)) {
+        localStorage.setItem(
+          REVIEW_MEETING_ID_KEY,
+          selectedMeeting?.id || pendingReviewId || ""
+        );
       }
     } catch {}
-  }, [currentView, selectedMeeting]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, currentUser?.uid, currentView, selectedMeeting?.id, pendingRoomId, pendingReviewId, sharedRouteToken]);
 
-  // Restore selected meeting in review mode after refresh if available
+  // Hydrate /room/:roomId from browser snapshot, Firestore, or server store after reload or direct link
   useEffect(() => {
-    if (
-      !selectedMeeting &&
-      (currentView === "review" ||
-        new URLSearchParams(window.location.search).get("view") === "review")
-    ) {
-      const targetId =
-        new URLSearchParams(window.location.search).get("id") ||
-        localStorage.getItem(REVIEW_MEETING_ID_KEY);
-      if (targetId && meetings.length > 0) {
-        const found = meetings.find((m) => m.id === targetId);
-        if (found) {
-          openMeetingReview(found);
-        }
-      }
+    if (!authReady || !currentUser || currentView !== "live") return;
+    const targetRoomId = pendingRoomId || sessionIdRef.current;
+    if (!targetRoomId) return;
+
+    // Already hydrated in active memory
+    if (sessionIdRef.current === targetRoomId && recordingStateRef.current !== "idle") {
+      setRoomHydrating(false);
+      setRoomNotFound(false);
+      return;
     }
-  }, [meetings, selectedMeeting, currentView]);
+
+    let cancelled = false;
+
+    const hydrateRoom = async () => {
+      setRoomHydrating(true);
+      setRoomNotFound(false);
+
+      const snapshot = loadSavedActiveRoom(targetRoomId);
+      if (snapshot && snapshot.sessionId === targetRoomId) {
+        if (cancelled) return;
+        sessionIdRef.current = snapshot.sessionId;
+        setMeetingTitle(snapshot.meetingTitle);
+        meetingTitleRef.current = snapshot.meetingTitle;
+        setCaptureSource(snapshot.captureSource);
+        captureSourceRef.current = snapshot.captureSource;
+        setSourceLabel(snapshot.sourceLabel || "Microphone");
+        setSpeakers(snapshot.speakers || []);
+        speakersRef.current = snapshot.speakers || [];
+        setTranscript(snapshot.transcript || []);
+        transcriptRef.current = snapshot.transcript || [];
+        speakerAliasesRef.current = snapshot.speakerAliases || {};
+        setLiveIntelligence(
+          snapshot.liveIntelligence || {
+            keyPoints: [],
+            topics: [],
+            decisions: [],
+            unresolvedQuestions: [],
+            emergingActionItems: [],
+            updatedAt: "",
+          }
+        );
+        setRecordingSeconds(snapshot.recordingSeconds || 0);
+        setIsMicMuted(Boolean(snapshot.isMicMuted));
+        setRecordingState("paused");
+        setStreamEndedReason("Meeting room restored from database after page refresh.");
+        setRoomHydrating(false);
+        return;
+      }
+
+      // Look up in memory list -> Firestore -> backend store (with finalized redirect resolution)
+      let dbMeeting: MeetingRecord | null =
+        meetings.find((m) => m.id === targetRoomId) || null;
+      let redirectedId: string | undefined;
+
+      if (!dbMeeting && db) {
+        dbMeeting = await fetchMeetingByIdFromFirestore(currentUser.uid, targetRoomId).catch(
+          () => null
+        );
+      }
+
+      const serverLookup = await fetchMeetingByIdApi(targetRoomId).catch(() => null);
+      if (serverLookup?.redirectedMeetingId) {
+        redirectedId = serverLookup.redirectedMeetingId;
+        if (serverLookup.meeting) {
+          dbMeeting = serverLookup.meeting;
+        } else if (db) {
+          dbMeeting = await fetchMeetingByIdFromFirestore(
+            currentUser.uid,
+            redirectedId
+          ).catch(() => null);
+        }
+      } else if (!dbMeeting && serverLookup?.meeting) {
+        dbMeeting = serverLookup.meeting;
+      }
+
+      if (cancelled) return;
+
+      if (redirectedId || (dbMeeting && (dbMeeting.status !== "processing" || !dbMeeting.id.startsWith("room-")))) {
+        clearSavedActiveRoom(targetRoomId);
+        sessionIdRef.current = "";
+        setPendingRoomId(null);
+        setRoomHydrating(false);
+        if (dbMeeting) {
+          await openMeetingReview(dbMeeting, { replace: true });
+        } else if (redirectedId) {
+          navigateToView("review", { meetingId: redirectedId, replace: true });
+        }
+        return;
+      }
+
+      if (dbMeeting) {
+        const restoredParticipants = deriveParticipantsFromTranscript(
+          dbMeeting.transcript || [],
+          dbMeeting.participants || []
+        );
+        const restoredSecs =
+          parseDurationSeconds(dbMeeting.duration) ||
+          (dbMeeting.createdAtMs
+            ? Math.max(0, Math.floor((Date.now() - dbMeeting.createdAtMs) / 1000))
+            : 0);
+        const restoredIntel: LiveIntelligence = {
+          keyPoints: dbMeeting.keyPoints || [],
+          topics: dbMeeting.keyTopics || [],
+          decisions: dbMeeting.decisions || [],
+          unresolvedQuestions: dbMeeting.unresolvedQuestions || [],
+          emergingActionItems: (dbMeeting.actionItems || []).map((a) => ({
+            task: a.task,
+            assignee: a.assignee,
+            deadline: a.deadline,
+            uncertain: Boolean(a.uncertain),
+          })),
+          updatedAt: "",
+        };
+
+        sessionIdRef.current = dbMeeting.id;
+        setMeetingTitle(dbMeeting.title || "Untitled Meeting");
+        meetingTitleRef.current = dbMeeting.title || "Untitled Meeting";
+        const src: CaptureSource = dbMeeting.captureSource === "tab" ? "tab" : "microphone";
+        setCaptureSource(src);
+        captureSourceRef.current = src;
+        setSourceLabel(src === "tab" ? "Browser Tab Audio" : "Microphone");
+        setSpeakers(restoredParticipants);
+        speakersRef.current = restoredParticipants;
+        setTranscript(dbMeeting.transcript || []);
+        transcriptRef.current = dbMeeting.transcript || [];
+        speakerAliasesRef.current = dbMeeting.speakerMappings || {};
+        setLiveIntelligence(restoredIntel);
+        setRecordingSeconds(restoredSecs);
+        setIsMicMuted(false);
+        setRecordingState("paused");
+        setStreamEndedReason("Meeting room restored from database after page refresh.");
+
+        saveActiveRoom({
+          sessionId: dbMeeting.id,
+          meetingTitle: dbMeeting.title || "Untitled Meeting",
+          captureSource: src,
+          sourceLabel: src === "tab" ? "Browser Tab Audio" : "Microphone",
+          startedAtMs: dbMeeting.createdAtMs || Date.now() - restoredSecs * 1000,
+          lastSavedAtMs: Date.now(),
+          recordingSeconds: restoredSecs,
+          transcript: dbMeeting.transcript || [],
+          speakers: restoredParticipants,
+          speakerAliases: dbMeeting.speakerMappings || {},
+          liveIntelligence: restoredIntel,
+          isMicMuted: false,
+          recordingState: "paused",
+        });
+
+        setRoomHydrating(false);
+        return;
+      }
+
+      if (!meetingsLoading) {
+        setRoomNotFound(true);
+        setRoomHydrating(false);
+      }
+    };
+
+    hydrateRoom();
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, currentUser?.uid, currentView, pendingRoomId, meetingsLoading]);
+
+  // Restore selected meeting in review mode from DB/Firestore/cache after reload
+  useEffect(() => {
+    if (!authReady || !currentUser || currentView !== "review") return;
+
+    const targetId =
+      pendingReviewId ||
+      parseWorkspaceLocation(false).meetingId ||
+      localStorage.getItem(REVIEW_MEETING_ID_KEY);
+
+    if (!targetId) {
+      if (!selectedMeeting && !meetingsLoading) {
+        setReviewNotFound(true);
+      }
+      return;
+    }
+
+    if (selectedMeeting?.id === targetId) {
+      setReviewLoading(false);
+      setReviewNotFound(false);
+      return;
+    }
+
+    const foundLocal = meetings.find((m) => m.id === targetId);
+    if (foundLocal) {
+      openMeetingReview(foundLocal, { replace: true });
+      return;
+    }
+
+    if (meetingsLoading) return;
+
+    let cancelled = false;
+    setReviewLoading(true);
+    setReviewNotFound(false);
+
+    (async () => {
+      let fetched: MeetingRecord | null = null;
+      if (db) {
+        fetched = await fetchMeetingByIdFromFirestore(currentUser.uid, targetId).catch(
+          () => null
+        );
+      }
+      if (!fetched) {
+        const apiRes = await fetchMeetingByIdApi(targetId).catch(() => null);
+        fetched = apiRes?.meeting || null;
+      }
+      if (cancelled) return;
+      setReviewLoading(false);
+      if (fetched) {
+        await openMeetingReview(fetched, { replace: true });
+      } else {
+        setReviewNotFound(true);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authReady, currentUser?.uid, currentView, pendingReviewId, meetings, meetingsLoading, selectedMeeting?.id]);
 
   useEffect(() => {
     return () => {
@@ -943,7 +1478,17 @@ function VinxaApp() {
     }
   };
 
-  const openMeetingReview = async (meeting: MeetingRecord) => {
+  const openLiveRoom = (roomId: string, opts?: { replace?: boolean }) => {
+    setRoomNotFound(false);
+    navigateToView("live", { roomId, replace: opts?.replace });
+  };
+
+  const openMeetingReview = async (
+    meeting: MeetingRecord,
+    opts?: { replace?: boolean }
+  ) => {
+    setReviewNotFound(false);
+    setReviewLoading(false);
     setSelectedMeeting(meeting);
     setRecordingAudioUrl("");
     setRecordingAudioError("");
@@ -951,7 +1496,7 @@ function VinxaApp() {
     setReviewTranscriptView("chronological");
     setReviewSpeakerFilter("All");
     setReviewOnlyHighlighted(false);
-    setCurrentView("review");
+    navigateToView("review", { meetingId: meeting.id, replace: opts?.replace });
 
     if (currentUser && meeting.transcriptInSubcollection) {
       try {
@@ -963,6 +1508,14 @@ function VinxaApp() {
         // Keep inline preview if subcollection fetch fails
       }
     }
+  };
+
+  const handleOpenMeetingItem = (meeting: MeetingRecord) => {
+    if (meeting.status === "processing" && meeting.id.startsWith("room-")) {
+      openLiveRoom(meeting.id);
+      return;
+    }
+    openMeetingReview(meeting);
   };
 
   const handleLoadRecordingAudio = async (recordingPath: string) => {
@@ -1285,6 +1838,17 @@ function VinxaApp() {
     socketRef.current = null;
     await stopMicTestRef.current?.().catch(() => {});
     stopMicTestRef.current = null;
+    clearSavedActiveRoom(sessionIdRef.current || undefined);
+    sessionIdRef.current = "";
+    try {
+      sessionStorage.removeItem(LAST_WORKSPACE_ROUTE_KEY);
+      localStorage.removeItem(REVIEW_MEETING_ID_KEY);
+      if (typeof window !== "undefined") {
+        window.history.replaceState({}, "", "/");
+      }
+    } catch {}
+    setPendingRoomId(null);
+    setPendingReviewId(null);
     setHasActiveAudio(false);
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setRecordingState("idle");
@@ -1562,8 +2126,9 @@ function VinxaApp() {
     await pipelineRef.current?.stop().catch(() => {});
     socketRef.current?.close();
 
-    const sessionId = `session-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
-    sessionIdRef.current = sessionId;
+    const createdAtMs = Date.now();
+    const roomId = `room-${createdAtMs}-${Math.random().toString(36).slice(2, 7)}`;
+    sessionIdRef.current = roomId;
     lastChunkSeqRef.current = 0;
     speakerAliasesRef.current = {};
 
@@ -1592,10 +2157,12 @@ function VinxaApp() {
     setStreamEndedReason("");
     setInterruptionReason("");
     setWsReconnectAttempt(0);
+    setRoomNotFound(false);
+    setRoomHydrating(false);
     setRecordingState("connecting");
 
     const socket = new MeetingCaptureSocket({
-      sessionId,
+      sessionId: roomId,
       getAuthToken: async () =>
         auth?.currentUser ? auth.currentUser.getIdToken() : undefined,
       getSyncPayload: () => ({
@@ -1641,6 +2208,7 @@ function VinxaApp() {
     } catch (err) {
       socket.close();
       socketRef.current = null;
+      sessionIdRef.current = "";
       stopAllActiveCaptureStreams();
       if (audioContext && audioContext.state !== "closed") {
         audioContext.close().catch(() => {});
@@ -1648,17 +2216,44 @@ function VinxaApp() {
       throw err;
     }
 
+    const liveRoomRecord: MeetingRecord = {
+      id: roomId,
+      title: title.trim() || "Untitled Meeting",
+      date: new Date(createdAtMs).toLocaleString(),
+      duration: "00:00",
+      participants: [],
+      transcript: [],
+      summary: "Live meeting session in progress...",
+      keyTopics: [],
+      keyPoints: [],
+      decisions: [],
+      unresolvedQuestions: [],
+      uncertainties: [],
+      actionItems: [],
+      sentiment: "Informational",
+      captureSource: source,
+      status: "processing",
+      shareEnabled: false,
+      createdAtMs,
+    };
+
+    upsertLocalPendingMeeting(liveRoomRecord);
+    setMeetings((prev) => [liveRoomRecord, ...prev.filter((m) => m.id !== roomId)]);
+    syncMeetingsToServer([liveRoomRecord]);
+    if (currentUser && db) {
+      saveMeetingToFirestore(currentUser.uid, liveRoomRecord).catch(() => {});
+    }
+
     setRecordingState("recording");
     setShowStartModal(false);
     setLiveAlert({ title, source });
-    setCurrentView("live");
     saveActiveRoom({
-      sessionId,
+      sessionId: roomId,
       meetingTitle: title,
       captureSource: source,
       sourceLabel: sourceName,
-      startedAtMs: Date.now(),
-      lastSavedAtMs: Date.now(),
+      startedAtMs: createdAtMs,
+      lastSavedAtMs: createdAtMs,
       recordingSeconds: 0,
       transcript: [],
       speakers: [],
@@ -1674,6 +2269,7 @@ function VinxaApp() {
       isMicMuted: false,
       recordingState: "recording",
     });
+    navigateToView("live", { roomId });
   };
 
   const handleStartTabCapture = async (title: string) => {
@@ -2130,6 +2726,7 @@ function VinxaApp() {
     setLiveAlert(null);
     setInterimTranscript(null);
 
+    const activeRoomId = sessionIdRef.current;
     const recordedAudio: RecordedAudioResult | null =
       (await pipelineRef.current?.stop().catch(() => null)) || null;
     pipelineRef.current = null;
@@ -2151,6 +2748,10 @@ function VinxaApp() {
       transcriptRef.current,
       speakersRef.current
     );
+
+    // Clear active room recovery snapshot now that we are finalizing into a saved meeting
+    clearSavedActiveRoom(activeRoomId || undefined);
+    setPendingRoomId(null);
 
     // Save initial processing record immediately so transcript survives reloads/failures
     let draftRecord: MeetingRecord = {
@@ -2194,8 +2795,11 @@ function VinxaApp() {
     setRecordingAudioUrl("");
     setRecordingAudioError("");
     setSelectedMeeting(draftRecord);
-    setMeetings((prev) => [draftRecord, ...prev.filter((m) => m.id !== meetingId)]);
-    setCurrentView("review");
+    setMeetings((prev) => [
+      draftRecord,
+      ...prev.filter((m) => m.id !== meetingId && m.id !== activeRoomId),
+    ]);
+    navigateToView("review", { meetingId, replace: true });
     syncMeetingsToServer([draftRecord]);
 
     if (currentUser && db) {
@@ -2238,7 +2842,7 @@ function VinxaApp() {
 
         socketRef.current?.send({
           type: "session:stop",
-          sessionId: sessionIdRef.current,
+          sessionId: activeRoomId,
           autoSummarize,
         });
       });
@@ -2255,6 +2859,7 @@ function VinxaApp() {
 
     socketRef.current?.close();
     socketRef.current = null;
+    sessionIdRef.current = "";
     setWsState("idle");
     setInFlightChunks(0);
 
@@ -2334,7 +2939,7 @@ function VinxaApp() {
     );
     setMeetings((prev) => [
       finalizedRecord,
-      ...prev.filter((m) => m.id !== meetingId),
+      ...prev.filter((m) => m.id !== meetingId && m.id !== activeRoomId),
     ]);
     syncMeetingsToServer([finalizedRecord]);
 
@@ -2344,9 +2949,19 @@ function VinxaApp() {
       removeLocalPendingMeeting(meetingId);
     }
 
+    if (activeRoomId && activeRoomId !== meetingId) {
+      removeLocalPendingMeeting(activeRoomId);
+      finalizeRoomServerApi(activeRoomId, finalizedRecord).catch(() => {});
+    }
+
     if (currentUser && db) {
       try {
         await updateMeetingReportInFirestore(currentUser.uid, finalizedRecord);
+        if (activeRoomId && activeRoomId !== meetingId) {
+          await deleteMeetingFromFirestore(currentUser.uid, { id: activeRoomId }).catch(
+            () => {}
+          );
+        }
         const analytics = getFirebaseAnalytics();
         if (analytics) {
           logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
@@ -2634,6 +3249,7 @@ ${
       }
       await deleteMeetingServerApi(id).catch(() => {});
     }
+    clearSavedActiveRoom(id);
     removeLocalPendingMeeting(id);
     setMeetings((prev) => prev.filter((m) => m.id !== id));
     setHistoryPages((prev) => prev.filter((m) => m.id !== id));
@@ -2641,7 +3257,10 @@ ${
     if (selectedMeeting?.id === id) {
       setSelectedMeeting(null);
       setRecordingAudioUrl("");
-      setCurrentView("dashboard");
+      try {
+        localStorage.removeItem(REVIEW_MEETING_ID_KEY);
+      } catch {}
+      navigateToView("dashboard", { replace: true });
     }
   };
 
@@ -2822,6 +3441,11 @@ ${
               onClick={() => {
                 setAuthError("");
                 setShowAuthPortal(false);
+                try {
+                  if (typeof window !== "undefined" && parseWorkspaceLocation(false).isWorkspaceRoute) {
+                    window.history.replaceState({}, "", "/");
+                  }
+                } catch {}
               }}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
             >
@@ -3181,7 +3805,7 @@ ${
         <div className="h-14 shrink-0 px-4 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center">
           <button
             type="button"
-            onClick={() => setCurrentView("dashboard")}
+            onClick={() => navigateToView("dashboard")}
             className="flex items-center gap-2.5 text-left whitespace-nowrap shrink-0"
           >
             <BrandMark className="w-7 h-7 shrink-0" />
@@ -3203,7 +3827,7 @@ ${
                   if (item.onClick) {
                     item.onClick();
                   } else {
-                    setCurrentView(item.id as WorkspaceView);
+                    navigateToView(item.id as WorkspaceView);
                   }
                 }}
                 className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
@@ -3230,7 +3854,11 @@ ${
           {isLiveSessionRunning && (
             <button
               type="button"
-              onClick={() => setCurrentView("live")}
+              onClick={() =>
+                navigateToView("live", {
+                  roomId: sessionIdRef.current || pendingRoomId || undefined,
+                })
+              }
               className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                 currentView === "live"
                   ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border border-rose-500/20"
@@ -3261,7 +3889,7 @@ ${
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setCurrentView("settings")}
+              onClick={() => navigateToView("settings")}
               className="flex-1 flex items-center justify-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors"
             >
               <Settings className="w-3.5 h-3.5" />
@@ -3294,7 +3922,7 @@ ${
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
-              onClick={() => setCurrentView("dashboard")}
+              onClick={() => navigateToView("dashboard")}
               className="lg:hidden flex items-center gap-2 shrink-0 whitespace-nowrap"
             >
               <BrandMark className="w-7 h-7 shrink-0" />
@@ -3306,7 +3934,7 @@ ${
             <div className="hidden lg:flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400 whitespace-nowrap">
               <button
                 type="button"
-                onClick={() => setCurrentView("dashboard")}
+                onClick={() => navigateToView("dashboard")}
                 className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
               >
                 Workspace
@@ -3324,7 +3952,7 @@ ${
                   type="button"
                   onClick={() => {
                   if (item.onClick) item.onClick();
-                  else setCurrentView(item.id as WorkspaceView);
+                  else navigateToView(item.id as WorkspaceView);
                 }}
                   className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     currentView === item.id
@@ -3349,7 +3977,7 @@ ${
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
-              onClick={() => setCurrentView("settings")}
+              onClick={() => navigateToView("settings")}
               className="hidden sm:inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors whitespace-nowrap"
             >
               <span className="w-5 h-5 rounded-md bg-indigo-600/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center text-[11px] font-semibold">
@@ -3360,7 +3988,7 @@ ${
 
             <button
               type="button"
-              onClick={() => setCurrentView("settings")}
+              onClick={() => navigateToView("settings")}
               className="p-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800/70 transition-colors lg:hidden"
               aria-label="Open Settings"
             >
@@ -3370,7 +3998,11 @@ ${
             {isLiveSessionRunning ? (
               <button
                 type="button"
-                onClick={() => setCurrentView("live")}
+                onClick={() =>
+                  navigateToView("live", {
+                    roomId: sessionIdRef.current || pendingRoomId || undefined,
+                  })
+                }
                 className="px-3 py-1.5 bg-rose-600 hover:bg-rose-500 text-white rounded-lg text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0"
               >
                 <span>Live Room</span>
@@ -3396,12 +4028,12 @@ ${
           aria-label="Mobile Bottom Navigation"
         >
           {[
-            { id: "dashboard" as WorkspaceView, label: "Overview", icon: LayoutGrid, onClick: () => setCurrentView("dashboard") },
-            { id: "history" as WorkspaceView, label: "Meetings", icon: History, onClick: () => setCurrentView("history") },
-            { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => setCurrentView("search") },
-            { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => setCurrentView("tasks") },
+            { id: "dashboard" as WorkspaceView, label: "Overview", icon: LayoutGrid, onClick: () => navigateToView("dashboard") },
+            { id: "history" as WorkspaceView, label: "Meetings", icon: History, onClick: () => navigateToView("history") },
+            { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => navigateToView("search") },
+            { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => navigateToView("tasks") },
             { id: "ask", label: "Ask AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
-            { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => setCurrentView("settings") },
+            { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => navigateToView("settings") },
           ].map((tab) => {
             const IconComp = tab.icon;
             const active = 'id' in tab && tab.id && currentView === tab.id;
@@ -3424,7 +4056,11 @@ ${
           {isLiveSessionRunning && (
             <button
               type="button"
-              onClick={() => setCurrentView("live")}
+              onClick={() =>
+                navigateToView("live", {
+                  roomId: sessionIdRef.current || pendingRoomId || undefined,
+                })
+              }
               className={`flex flex-col items-center justify-center py-1 px-1.5 rounded-xl transition-colors min-w-[50px] ${
                 currentView === "live"
                   ? "text-rose-600 dark:text-rose-400 font-semibold"
@@ -3526,7 +4162,7 @@ ${
               <section className="grid grid-cols-2 lg:grid-cols-4 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] divide-y lg:divide-y-0 lg:divide-x divide-zinc-200 dark:divide-zinc-800/80 overflow-hidden">
                 <button
                   type="button"
-                  onClick={() => setCurrentView("history")}
+                  onClick={() => navigateToView("history")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -3546,7 +4182,7 @@ ${
 
                 <button
                   type="button"
-                  onClick={() => setCurrentView("history")}
+                  onClick={() => navigateToView("history")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">
@@ -3562,7 +4198,7 @@ ${
 
                 <button
                   type="button"
-                  onClick={() => setCurrentView("tasks")}
+                  onClick={() => navigateToView("tasks")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">Open Action Items</p>
@@ -3576,7 +4212,7 @@ ${
 
                 <button
                   type="button"
-                  onClick={() => setCurrentView("shared")}
+                  onClick={() => navigateToView("shared")}
                   className="p-4 sm:p-5 text-left hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                 >
                   <p className="text-xs text-zinc-500 dark:text-zinc-400">Active Share Links</p>
@@ -3602,7 +4238,7 @@ ${
                     </div>
                     <button
                       type="button"
-                      onClick={() => setCurrentView("history")}
+                      onClick={() => navigateToView("history")}
                       className="text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-1 whitespace-nowrap"
                     >
                       <span>All Meetings</span>
@@ -3639,7 +4275,7 @@ ${
                           <div className="flex items-start justify-between gap-4">
                             <button
                               type="button"
-                              onClick={() => openMeetingReview(meeting)}
+                              onClick={() => handleOpenMeetingItem(meeting)}
                               className="text-left text-sm font-semibold text-zinc-900 dark:text-zinc-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors line-clamp-1"
                             >
                               {meeting.title}
@@ -3651,8 +4287,14 @@ ${
                                 </span>
                               )}
                               {meeting.status === "processing" && (
-                                <span className="px-1.5 py-0.5 rounded border border-indigo-500/30 bg-indigo-500/10 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
-                                  Processing
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-medium ${
+                                    meeting.id.startsWith("room-")
+                                      ? "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                                      : "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
+                                  }`}
+                                >
+                                  {meeting.id.startsWith("room-") ? "Live Room" : "Processing"}
                                 </span>
                               )}
                               <span className="font-mono tabular-nums text-xs text-zinc-500 dark:text-zinc-400">
@@ -3702,7 +4344,7 @@ ${
                           </div>
 
                           <p
-                            onClick={() => openMeetingReview(meeting)}
+                            onClick={() => handleOpenMeetingItem(meeting)}
                             className="text-xs text-zinc-600 dark:text-zinc-400 line-clamp-2 cursor-pointer"
                           >
                             {meeting.summary}
@@ -3725,7 +4367,7 @@ ${
                       </div>
                       <button
                         type="button"
-                        onClick={() => setCurrentView("tasks")}
+                        onClick={() => navigateToView("tasks")}
                         className="text-xs font-medium text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 flex items-center gap-1 whitespace-nowrap"
                       >
                         <span>View All</span>
@@ -3809,7 +4451,7 @@ ${
                     <div className="flex flex-wrap gap-2 pt-1">
                       <button
                         type="button"
-                        onClick={() => setCurrentView("search")}
+                        onClick={() => navigateToView("search")}
                         className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5"
                       >
                         <Search className="w-3.5 h-3.5 text-indigo-500" />
@@ -3817,7 +4459,7 @@ ${
                       </button>
                       <button
                         type="button"
-                        onClick={() => setCurrentView("settings")}
+                        onClick={() => navigateToView("settings")}
                         className="px-3 py-1.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5"
                       >
                         <Sliders className="w-3.5 h-3.5 text-zinc-500" />
@@ -3832,45 +4474,125 @@ ${
 
           {/* 2. UNIFIED LIVE MEETING STUDIO */}
           {currentView === "live" && (
-            <LiveMeetingStudio
-              meetingTitle={meetingTitle}
-              onChangeTitle={handleTitleChangeInStudio}
-              captureSource={captureSource}
-              sourceLabel={sourceLabel}
-              hasActiveAudio={hasActiveAudio}
-              spectrumBins={spectrumBins}
-              liveRmsLevel={liveRmsLevel}
-              recordingState={recordingState}
-              isMuted={isMicMuted}
-              streamEndedReason={streamEndedReason}
-              interruptionReason={interruptionReason}
-              recordingSeconds={recordingSeconds}
-              wsState={wsState}
-              wsReconnectAttempt={wsReconnectAttempt}
-              inFlightChunks={inFlightChunks}
-              studioError={studioError}
-              speakers={speakers}
-              transcript={transcript}
-              interimTranscript={interimTranscript}
-              intelligence={liveIntelligence}
-              onTogglePause={handleTogglePause}
-              onToggleMute={handleToggleMute}
-              onReshareTab={handleReshareTabAudio}
-              onRetryWs={handleRetryWs}
-              onStopMeeting={handleStopLiveMeeting}
-              onRenameSpeaker={handleRenameLiveSpeaker}
-              onToggleHighlight={handleToggleLiveHighlight}
-              onAddManualUtterance={handleAddManualUtterance}
-            />
+            roomHydrating && !sessionIdRef.current ? (
+              <div className="p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-3">
+                <RefreshCw className="w-6 h-6 text-indigo-500 animate-spin mx-auto" />
+                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                  Restoring live meeting room...
+                </p>
+                <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                  Loading saved room state, transcript, and speakers from database.
+                </p>
+              </div>
+            ) : roomNotFound ? (
+              <div className="p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-4">
+                <AlertCircle className="w-8 h-8 text-amber-500 mx-auto" />
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                    Meeting Room Not Found
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
+                    This live room URL does not exist or may have been deleted. You can start a new meeting or open your saved meetings archive.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => navigateToView("dashboard", { replace: true })}
+                    className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Back to Overview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView("history", { replace: true })}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                  >
+                    View Meetings
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <LiveMeetingStudio
+                meetingTitle={meetingTitle}
+                onChangeTitle={handleTitleChangeInStudio}
+                captureSource={captureSource}
+                sourceLabel={sourceLabel}
+                hasActiveAudio={hasActiveAudio}
+                spectrumBins={spectrumBins}
+                liveRmsLevel={liveRmsLevel}
+                recordingState={recordingState}
+                isMuted={isMicMuted}
+                streamEndedReason={streamEndedReason}
+                interruptionReason={interruptionReason}
+                recordingSeconds={recordingSeconds}
+                wsState={wsState}
+                wsReconnectAttempt={wsReconnectAttempt}
+                inFlightChunks={inFlightChunks}
+                studioError={studioError}
+                speakers={speakers}
+                transcript={transcript}
+                interimTranscript={interimTranscript}
+                intelligence={liveIntelligence}
+                onTogglePause={handleTogglePause}
+                onToggleMute={handleToggleMute}
+                onReshareTab={handleReshareTabAudio}
+                onResumeAudio={handleResumeAudio}
+                onRetryWs={handleRetryWs}
+                onStopMeeting={handleStopLiveMeeting}
+                onRenameSpeaker={handleRenameLiveSpeaker}
+                onToggleHighlight={handleToggleLiveHighlight}
+                onAddManualUtterance={handleAddManualUtterance}
+              />
+            )
           )}
 
           {/* 3. POST-MEETING REPORT & REVIEW VIEW */}
+          {currentView === "review" && !selectedMeeting && (
+            (meetingsLoading || reviewLoading) ? (
+              <div className="p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-3">
+                <RefreshCw className="w-6 h-6 text-indigo-500 animate-spin mx-auto" />
+                <p className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+                  Loading meeting notes...
+                </p>
+              </div>
+            ) : (
+              <div className="p-12 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] text-center space-y-4">
+                <AlertCircle className="w-8 h-8 text-amber-500 mx-auto" />
+                <div className="space-y-1">
+                  <h2 className="text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                    {reviewNotFound ? "Meeting Not Found" : "No Meeting Selected"}
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400 max-w-md mx-auto">
+                    This meeting record could not be loaded or may have been deleted.
+                  </p>
+                </div>
+                <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => navigateToView("dashboard", { replace: true })}
+                    className="px-4 py-2 rounded-lg border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    Back to Overview
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToView("history", { replace: true })}
+                    className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-medium"
+                  >
+                    All Meetings
+                  </button>
+                </div>
+              </div>
+            )
+          )}
+
           {currentView === "review" && selectedMeeting && (
             <div className="space-y-4 print-container">
               <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-wrap items-center justify-between gap-3 no-print">
                 <button
                   type="button"
-                  onClick={() => setCurrentView("dashboard")}
+                  onClick={() => navigateToView("dashboard")}
                   className="flex items-center gap-1.5 text-xs font-medium text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
                 >
                   <ArrowLeft className="w-3.5 h-3.5" />
@@ -4661,11 +5383,19 @@ ${
                                   <span>
                                     {meeting.captureSource === "tab" ? "Tab Audio" : "Microphone"}
                                   </span>
+                                  {meeting.status === "processing" && meeting.id.startsWith("room-") && (
+                                    <>
+                                      <span aria-hidden="true">·</span>
+                                      <span className="px-1.5 py-0.5 rounded border border-rose-500/30 bg-rose-500/10 text-[10px] font-medium text-rose-600 dark:text-rose-400">
+                                        Live Room
+                                      </span>
+                                    </>
+                                  )}
                                 </span>
                                 <span className="font-mono tabular-nums">{meeting.duration}</span>
                               </div>
                               <h3
-                                onClick={() => openMeetingReview(meeting)}
+                                onClick={() => handleOpenMeetingItem(meeting)}
                                 className="font-semibold text-sm text-zinc-900 dark:text-zinc-100 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors cursor-pointer"
                               >
                                 {meeting.title}
@@ -4705,10 +5435,12 @@ ${
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => openMeetingReview(meeting)}
+                                  onClick={() => handleOpenMeetingItem(meeting)}
                                   className="px-3 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-xs font-medium text-zinc-800 dark:text-zinc-200"
                                 >
-                                  Open Notes
+                                  {meeting.status === "processing" && meeting.id.startsWith("room-")
+                                    ? "Enter Room"
+                                    : "Open Notes"}
                                 </button>
                                 {confirmDeleteId === meeting.id ? (
                                   <button
@@ -5536,7 +6268,7 @@ ${
                   type="button"
                   onClick={() => {
                     if (item.onClick) item.onClick();
-                    else setCurrentView(item.id as WorkspaceView);
+                    else navigateToView(item.id as WorkspaceView);
                   }}
                   className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
                 >
@@ -5556,7 +6288,7 @@ ${
         onOpenMeeting={(meetingId) => {
           const found = meetings.find((m) => m.id === meetingId);
           if (found) {
-            openMeetingReview(found);
+            handleOpenMeetingItem(found);
             setShowAskMeetingsDrawer(false);
           }
         }}

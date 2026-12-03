@@ -327,6 +327,45 @@ export async function updateMeetingReportInFirestore(
   }
 }
 
+export async function updateMeetingTitleInFirestore(
+  uid: string,
+  meeting: MeetingRecord
+): Promise<void> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings/${meeting.id}`;
+  try {
+    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
+      title: (meeting.title || "Untitled Meeting").slice(0, 200),
+      searchKeywords: buildSearchKeywords(meeting),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, path);
+  }
+}
+
+export async function fetchMeetingByIdFromFirestore(
+  uid: string,
+  meetingId: string
+): Promise<MeetingRecord | null> {
+  const db = requireFirestoreInstance();
+  const path = `users/${uid}/meetings/${meetingId}`;
+  try {
+    const snap = await getDoc(doc(db, "users", uid, "meetings", meetingId));
+    if (!snap.exists()) return null;
+    const mapped = mapFirestoreDocToMeeting(snap.id, snap.data());
+    if (mapped.transcriptInSubcollection) {
+      const fullTranscript = await loadFullMeetingTranscript(uid, mapped).catch(
+        () => mapped.transcript
+      );
+      return { ...mapped, transcript: fullTranscript };
+    }
+    return mapped;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, path);
+  }
+}
+
 export async function loadFullMeetingTranscript(
   uid: string,
   meeting: MeetingRecord

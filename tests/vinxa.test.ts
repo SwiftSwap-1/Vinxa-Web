@@ -479,6 +479,68 @@ test("Express & WebSocket E2E: enforces auth/validation, shares links safely, an
       method: "DELETE",
       headers: { Authorization: "Bearer e2e-valid-token" },
     });
+
+    // 4. Test database-backed room URL persistence & finalization redirect
+    const liveRoom: MeetingRecord = {
+      id: "room-e2e-live-1",
+      title: "Live Persistent Room",
+      date: "2026-12-03",
+      duration: "00:45",
+      participants: ["Speaker 1"],
+      transcript: [{ id: "r1", speaker: "Speaker 1", text: "Room stays after refresh.", timestamp: "00:12" }],
+      summary: "Live meeting session in progress...",
+      keyTopics: [],
+      decisions: [],
+      actionItems: [],
+      sentiment: "Informational",
+      captureSource: "microphone",
+      status: "processing",
+      createdAtMs: Date.now(),
+    };
+
+    const syncRoomRes = await realFetch(`${baseUrl}/api/meetings/sync`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ meetings: [liveRoom] }),
+    });
+    assert.equal(syncRoomRes.status, 200);
+
+    const fetchRoomRes = await realFetch(`${baseUrl}/api/meetings/room-e2e-live-1`, {
+      headers: { Authorization: "Bearer e2e-valid-token" },
+    });
+    assert.equal(fetchRoomRes.status, 200);
+    const fetchRoomJson = (await fetchRoomRes.json()) as { meeting: MeetingRecord };
+    assert.equal(fetchRoomJson.meeting.id, "room-e2e-live-1");
+    assert.equal(fetchRoomJson.meeting.title, "Live Persistent Room");
+
+    const finalizedFromRoom: MeetingRecord = {
+      ...liveRoom,
+      id: "meeting-e2e-final-1",
+      status: "completed",
+      summary: "Finalized summary.",
+    };
+    const finalizeRes = await realFetch(`${baseUrl}/api/meetings/finalize-room`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ roomId: "room-e2e-live-1", meeting: finalizedFromRoom }),
+    });
+    assert.equal(finalizeRes.status, 200);
+
+    const redirectedRes = await realFetch(`${baseUrl}/api/meetings/room-e2e-live-1`, {
+      headers: { Authorization: "Bearer e2e-valid-token" },
+    });
+    assert.equal(redirectedRes.status, 200);
+    const redirectedJson = (await redirectedRes.json()) as {
+      meeting: MeetingRecord;
+      redirectedMeetingId?: string;
+    };
+    assert.equal(redirectedJson.redirectedMeetingId, "meeting-e2e-final-1");
+    assert.equal(redirectedJson.meeting.id, "meeting-e2e-final-1");
+
+    await realFetch(`${baseUrl}/api/meetings/meeting-e2e-final-1`, {
+      method: "DELETE",
+      headers: { Authorization: "Bearer e2e-valid-token" },
+    });
   } finally {
     globalThis.fetch = realFetch;
     wss.clients.forEach((client) => client.terminate());

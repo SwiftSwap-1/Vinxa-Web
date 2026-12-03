@@ -141,6 +141,61 @@ export async function syncMeetingsToServer(meetings: MeetingRecord[]): Promise<v
   }
 }
 
+export async function fetchMeetingByIdApi(
+  meetingId: string
+): Promise<{ meeting: MeetingRecord | null; redirectedMeetingId?: string }> {
+  if (!auth?.currentUser || isStaticBackendHost()) {
+    return { meeting: null };
+  }
+  try {
+    const headers = await getFirebaseAuthHeaders();
+    const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+      method: "GET",
+      headers,
+    });
+    const rawText = await res.text();
+    if (res.status === 405 || isStaticHostResponse(res.status, rawText)) {
+      if (res.status === 405 || rawText.trim().startsWith("<")) {
+        markStaticBackendHost();
+      }
+      return { meeting: null };
+    }
+    if (!res.ok) {
+      return { meeting: null };
+    }
+    const data = JSON.parse(rawText) as {
+      meeting?: MeetingRecord;
+      redirectedMeetingId?: string;
+    };
+    return {
+      meeting: data?.meeting || null,
+      redirectedMeetingId: data?.redirectedMeetingId,
+    };
+  } catch {
+    return { meeting: null };
+  }
+}
+
+export async function finalizeRoomServerApi(
+  roomId: string,
+  meeting: MeetingRecord
+): Promise<void> {
+  if (!auth?.currentUser || isStaticBackendHost()) return;
+  try {
+    const headers = await getFirebaseAuthHeaders();
+    const res = await fetch("/api/meetings/finalize-room", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ roomId, meeting }),
+    });
+    if (res.status === 405 || res.status === 404) {
+      markStaticBackendHost();
+    }
+  } catch {
+    // Non-blocking server cleanup
+  }
+}
+
 export async function searchMeetingsApi(
   query: string,
   sentiment = "All",
