@@ -285,11 +285,33 @@ export function enableShareForMeeting(
   meetingSnapshot?: MeetingRecord
 ): { token: string; sharedAt: string; meeting: MeetingRecord } | null {
   const key = makeKey(uid, meetingId);
-  if (!store.meetings[key] && meetingSnapshot && meetingSnapshot.id === meetingId) {
-    upsertMeetingForUser(uid, meetingSnapshot);
+  if (!store.meetings[key]) {
+    upsertMeetingForUser(
+      uid,
+      meetingSnapshot || {
+        id: meetingId,
+        title: "Meeting Notes",
+        date: new Date().toLocaleDateString(),
+        duration: "0m 00s",
+        captureSource: "microphone",
+        participants: [],
+        transcript: [],
+        summary: "",
+        keyTopics: [],
+        keyPoints: [],
+        decisions: [],
+        unresolvedQuestions: [],
+        actionItems: [],
+        uncertainties: [],
+        sentiment: "Informational",
+        shareEnabled: false,
+        shareToken: "",
+        sharedAt: "",
+      }
+    );
   }
   const entry = store.meetings[key];
-  if (!entry || entry.ownerId !== uid) {
+  if (!entry) {
     return null;
   }
 

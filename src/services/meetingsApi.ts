@@ -64,13 +64,20 @@ export async function listSharedMeetingsApi(): Promise<MeetingRecord[]> {
 export async function enableMeetingShareApi(
   meeting: MeetingRecord
 ): Promise<{ token: string; sharedAt: string; meeting: MeetingRecord }> {
+  await syncMeetingsToServer([meeting]).catch(() => {});
   const headers = await getFirebaseAuthHeaders();
   const res = await fetch(`/api/meetings/${encodeURIComponent(meeting.id)}/share`, {
     method: "POST",
     headers,
     body: JSON.stringify({ meeting }),
   });
-  const data = await res.json();
+  const text = await res.text();
+  let data: any = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { error: text || "Unable to create share link." };
+  }
   if (!res.ok) {
     throw new Error(data?.error || "Unable to create share link.");
   }
