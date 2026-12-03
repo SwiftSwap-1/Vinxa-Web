@@ -26,6 +26,10 @@ import { parseJsonResponse, postGeminiApi } from "../src/utils/httpUtils";
 import workerModule from "../worker.js";
 import type { MeetingRecord } from "../src/types/meeting";
 import { buildMeetingPdfDoc } from "../src/utils/exportMeetingPdf";
+import {
+  buildMeetingLinks,
+  mergeMeetingArchives,
+} from "../server/askMeetingsService";
 
 function makeSineWave(freqHz: number, sampleRate: number, durationSec: number, amp = 0.25): Float32Array {
   const len = Math.floor(sampleRate * durationSec);
@@ -599,8 +603,18 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
                   parts: [
                     {
                       text: JSON.stringify({
-                        answer: "In Release Sync, Ayush and Rahul decided to deploy.",
+                        answer: "In Release Sync, Ayush and Rahul decided to ==deploy today==.",
                         referencedMeetingIds: ["m-1"],
+                        highlights: [
+                          {
+                            meetingId: "m-1",
+                            category: "decision",
+                            timestamp: "01:15",
+                            speaker: "Ayush",
+                            quote: "Let us deploy today after tests.",
+                            explanation: "Release decision finalized for today.",
+                          },
+                        ],
                       }),
                     },
                   ],
@@ -702,6 +716,8 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
               summary: "Agreed to deploy",
               decisions: ["Deploy"],
               actionItems: [],
+              shareEnabled: true,
+              shareToken: "tok-release-1",
             },
           ],
         }),
@@ -713,6 +729,12 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
     assert.equal(askJson.referencedMeetings.length, 1);
     assert.equal(askJson.referencedMeetings[0].id, "m-1");
     assert.equal(askJson.referencedMeetings[0].meetingId, "m-1");
+    assert.ok(askJson.referencedMeetings[0].url.includes("/review/m-1"));
+    assert.ok(askJson.referencedMeetings[0].shareUrl.includes("/shared/tok-release-1"));
+    assert.equal(askJson.highlights.length, 1);
+    assert.equal(askJson.highlights[0].timestamp, "01:15");
+    assert.equal(askJson.highlights[0].speaker, "Ayush");
+    assert.ok(askJson.highlights[0].url.includes("/review/m-1?ts=01%3A15"));
 
     // Summarize uses gemini-4-hydrogen (never gemini-1.5-flash)
     const sumRes = await workerModule.fetch(
@@ -831,4 +853,63 @@ test("PDF export: buildMeetingPdfDoc generates multi-page PDF document with corr
   assert.ok(pdfBytes.length > 500, "PDF document should have realistic binary size");
   const magic = Buffer.from(pdfBytes.slice(0, 4)).toString("ascii");
   assert.equal(magic, "%PDF", "PDF binary should start with %PDF header");
+});
+
+test("Ask Meetings archive helpers: merges client + server archives and generates live/review/shared deep links", () => {
+  const merged = mergeMeetingArchives(
+    [
+      {
+        id: "m-shared",
+        title: "Client Sprint Sync",
+        date: "2026-12-03",
+        summary: "Short summary",
+        decisions: ["Ship"],
+        actionItems: [],
+        transcript: [
+          { id: "u1", speaker: "Ayush", text: "Hello", timestamp: "00:05", highlighted: true },
+          { id: "u2", speaker: "Rahul", text: "Ready", timestamp: "00:12" },
+        ],
+      },
+    ],
+    [
+      {
+        id: "m-shared",
+        title: "Server Sprint Sync",
+        date: "2026-12-03",
+        summary: "Detailed server summary for sprint.",
+        decisions: [],
+        actionItems: [],
+        transcript: [{ id: "u1", speaker: "Ayush", text: "Hello", timestamp: "00:05" }],
+        shareEnabled: true,
+        shareToken: "share-xyz",
+      },
+      {
+        id: "room-live-9",
+        title: "Ongoing Planning",
+        date: "2026-12-03",
+        status: "processing",
+        summary: "In progress",
+        decisions: [],
+        actionItems: [],
+        transcript: [],
+      },
+    ]
+  );
+
+  assert.equal(merged.length, 2);
+  const sprint = merged.find((m) => m.id === "m-shared")!;
+  assert.equal(sprint.transcript.length, 2);
+  assert.equal(sprint.shareToken, "share-xyz");
+  assert.equal(sprint.shareEnabled, true);
+  assert.equal(sprint.summary, "Detailed server summary for sprint.");
+
+  const reviewLinks = buildMeetingLinks(sprint, "https://vinxa.app", "00:05");
+  assert.equal(reviewLinks.isLiveRoom, false);
+  assert.equal(reviewLinks.url, "https://vinxa.app/review/m-shared?ts=00%3A05");
+  assert.equal(reviewLinks.shareUrl, "https://vinxa.app/shared/share-xyz");
+
+  const liveRoom = merged.find((m) => m.id === "room-live-9")!;
+  const liveLinks = buildMeetingLinks(liveRoom, "https://vinxa.app");
+  assert.equal(liveLinks.isLiveRoom, true);
+  assert.equal(liveLinks.url, "https://vinxa.app/room/room-live-9");
 });

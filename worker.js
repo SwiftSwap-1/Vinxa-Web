@@ -583,7 +583,7 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
       // --- 4. Cross-Meeting Intelligence (Ask Across Meetings) ---
       if (path === "/api/gemini/ask-meetings" && request.method === "POST") {
         const body = await request.json().catch(() => ({}));
-        const { question, meetings, history } = body;
+        const { question, meetings, history, currentDateTimeIso, timeZone } = body;
         if (!question || typeof question !== "string" || !question.trim()) {
           return jsonResponse({ error: "Question is required." }, 400);
         }
@@ -594,67 +594,177 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
             answer:
               "You do not have any saved meetings yet. Capture a meeting first to query insights across your archive.",
             referencedMeetings: [],
+            highlights: [],
           });
         }
 
+        const nowDate = currentDateTimeIso ? new Date(currentDateTimeIso) : new Date();
+        const nowStr = Number.isNaN(nowDate.getTime())
+          ? new Date().toISOString()
+          : nowDate.toISOString();
+        const reqOrigin = origin || url.origin || "";
+
+        const buildLinks = (m, ts) => {
+          const isLiveRoom = Boolean(m?.status === "processing" && String(m?.id || "").startsWith("room-"));
+          const basePath = isLiveRoom
+            ? `/room/${encodeURIComponent(m.id)}`
+            : `/review/${encodeURIComponent(m.id)}`;
+          const pathWithTs = !isLiveRoom && ts ? `${basePath}?ts=${encodeURIComponent(ts)}` : basePath;
+          const fullUrl = reqOrigin ? `${reqOrigin.replace(/\/+$/, "")}${pathWithTs}` : pathWithTs;
+          const shareUrl =
+            m?.shareEnabled && m?.shareToken
+              ? `${reqOrigin ? reqOrigin.replace(/\/+$/, "") : ""}/shared/${encodeURIComponent(m.shareToken)}`
+              : undefined;
+          return { url: fullUrl, shareUrl, isLiveRoom };
+        };
+
         const meetingsContext = meetingsList
-          .slice(0, 20)
+          .slice(0, 30)
           .map((m) => {
+            const links = buildLinks(m);
+            const createdIso = m.createdAtMs ? new Date(m.createdAtMs).toISOString() : m.date || "";
             const transcriptLines = Array.isArray(m.transcript)
               ? m.transcript
                   .filter((t) => !t?.isSystemNote && t?.text)
-                  .slice(0, 80)
-                  .map((t) => `  [${t.timestamp}] ${t.speaker}: ${t.text}`)
+                  .slice(0, 150)
+                  .map(
+                    (t) =>
+                      `  [${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED ★]" : ""} ${t.speaker}: ${t.text}`
+                  )
                   .join("\n")
               : "";
-            return `Meeting ID: ${m.id}\nTitle: ${m.title}\nDate: ${m.date}\nSpeakers: ${(m.participants || []).join(", ")}\nSummary: ${m.summary}\nDecisions: ${(m.decisions || []).join("; ")}\nAction Items: ${(m.actionItems || []).map((a) => `${a.task} (@${a.assignee})`).join("; ")}${transcriptLines ? `\nTranscript:\n${transcriptLines}` : ""}`;
+            const actionText = Array.isArray(m.actionItems)
+              ? m.actionItems
+                  .map(
+                    (a) =>
+                      `[${a.completed ? "Done" : "Open"}] ${a.task} (@${a.assignee}, Due: ${a.deadline})`
+                  )
+                  .join("; ")
+              : "";
+            return [
+              `Meeting ID: ${m.id}`,
+              `Title: ${m.title}`,
+              `Status: ${links.isLiveRoom ? "Live / In Progress" : m.status || "Completed"}`,
+              `Date: ${m.date} (Timestamp: ${createdIso})`,
+              `Duration: ${m.duration || "N/A"}`,
+              `Workspace Link: ${links.url}${links.shareUrl ? ` | Shared Link: ${links.shareUrl}` : ""}`,
+              `Speakers: ${(m.participants || []).join(", ")}`,
+              `Key Topics: ${(m.keyTopics || []).join(", ") || "N/A"}`,
+              `Summary: ${m.summary || "N/A"}`,
+              `Key Points: ${(m.keyPoints || []).join("; ") || "N/A"}`,
+              `Decisions: ${(m.decisions || []).join("; ") || "None"}`,
+              `Open Questions: ${(m.unresolvedQuestions || []).join("; ") || "None"}`,
+              `Action Items: ${actionText || "None"}`,
+              transcriptLines ? `Transcript:\n${transcriptLines}` : "",
+            ]
+              .filter(Boolean)
+              .join("\n");
           })
           .join("\n\n---\n\n");
 
         const historyBlock = Array.isArray(history) && history.length > 0
           ? `Previous turns:\n${history
-              .slice(-6)
+              .slice(-8)
               .map((h) => `${h.role === "assistant" ? "Assistant" : "User"}: ${h.text ?? h.content ?? ""}`)
               .join("\n")}\n\n`
           : "";
 
-        const prompt = `Answer the user's question strictly across their saved meeting archive below. Identify which meetings (by ID) are referenced.\n${historyBlock}Saved Meetings Archive:\n${meetingsContext}\n\nUser Question: ${question.trim()}`;
+        const prompt = `Current Date/Time: ${nowStr}${timeZone ? ` (${timeZone})` : ""}\nAnswer the user's question strictly across their saved meetings archive below. Understand English, Hindi, or Hinglish and reply in the same language. Highlight key takeaways using ==highlight== markers, resolve any day/date/time references, cite exact links, and extract structured highlights.\n${historyBlock}Saved Meetings Archive:\n${meetingsContext}\n\nUser Question: ${question.trim()}`;
 
         const schema = {
           type: "OBJECT",
           properties: {
             answer: { type: "STRING" },
             referencedMeetingIds: { type: "ARRAY", items: { type: "STRING" } },
+            highlights: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  meetingId: { type: "STRING" },
+                  category: {
+                    type: "STRING",
+                    enum: [
+                      "highlight",
+                      "decision",
+                      "action_item",
+                      "key_point",
+                      "question",
+                      "transcript",
+                      "summary",
+                    ],
+                  },
+                  timestamp: { type: "STRING" },
+                  speaker: { type: "STRING" },
+                  quote: { type: "STRING" },
+                  explanation: { type: "STRING" },
+                },
+                required: ["meetingId", "category", "quote"],
+              },
+            },
           },
-          required: ["answer", "referencedMeetingIds"],
+          required: ["answer", "referencedMeetingIds", "highlights"],
         };
 
         const raw = await callGeminiRest(
           PRIMARY_REASONING_MODEL,
           FALLBACK_REASONING_MODELS,
           prompt,
-          "You are a grounded cross-meeting intelligence analyst. Only state facts explicitly present in the provided meetings.",
+          "You are Vinxa Live Meeting Intelligence Copilot with full access to all meeting summaries, dates, timestamps, highlights, decisions, tasks, and links. Only state facts explicitly present in the provided meetings.",
           schema
         );
 
         const parsed = safeParseJsonObject(raw);
-        const refIds = new Set(
-          Array.isArray(parsed.referencedMeetingIds) ? parsed.referencedMeetingIds : []
-        );
+        const byId = new Map(meetingsList.map((m) => [m.id, m]));
+        const highlights = [];
+        for (const h of Array.isArray(parsed.highlights) ? parsed.highlights.slice(0, 8) : []) {
+          const m = byId.get(String(h?.meetingId || ""));
+          const quote = String(h?.quote || "").trim();
+          if (!m || !quote) continue;
+          const ts = String(h?.timestamp || "").trim() || undefined;
+          const links = buildLinks(m, ts);
+          highlights.push({
+            meetingId: m.id,
+            meetingTitle: m.title,
+            date: m.date,
+            timestamp: ts,
+            speaker: String(h?.speaker || "").trim() || undefined,
+            category: String(h?.category || "transcript").trim() || "transcript",
+            quote,
+            explanation: String(h?.explanation || "").trim() || undefined,
+            url: links.url,
+            shareUrl: links.shareUrl,
+            isLiveRoom: links.isLiveRoom,
+          });
+        }
+
+        const refIds = new Set([
+          ...(Array.isArray(parsed.referencedMeetingIds) ? parsed.referencedMeetingIds : []),
+          ...highlights.map((h) => h.meetingId),
+        ]);
         const referencedMeetings = meetingsList
           .filter((m) => refIds.has(m.id))
-          .map((m) => ({
-            id: m.id,
-            meetingId: m.id,
-            title: m.title,
-            date: m.date,
-          }));
+          .map((m) => {
+            const links = buildLinks(m);
+            return {
+              id: m.id,
+              meetingId: m.id,
+              title: m.title,
+              date: m.date,
+              duration: m.duration,
+              status: m.status,
+              url: links.url,
+              shareUrl: links.shareUrl,
+              isLiveRoom: links.isLiveRoom,
+            };
+          });
 
         return jsonResponse({
           answer:
             parsed.answer ||
             "No relevant information found across your saved meetings.",
           referencedMeetings,
+          highlights,
         });
       }
 

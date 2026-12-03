@@ -76,7 +76,11 @@ import { SpeakerPill } from "./components/SpeakerPill";
 import { SpeakerManagementPanel } from "./components/SpeakerManagementPanel";
 import { SummarySkeleton } from "./components/SummarySkeleton";
 import { BrandMark } from "./components/BrandMark";
-import { AskMeetingsDrawer } from "./components/AskMeetingsDrawer";
+import {
+  AskMeetingsDrawer,
+  type MeetingHighlightFocus,
+} from "./components/AskMeetingsDrawer";
+import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { StartMeetingModal } from "./components/StartMeetingModal";
 import { LiveMeetingStudio } from "./components/LiveMeetingStudio";
@@ -254,6 +258,7 @@ interface ParsedWorkspaceLocation {
   view: WorkspaceView;
   roomId?: string;
   meetingId?: string;
+  focusTs?: string;
   isWorkspaceRoute: boolean;
 }
 
@@ -287,6 +292,7 @@ function parseWorkspaceLocation(useSessionFallback = true): ParsedWorkspaceLocat
       return {
         view: "review",
         meetingId: decodeURIComponent(reviewMatch[1]),
+        focusTs: params.get("ts") || undefined,
         isWorkspaceRoute: true,
       };
     }
@@ -294,6 +300,7 @@ function parseWorkspaceLocation(useSessionFallback = true): ParsedWorkspaceLocat
       return {
         view: "review",
         meetingId: params.get("id") || undefined,
+        focusTs: params.get("ts") || undefined,
         isWorkspaceRoute: true,
       };
     }
@@ -712,6 +719,10 @@ function VinxaApp() {
   >("chronological");
   const [reviewSpeakerFilter, setReviewSpeakerFilter] = useState<string>("All");
   const [reviewOnlyHighlighted, setReviewOnlyHighlighted] = useState(false);
+  const [pendingFocus, setPendingFocus] = useState<MeetingHighlightFocus | null>(() =>
+    initialRoute.focusTs ? { timestamp: initialRoute.focusTs } : null
+  );
+  const [spotlightUtteranceId, setSpotlightUtteranceId] = useState<string | null>(null);
   const [qaQuestion, setQaQuestion] = useState("");
   const [qaAnswer, setQaAnswer] = useState("");
   const [qaLoading, setQaLoading] = useState(false);
@@ -777,7 +788,7 @@ function VinxaApp() {
   // Build clean URL path for a workspace view
   const buildWorkspacePath = (
     view: WorkspaceView,
-    opts?: { meetingId?: string; roomId?: string }
+    opts?: { meetingId?: string; roomId?: string; focusTs?: string }
   ): string => {
     if (view === "live") {
       const rid = opts?.roomId || pendingRoomId || sessionIdRef.current;
@@ -785,7 +796,8 @@ function VinxaApp() {
     }
     if (view === "review") {
       const mid = opts?.meetingId || pendingReviewId || selectedMeeting?.id;
-      return mid ? `/review/${encodeURIComponent(mid)}` : "/review";
+      const base = mid ? `/review/${encodeURIComponent(mid)}` : "/review";
+      return mid && opts?.focusTs ? `${base}?ts=${encodeURIComponent(opts.focusTs)}` : base;
     }
     return WORKSPACE_VIEW_PATHS[view] || "/dashboard";
   };
@@ -793,7 +805,7 @@ function VinxaApp() {
   // Unified workspace navigation helper: keeps URL and sessionStorage stable across reloads
   const navigateToView = (
     view: WorkspaceView,
-    opts?: { meetingId?: string; roomId?: string; replace?: boolean }
+    opts?: { meetingId?: string; roomId?: string; focusTs?: string; replace?: boolean }
   ) => {
     if (view === "live" && opts?.roomId) {
       setPendingRoomId(opts.roomId);
@@ -845,6 +857,9 @@ function VinxaApp() {
             parsed.meetingId || localStorage.getItem(REVIEW_MEETING_ID_KEY) || null
           );
           setReviewNotFound(false);
+          if (parsed.focusTs) {
+            setPendingFocus({ timestamp: parsed.focusTs });
+          }
         }
         try {
           sessionStorage.setItem(
@@ -1485,7 +1500,7 @@ function VinxaApp() {
 
   const openMeetingReview = async (
     meeting: MeetingRecord,
-    opts?: { replace?: boolean }
+    opts?: { replace?: boolean; focus?: MeetingHighlightFocus }
   ) => {
     setReviewNotFound(false);
     setReviewLoading(false);
@@ -1496,7 +1511,17 @@ function VinxaApp() {
     setReviewTranscriptView("chronological");
     setReviewSpeakerFilter("All");
     setReviewOnlyHighlighted(false);
-    navigateToView("review", { meetingId: meeting.id, replace: opts?.replace });
+    if (opts?.focus) {
+      setPendingFocus(opts.focus);
+      setSpotlightUtteranceId(null);
+    } else {
+      setSpotlightUtteranceId(null);
+    }
+    navigateToView("review", {
+      meetingId: meeting.id,
+      replace: opts?.replace,
+      focusTs: opts?.focus?.timestamp,
+    });
 
     if (currentUser && meeting.transcriptInSubcollection) {
       try {
@@ -1510,12 +1535,160 @@ function VinxaApp() {
     }
   };
 
-  const handleOpenMeetingItem = (meeting: MeetingRecord) => {
+  const handleOpenMeetingItem = (
+    meeting: MeetingRecord,
+    focus?: MeetingHighlightFocus
+  ) => {
     if (meeting.status === "processing" && meeting.id.startsWith("room-")) {
       openLiveRoom(meeting.id);
       return;
     }
-    openMeetingReview(meeting);
+    openMeetingReview(meeting, focus ? { focus } : undefined);
+  };
+
+  // Auto-scroll and spotlight referenced transcript utterance when jumping from Ask AI or ?ts= link
+  useEffect(() => {
+    if (currentView !== "review" || !selectedMeeting || !pendingFocus) return;
+    const list = (selectedMeeting.transcript || []).filter((t) => !t.isSystemNote);
+    if (list.length === 0) return;
+
+    const cleanTs = (pendingFocus.timestamp || "").trim();
+    const cleanQuote = (pendingFocus.quote || "")
+      .trim()
+      .toLowerCase()
+      .replace(/\s+/g, " ");
+
+    let matched =
+      cleanQuote.length >= 6
+        ? list.find((t) => {
+            const normText = (t.text || "").toLowerCase().replace(/\s+/g, " ");
+            return normText.includes(cleanQuote) || cleanQuote.includes(normText.slice(0, 36));
+          })
+        : undefined;
+
+    if (!matched && cleanTs) {
+      matched =
+        list.find((t) => t.timestamp === cleanTs) ||
+        list.find((t) => t.timestamp.startsWith(cleanTs.slice(0, 5)));
+    }
+
+    if (!matched) {
+      if (!selectedMeeting.transcriptInSubcollection) {
+        setPendingFocus(null);
+      }
+      return;
+    }
+
+    setSpotlightUtteranceId(matched.id);
+    setPendingFocus(null);
+
+    const timer = setTimeout(() => {
+      const el = document.querySelector(`[data-utterance-id="${matched!.id}"]`);
+      if (el && typeof (el as HTMLElement).scrollIntoView === "function") {
+        (el as HTMLElement).scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 120);
+
+    return () => clearTimeout(timer);
+  }, [currentView, selectedMeeting, pendingFocus]);
+
+  // Combined live + saved meeting archive exposed to Ask Your Meetings AI
+  const askMeetingsArchive = React.useMemo<SavedMeeting[]>(() => {
+    const activeId = sessionIdRef.current;
+    const base = [...meetings] as unknown as SavedMeeting[];
+    if (
+      activeId &&
+      (currentView === "live" ||
+        recordingState === "recording" ||
+        recordingState === "paused" ||
+        recordingState === "reconnecting")
+    ) {
+      const existingIdx = base.findIndex((m) => m.id === activeId);
+      const mins = Math.floor(recordingSeconds / 60);
+      const secs = recordingSeconds % 60;
+      const liveSnapshot: SavedMeeting = {
+        id: activeId,
+        title: meetingTitle || "Live Meeting",
+        date: new Date().toLocaleDateString(),
+        duration: `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`,
+        captureSource,
+        status: "processing",
+        createdAtMs:
+          (existingIdx >= 0 ? base[existingIdx].createdAtMs : undefined) || Date.now(),
+        participants: speakers,
+        summary:
+          liveIntelligence.keyPoints.join(" ") ||
+          (existingIdx >= 0 ? base[existingIdx].summary : "") ||
+          "Live meeting currently in progress.",
+        keyTopics: liveIntelligence.topics,
+        keyPoints: liveIntelligence.keyPoints,
+        decisions: liveIntelligence.decisions,
+        unresolvedQuestions: liveIntelligence.unresolvedQuestions,
+        actionItems: liveIntelligence.emergingActionItems.map((a, idx) => ({
+          id: `live-ai-${idx}`,
+          task: a.task,
+          assignee: a.assignee,
+          deadline: a.deadline,
+          completed: false,
+          uncertain: a.uncertain,
+        })),
+        transcript: transcript.map((t) => ({
+          id: t.id,
+          speaker: t.speaker,
+          text: t.text,
+          timestamp: t.timestamp,
+          isSystemNote: t.isSystemNote,
+          highlighted: t.highlighted,
+          uncertainSpeaker: t.uncertainSpeaker,
+        })),
+      };
+      if (existingIdx >= 0) {
+        base[existingIdx] = { ...base[existingIdx], ...liveSnapshot };
+      } else {
+        base.unshift(liveSnapshot);
+      }
+    }
+    return base;
+  }, [
+    meetings,
+    currentView,
+    recordingState,
+    recordingSeconds,
+    meetingTitle,
+    captureSource,
+    speakers,
+    liveIntelligence,
+    transcript,
+  ]);
+
+  const prepareAskMeetingsArchive = async (
+    targetMeetings: SavedMeeting[]
+  ): Promise<SavedMeeting[]> => {
+    if (!currentUser || !db) return targetMeetings;
+    const toHydrate = targetMeetings
+      .filter((m) => (m as unknown as MeetingRecord).transcriptInSubcollection)
+      .slice(0, 15);
+    if (toHydrate.length === 0) return targetMeetings;
+
+    const hydratedMap = new Map<string, TranscriptItem[]>();
+    await Promise.all(
+      toHydrate.map(async (m) => {
+        try {
+          const full = await loadFullMeetingTranscript(
+            currentUser.uid,
+            m as unknown as MeetingRecord
+          );
+          if (full.length > 0) hydratedMap.set(m.id, full);
+        } catch {
+          // Keep existing inline transcript preview on error
+        }
+      })
+    );
+
+    return targetMeetings.map((m) => {
+      const full = hydratedMap.get(m.id);
+      return full ? { ...m, transcript: full } : m;
+    });
   };
 
   const handleLoadRecordingAudio = async (recordingPath: string) => {
@@ -5183,58 +5356,75 @@ ${
                               t.speaker === reviewSpeakerFilter) &&
                             (!reviewOnlyHighlighted || Boolean(t.highlighted))
                         )
-                        .map((t) => (
-                          <div key={t.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
-                            <div className="flex items-center justify-between gap-2">
-                              <div className="flex items-center gap-1.5 flex-wrap min-w-0">
-                                <SpeakerPill
-                                  speaker={t.speaker}
-                                  editable={!t.isSystemNote}
-                                  onRename={(oldName, newName, scope) =>
-                                    handleRenameReviewSpeaker(t.id, oldName, newName, scope)
-                                  }
-                                />
-                                {t.uncertainSpeaker && !t.isSystemNote && (
-                                  <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300">
-                                    Uncertain speaker
-                                  </span>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-2 shrink-0">
-                                {!t.isSystemNote && (
-                                  <button
-                                    type="button"
-                                    onClick={() =>
-                                      handleToggleReviewHighlight(t.id, !Boolean(t.highlighted))
+                        .map((t) => {
+                          const isSpotlighted = spotlightUtteranceId === t.id;
+                          return (
+                            <div
+                              key={t.id}
+                              data-utterance-id={t.id}
+                              className={`py-3 first:pt-0 last:pb-0 space-y-1.5 transition-colors ${
+                                isSpotlighted
+                                  ? "bg-amber-500/15 ring-1 ring-amber-500/50 rounded-lg px-2.5 my-1"
+                                  : ""
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <div className="flex items-center gap-1.5 flex-wrap min-w-0">
+                                  <SpeakerPill
+                                    speaker={t.speaker}
+                                    editable={!t.isSystemNote}
+                                    onRename={(oldName, newName, scope) =>
+                                      handleRenameReviewSpeaker(t.id, oldName, newName, scope)
                                     }
-                                    className={`p-0.5 rounded transition-colors no-print ${
-                                      t.highlighted
-                                        ? "text-amber-500"
-                                        : "text-zinc-400 hover:text-amber-500"
-                                    }`}
-                                    title={
-                                      t.highlighted
-                                        ? "Remove highlight"
-                                        : "Highlight moment"
-                                    }
-                                  >
-                                    <Star
-                                      className={`w-3.5 h-3.5 ${
-                                        t.highlighted ? "fill-amber-500" : ""
+                                  />
+                                  {t.uncertainSpeaker && !t.isSystemNote && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300">
+                                      Uncertain speaker
+                                    </span>
+                                  )}
+                                  {isSpotlighted && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-amber-500/40 bg-amber-500/20 text-[10px] font-semibold text-amber-700 dark:text-amber-200">
+                                      <Star className="w-2.5 h-2.5 fill-amber-500" />
+                                      Highlighted moment
+                                    </span>
+                                  )}
+                                </div>
+                                <div className="flex items-center gap-2 shrink-0">
+                                  {!t.isSystemNote && (
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        handleToggleReviewHighlight(t.id, !Boolean(t.highlighted))
+                                      }
+                                      className={`p-0.5 rounded transition-colors no-print ${
+                                        t.highlighted
+                                          ? "text-amber-500"
+                                          : "text-zinc-400 hover:text-amber-500"
                                       }`}
-                                    />
-                                  </button>
-                                )}
-                                <span className="text-zinc-400 font-mono tabular-nums text-[11px]">
-                                  {t.timestamp}
-                                </span>
+                                      title={
+                                        t.highlighted
+                                          ? "Remove highlight"
+                                          : "Highlight moment"
+                                      }
+                                    >
+                                      <Star
+                                        className={`w-3.5 h-3.5 ${
+                                          t.highlighted ? "fill-amber-500" : ""
+                                        }`}
+                                      />
+                                    </button>
+                                  )}
+                                  <span className="text-zinc-400 font-mono tabular-nums text-[11px]">
+                                    {t.timestamp}
+                                  </span>
+                                </div>
                               </div>
+                              <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                                {t.text}
+                              </p>
                             </div>
-                            <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
-                              {t.text}
-                            </p>
-                          </div>
-                        ))}
+                          );
+                        })}
                     </div>
                   </>
                 ) : (
@@ -6284,11 +6474,33 @@ ${
       <AskMeetingsDrawer
         isOpen={showAskMeetingsDrawer}
         onClose={() => setShowAskMeetingsDrawer(false)}
-        meetings={meetings}
-        onOpenMeeting={(meetingId) => {
-          const found = meetings.find((m) => m.id === meetingId);
-          if (found) {
-            handleOpenMeetingItem(found);
+        meetings={askMeetingsArchive}
+        onPrepareMeetings={prepareAskMeetingsArchive}
+        onOpenMeeting={async (meetingId, focus) => {
+          const foundInMem = meetings.find((m) => m.id === meetingId);
+          if (foundInMem) {
+            handleOpenMeetingItem(foundInMem, focus);
+            setShowAskMeetingsDrawer(false);
+            return;
+          }
+          if (sessionIdRef.current && sessionIdRef.current === meetingId) {
+            openLiveRoom(meetingId);
+            setShowAskMeetingsDrawer(false);
+            return;
+          }
+          // Fallback fetch from Firestore/backend store if referenced meeting is older or only stored server-side
+          let fetched: MeetingRecord | null = null;
+          if (currentUser && db) {
+            fetched = await fetchMeetingByIdFromFirestore(currentUser.uid, meetingId).catch(
+              () => null
+            );
+          }
+          if (!fetched) {
+            const apiRes = await fetchMeetingByIdApi(meetingId).catch(() => null);
+            fetched = apiRes?.meeting || null;
+          }
+          if (fetched) {
+            handleOpenMeetingItem(fetched, focus);
             setShowAskMeetingsDrawer(false);
           }
         }}

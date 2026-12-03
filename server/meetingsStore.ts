@@ -173,6 +173,13 @@ export function upsertMeetingForUser(uid: string, meeting: MeetingRecord): Meeti
   return store.meetings[makeKey(uid, meeting.id)]?.meeting || meeting;
 }
 
+export function listMeetingsForUser(uid: string): MeetingRecord[] {
+  return Object.values(store.meetings)
+    .filter((entry) => entry.ownerId === uid)
+    .map((entry) => entry.meeting)
+    .sort((a, b) => (b.createdAtMs || 0) - (a.createdAtMs || 0));
+}
+
 export function getMeetingForUser(
   uid: string,
   meetingId: string

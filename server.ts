@@ -7,7 +7,11 @@ import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
 import type { MeetingRecord } from "./src/types/meeting";
-import { askAcrossMeetings } from "./server/askMeetingsService";
+import {
+  askAcrossMeetings,
+  mergeMeetingArchives,
+  type SavedMeeting,
+} from "./server/askMeetingsService";
 import {
   attachMeetingCaptureWebSocket,
   extractGeminiErrorMessage,
@@ -22,6 +26,7 @@ import {
   finalizeRoomRedirectForUser,
   getMeetingForUser,
   getSharedMeetingByToken,
+  listMeetingsForUser,
   listSharedMeetingsForUser,
   revokeShareForMeeting,
   searchMeetingsForUser,
@@ -493,27 +498,43 @@ User Question: ${question.trim()}`;
     }
   });
 
-  app.post("/api/gemini/ask-meetings", requireAuth, aiRateLimit, async (req, res) => {
-    try {
-      const { question, meetings, history } = req.body;
-      const result = await askAcrossMeetings(
-        question,
-        meetings || [],
-        history || []
-      );
-      return res.json(result);
-    } catch (error: any) {
-      const status = error?.status || 500;
-      if (status === 503) {
-        console.warn("Ask across meetings unavailable:", error?.message || error);
-      } else {
-        console.error("Ask across meetings error:", error?.message || error);
+  app.post(
+    "/api/gemini/ask-meetings",
+    requireAuth,
+    aiRateLimit,
+    async (req: AuthenticatedRequest, res) => {
+      try {
+        const uid = req.authUser!.uid;
+        const { question, meetings, history, currentDateTimeIso, timeZone } = req.body || {};
+        const clientMeetings = Array.isArray(meetings) ? (meetings as SavedMeeting[]) : [];
+        const serverMeetings = listMeetingsForUser(uid) as unknown as SavedMeeting[];
+        const mergedMeetings = mergeMeetingArchives(clientMeetings, serverMeetings);
+
+        const result = await askAcrossMeetings(
+          question,
+          mergedMeetings,
+          Array.isArray(history) ? history : [],
+          {
+            currentDateTimeIso:
+              typeof currentDateTimeIso === "string" ? currentDateTimeIso : undefined,
+            timeZone: typeof timeZone === "string" ? timeZone : undefined,
+            origin: resolvePublicOrigin(req),
+          }
+        );
+        return res.json(result);
+      } catch (error: any) {
+        const status = error?.status || 500;
+        if (status === 503) {
+          console.warn("Ask across meetings unavailable:", error?.message || error);
+        } else {
+          console.error("Ask across meetings error:", error?.message || error);
+        }
+        return res.status(status).json({
+          error: error?.message || "Failed to query saved meetings.",
+        });
       }
-      return res.status(status).json({
-        error: error?.message || "Failed to query saved meetings.",
-      });
     }
-  });
+  );
 
   app.all("/api/*", (_req, res) => {
     return res.status(404).json({ error: "API endpoint not found." });
