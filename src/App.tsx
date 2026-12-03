@@ -84,6 +84,7 @@ import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
 import { SUPER_ADMIN_EMAILS } from "./types/admin";
+import { checkUserBanned, syncCurrentSignedInUser } from "./services/adminStore";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -530,6 +531,7 @@ function VinxaApp() {
   const [settingsError, setSettingsError] = useState("");
   const [settingsSuccess, setSettingsSuccess] = useState("");
   const [syncNotice, setSyncNotice] = useState("");
+  const [isAccountBanned, setIsAccountBanned] = useState(false);
   const [autoSummarize, setAutoSummarize] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_auto_summarize");
     return saved ? JSON.parse(saved) : true;
@@ -640,6 +642,24 @@ function VinxaApp() {
   const [reviewNotFound, setReviewNotFound] = useState(false);
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
+
+  useEffect(() => {
+    if (!currentUser?.email) {
+      setIsAccountBanned(false);
+      return;
+    }
+    syncCurrentSignedInUser(currentUser, meetings.length);
+    const checkBan = () => {
+      setIsAccountBanned(checkUserBanned(currentUser.email));
+    };
+    checkBan();
+    window.addEventListener("vinxa_admin_sync", checkBan);
+    window.addEventListener("storage", checkBan);
+    return () => {
+      window.removeEventListener("vinxa_admin_sync", checkBan);
+      window.removeEventListener("storage", checkBan);
+    };
+  }, [currentUser?.email, meetings.length]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [retryingReport, setRetryingReport] = useState(false);
@@ -2175,6 +2195,10 @@ function VinxaApp() {
   };
 
   const openStartMeetingPopup = (presetTitle?: string) => {
+    if (isAccountBanned) {
+      alert("Your account has been suspended by an administrator. Recording sessions are locked.");
+      return;
+    }
     if (isLiveRecordingSessionActive() && sessionIdRef.current) {
       navigateToView("live", { roomId: sessionIdRef.current });
       setStudioError(
@@ -4826,6 +4850,24 @@ ${
 
         {/* Main Workspace Viewport */}
         <main className="flex-1 max-w-[1280px] w-full mx-auto px-4 sm:px-6 py-6 pb-24 lg:pb-6 flex flex-col">
+          {isAccountBanned && (
+            <div
+              role="alert"
+              className="mb-4 p-4 rounded-xl border border-rose-500/40 bg-rose-500/10 text-rose-300 flex items-center justify-between gap-3 text-xs no-print"
+            >
+              <div className="flex items-center gap-2.5">
+                <AlertCircle className="w-5 h-5 text-rose-400 shrink-0" />
+                <div>
+                  <span className="font-semibold text-rose-200">Account Access Suspended: </span>
+                  An administrator has restricted your platform access. Meeting recordings and AI questions are locked. Please contact your administrator.
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded bg-rose-500/20 text-rose-300 font-mono text-[11px] whitespace-nowrap">
+                Access Blocked
+              </span>
+            </div>
+          )}
+
           {liveAlert && (
             <div
               role="alert"
@@ -7092,6 +7134,7 @@ ${
         isOpen={showAskMeetingsDrawer}
         onClose={() => setShowAskMeetingsDrawer(false)}
         meetings={askMeetingsArchive}
+        userEmail={currentUser?.email}
         onPrepareMeetings={prepareAskMeetingsArchive}
         onOpenMeeting={async (meetingId, focus) => {
           const foundInMem = meetings.find((m) => m.id === meetingId);

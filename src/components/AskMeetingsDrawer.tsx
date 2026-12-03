@@ -25,6 +25,11 @@ import {
   type ReferencedMeeting,
   type SavedMeeting,
 } from "../services/askMeetingsService";
+import {
+  consumeUserTokens,
+  getUserAiUsage,
+  TOKENS_PER_MESSAGE,
+} from "../services/adminStore";
 
 export interface MeetingHighlightFocus {
   timestamp?: string;
@@ -46,6 +51,7 @@ interface AskMeetingsDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   meetings: SavedMeeting[];
+  userEmail?: string;
   onPrepareMeetings?: (targetMeetings: SavedMeeting[]) => Promise<SavedMeeting[]>;
   onOpenMeeting: (meetingId: string, focus?: MeetingHighlightFocus) => void;
   onStartMeeting: () => void;
@@ -128,6 +134,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   isOpen,
   onClose,
   meetings,
+  userEmail,
   onPrepareMeetings,
   onOpenMeeting,
   onStartMeeting,
@@ -138,6 +145,20 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
+
+  // Live Token usage state
+  const [tokenUsage, setTokenUsage] = useState(() => getUserAiUsage(userEmail));
+
+  useEffect(() => {
+    const refreshUsage = () => setTokenUsage(getUserAiUsage(userEmail));
+    refreshUsage();
+    window.addEventListener("vinxa_admin_sync", refreshUsage);
+    window.addEventListener("storage", refreshUsage);
+    return () => {
+      window.removeEventListener("vinxa_admin_sync", refreshUsage);
+      window.removeEventListener("storage", refreshUsage);
+    };
+  }, [userEmail, isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -292,6 +313,17 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
     const trimmed = rawQuestion.trim();
     if (!trimmed || loading) return;
 
+    // Check token quota & deduct 10 tokens per message
+    const tokenResult = consumeUserTokens(userEmail, TOKENS_PER_MESSAGE);
+    if (!tokenResult.allowed) {
+      setErrorMsg(
+        tokenResult.error ||
+          `Daily token quota exceeded. Each AI message costs ${TOKENS_PER_MESSAGE} tokens.`
+      );
+      return;
+    }
+    setTokenUsage(getUserAiUsage(userEmail));
+
     const targetPool = scopedMeetings.length > 0 ? scopedMeetings : meetings;
 
     const userTurn: DrawerMessage = {
@@ -368,10 +400,15 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                 <h2 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
                   Vinxa AI
                 </h2>
-                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums truncate">
-                  {meetings.length} {meetings.length === 1 ? "meeting" : "meetings"} ·{" "}
-                  {totalHighlightsCount} starred highlights indexed
-                </p>
+                <div className="flex items-center gap-2 mt-0.5">
+                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 font-mono tabular-nums truncate">
+                    {meetings.length} {meetings.length === 1 ? "meeting" : "meetings"} ·{" "}
+                    {totalHighlightsCount} highlights
+                  </p>
+                  <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 whitespace-nowrap">
+                    ⚡ {Math.max(0, tokenUsage.limit - tokenUsage.used)} / {tokenUsage.limit} tokens
+                  </span>
+                </div>
               </div>
             </div>
 
