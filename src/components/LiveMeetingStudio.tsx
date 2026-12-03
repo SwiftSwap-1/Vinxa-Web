@@ -1,0 +1,754 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  AlertCircle,
+  ArrowDown,
+  CheckCircle2,
+  Clock,
+  FileText,
+  HelpCircle,
+  ListChecks,
+  Mic,
+  MicOff,
+  Monitor,
+  Pause,
+  Play,
+  Plus,
+  RefreshCw,
+  Send,
+  Square,
+  Users,
+  Wifi,
+  WifiOff,
+} from "lucide-react";
+import { AudioWaveformBar } from "./AudioWaveformBar";
+import { SpeakerPill } from "./SpeakerPill";
+import type { WsConnectionState } from "../services/meetingCaptureClient";
+import type {
+  CaptureSource,
+  LiveIntelligence,
+  TranscriptItem,
+} from "../types/meeting";
+
+interface LiveMeetingStudioProps {
+  meetingTitle: string;
+  onChangeTitle: (title: string) => void;
+  captureSource: CaptureSource;
+  sourceLabel: string;
+  activeStream: MediaStream | null;
+  liveRmsLevel: number;
+  isRecording: boolean;
+  isPaused: boolean;
+  isMuted: boolean;
+  isFinalizing: boolean;
+  streamEndedReason: string;
+  recordingSeconds: number;
+  wsState: WsConnectionState;
+  inFlightChunks: number;
+  studioError: string;
+  speakers: string[];
+  transcript: TranscriptItem[];
+  intelligence: LiveIntelligence;
+  onTogglePause: () => void;
+  onToggleMute: () => void;
+  onReshareTab: () => void;
+  onStopMeeting: () => void;
+  onRenameSpeaker: (
+    itemId: string,
+    oldName: string,
+    newName: string,
+    scope: "all" | "single"
+  ) => void;
+  onAddManualUtterance: (speaker: string, text: string) => void;
+}
+
+function formatDuration(totalSecs: number): string {
+  const hrs = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  if (hrs > 0) {
+    return `${hrs.toString().padStart(2, "0")}:${mins
+      .toString()
+      .padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+  }
+  return `${mins.toString().padStart(2, "0")}:${secs.toString().padStart(2, "0")}`;
+}
+
+export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
+  meetingTitle,
+  onChangeTitle,
+  captureSource,
+  sourceLabel,
+  activeStream,
+  liveRmsLevel,
+  isRecording,
+  isPaused,
+  isMuted,
+  isFinalizing,
+  streamEndedReason,
+  recordingSeconds,
+  wsState,
+  inFlightChunks,
+  studioError,
+  speakers,
+  transcript,
+  intelligence,
+  onTogglePause,
+  onToggleMute,
+  onReshareTab,
+  onStopMeeting,
+  onRenameSpeaker,
+  onAddManualUtterance,
+}) => {
+  const [manualText, setManualText] = useState("");
+  const [manualSpeaker, setManualSpeaker] = useState("");
+  const [autoScroll, setAutoScroll] = useState(true);
+  const [mobilePanel, setMobilePanel] = useState<"participants" | "transcript" | "intelligence">(
+    "transcript"
+  );
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+
+  const spokenTranscript = transcript.filter((t) => !t.isSystemNote);
+  const lastSpokenItem = spokenTranscript[spokenTranscript.length - 1];
+  const activeSpeakerName = lastSpokenItem?.speaker || "";
+  const isSoundActive = !isPaused && !isMuted && liveRmsLevel >= 0.008;
+
+  // Keep selected manual speaker valid
+  useEffect(() => {
+    if (!manualSpeaker && speakers.length > 0) {
+      setManualSpeaker(speakers[0]);
+    }
+  }, [speakers, manualSpeaker]);
+
+  // Smart auto-scroll
+  useEffect(() => {
+    if (!autoScroll || !scrollContainerRef.current) return;
+    const el = scrollContainerRef.current;
+    el.scrollTop = el.scrollHeight;
+  }, [transcript.length, inFlightChunks, autoScroll]);
+
+  const handleTranscriptScroll = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    const distanceFromBottom = el.scrollHeight - el.scrollTop - el.clientHeight;
+    setAutoScroll(distanceFromBottom < 48);
+  };
+
+  const jumpToLatest = () => {
+    if (!scrollContainerRef.current) return;
+    scrollContainerRef.current.scrollTop = scrollContainerRef.current.scrollHeight;
+    setAutoScroll(true);
+  };
+
+  const handleSubmitManual = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = manualText.trim();
+    if (!clean) return;
+    onAddManualUtterance(manualSpeaker || speakers[0] || "Speaker 1", clean);
+    setManualText("");
+  };
+
+  const speakerCounts = spokenTranscript.reduce<Record<string, number>>((acc, item) => {
+    acc[item.speaker] = (acc[item.speaker] || 0) + 1;
+    return acc;
+  }, {});
+
+  const statusBadge = isFinalizing
+    ? {
+        label: "Finalizing",
+        classes: "border-indigo-500/30 bg-indigo-500/10 text-indigo-600 dark:text-indigo-400",
+        dot: "bg-indigo-500",
+      }
+    : streamEndedReason
+    ? {
+        label: "Source Stopped",
+        classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+        dot: "bg-amber-500",
+      }
+    : isPaused
+    ? {
+        label: "Paused",
+        classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
+        dot: "bg-amber-500",
+      }
+    : isRecording
+    ? {
+        label: "Recording",
+        classes: "border-rose-500/30 bg-rose-500/10 text-rose-600 dark:text-rose-400",
+        dot: "bg-rose-500",
+      }
+    : {
+        label: "Idle",
+        classes: "border-zinc-300 dark:border-zinc-700 bg-zinc-100 dark:bg-zinc-800 text-zinc-600 dark:text-zinc-300",
+        dot: "bg-zinc-400",
+      };
+
+  return (
+    <div className="flex-1 flex flex-col gap-4">
+      {/* Unified Studio Top Bar */}
+      <div className="p-3.5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 min-w-0 flex-1">
+          {/* Status Indicator */}
+          <span
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-medium whitespace-nowrap shrink-0 ${statusBadge.classes}`}
+          >
+            <span className={`w-1.5 h-1.5 rounded-full ${statusBadge.dot}`} />
+            <span>{statusBadge.label}</span>
+          </span>
+
+          {/* Editable Meeting Title */}
+          <input
+            type="text"
+            value={meetingTitle}
+            onChange={(e) => onChangeTitle(e.target.value)}
+            disabled={isFinalizing}
+            aria-label="Meeting title"
+            className="flex-1 min-w-[180px] max-w-md px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-sm font-semibold text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-60"
+          />
+
+          {/* Recording Source Indicator */}
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs text-zinc-700 dark:text-zinc-300 whitespace-nowrap max-w-[230px]">
+            {captureSource === "tab" ? (
+              <Monitor className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            ) : (
+              <Mic className="w-3.5 h-3.5 text-indigo-500 shrink-0" />
+            )}
+            <span className="truncate">
+              {captureSource === "tab" ? "Browser Tab Audio" : sourceLabel || "Microphone"}
+            </span>
+          </div>
+
+          {/* WebSocket Link Indicator */}
+          <span
+            className={`inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap ${
+              wsState === "connected"
+                ? "text-emerald-600 dark:text-emerald-400"
+                : wsState === "reconnecting" || wsState === "connecting"
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-zinc-500 dark:text-zinc-400"
+            }`}
+          >
+            {wsState === "connected" ? (
+              <Wifi className="w-3 h-3" />
+            ) : (
+              <WifiOff className="w-3 h-3" />
+            )}
+            <span>
+              {wsState === "connected"
+                ? "Stream Connected"
+                : wsState === "reconnecting"
+                ? "Reconnecting..."
+                : wsState === "connecting"
+                ? "Connecting..."
+                : "Offline"}
+            </span>
+          </span>
+        </div>
+
+        {/* Right Controls: Timer, Pause/Resume, Mute/Reshare, Stop Meeting */}
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          <div className="px-2.5 py-1.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-xs font-mono tabular-nums font-medium text-zinc-800 dark:text-zinc-200 flex items-center gap-1.5">
+            <Clock className="w-3.5 h-3.5 text-zinc-400" />
+            <span>{formatDuration(recordingSeconds)}</span>
+          </div>
+
+          {captureSource === "tab" && streamEndedReason ? (
+            <button
+              type="button"
+              onClick={onReshareTab}
+              disabled={isFinalizing}
+              className="px-3 py-1.5 rounded-lg border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20 text-xs font-medium flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Monitor className="w-3.5 h-3.5" />
+              <span>Re-share Tab Audio</span>
+            </button>
+          ) : (
+            <>
+              {captureSource === "microphone" && (
+                <button
+                  type="button"
+                  onClick={onToggleMute}
+                  disabled={isFinalizing || Boolean(streamEndedReason)}
+                  className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 ${
+                    isMuted
+                      ? "bg-rose-600 border-rose-600 text-white"
+                      : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  }`}
+                >
+                  {isMuted ? <MicOff className="w-3.5 h-3.5" /> : <Mic className="w-3.5 h-3.5" />}
+                  <span>{isMuted ? "Unmute" : "Mute"}</span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onTogglePause}
+                disabled={isFinalizing || Boolean(streamEndedReason)}
+                className={`px-3 py-1.5 rounded-lg border text-xs font-medium transition-colors flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50 ${
+                  isPaused
+                    ? "bg-amber-600 border-amber-600 text-white"
+                    : "border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                }`}
+              >
+                {isPaused ? <Play className="w-3.5 h-3.5" /> : <Pause className="w-3.5 h-3.5" />}
+                <span>{isPaused ? "Resume" : "Pause"}</span>
+              </button>
+            </>
+          )}
+
+          <button
+            type="button"
+            onClick={onStopMeeting}
+            disabled={isFinalizing}
+            className="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-60 text-white font-medium rounded-lg text-xs transition-colors flex items-center gap-1.5 whitespace-nowrap"
+          >
+            {isFinalizing ? (
+              <>
+                <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                <span>Finalizing...</span>
+              </>
+            ) : (
+              <>
+                <Square className="w-3.5 h-3.5 fill-white" />
+                <span>Stop Meeting</span>
+              </>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* Stream Ended / Error Alerts */}
+      {streamEndedReason && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              {streamEndedReason} Your captured transcript is safe. You can{" "}
+              {captureSource === "tab" ? "re-share the browser tab" : "review below"} or click{" "}
+              <strong>Stop Meeting</strong> to generate your final report.
+            </span>
+          </div>
+          {captureSource === "tab" && (
+            <button
+              type="button"
+              onClick={onReshareTab}
+              className="px-3 py-1 rounded-md bg-amber-600 hover:bg-amber-500 text-white font-medium whitespace-nowrap"
+            >
+              Re-share Tab
+            </button>
+          )}
+        </div>
+      )}
+
+      {studioError && (
+        <div
+          role="alert"
+          className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex items-center gap-2.5"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0" />
+          <span>{studioError}</span>
+        </div>
+      )}
+
+      {/* Mobile Panel Switcher */}
+      <div className="lg:hidden grid grid-cols-3 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114]">
+        <button
+          type="button"
+          onClick={() => setMobilePanel("participants")}
+          className={`py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+            mobilePanel === "participants"
+              ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+              : "text-zinc-500 dark:text-zinc-400"
+          }`}
+        >
+          Participants ({speakers.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel("transcript")}
+          className={`py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+            mobilePanel === "transcript"
+              ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+              : "text-zinc-500 dark:text-zinc-400"
+          }`}
+        >
+          Transcript ({spokenTranscript.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => setMobilePanel("intelligence")}
+          className={`py-1.5 text-xs font-medium rounded-md whitespace-nowrap ${
+            mobilePanel === "intelligence"
+              ? "bg-zinc-100 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+              : "text-zinc-500 dark:text-zinc-400"
+          }`}
+        >
+          AI Notes
+        </button>
+      </div>
+
+      {/* Unified 3-Panel Studio Layout */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 flex-1 items-stretch min-h-[520px]">
+        {/* LEFT PANEL: Participants & Audio Signal */}
+        <section
+          className={`lg:col-span-3 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col overflow-hidden ${
+            mobilePanel === "participants" ? "flex" : "hidden lg:flex"
+          }`}
+        >
+          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between">
+            <div className="flex items-center gap-2">
+              <Users className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                Participants
+              </h3>
+            </div>
+            <span className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+              {speakers.length} detected
+            </span>
+          </div>
+
+          <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2">
+            <AudioWaveformBar
+              source={captureSource}
+              isRecording={isRecording}
+              isMuted={isMuted}
+              isPaused={isPaused}
+              activeStream={activeStream}
+              liveRmsLevel={liveRmsLevel}
+            />
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-snug">
+              Click any speaker label below or in the transcript to rename across the session.
+            </p>
+          </div>
+
+          <div className="flex-1 p-3.5 overflow-y-auto space-y-2">
+            {speakers.length === 0 ? (
+              <div className="py-8 text-center space-y-1.5">
+                <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                  No speakers detected yet
+                </p>
+                <p className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                  Speakers appear automatically as voices are transcribed.
+                </p>
+              </div>
+            ) : (
+              speakers.map((speaker) => {
+                const turns = speakerCounts[speaker] || 0;
+                const isLatestSpeaker = activeSpeakerName === speaker && isSoundActive;
+                return (
+                  <div
+                    key={speaker}
+                    className={`p-2.5 rounded-lg border transition-colors flex items-center justify-between gap-2 ${
+                      isLatestSpeaker
+                        ? "border-indigo-500/40 bg-indigo-500/[0.06]"
+                        : "border-zinc-200 dark:border-zinc-800 bg-zinc-50/70 dark:bg-zinc-900/50"
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <SpeakerPill
+                        speaker={speaker}
+                        editable={!isFinalizing}
+                        onRename={(oldName, newName, scope) =>
+                          onRenameSpeaker("panel", oldName, newName, scope)
+                        }
+                      />
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
+                        {turns} {turns === 1 ? "turn" : "turns"}
+                        {isLatestSpeaker ? " · Active" : ""}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
+
+        {/* CENTER PANEL: Live Transcript */}
+        <section
+          className={`lg:col-span-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col overflow-hidden ${
+            mobilePanel === "transcript" ? "flex" : "hidden lg:flex"
+          }`}
+        >
+          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <FileText className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                Live Transcript
+              </h3>
+            </div>
+            <div className="flex items-center gap-2.5">
+              {inFlightChunks > 0 && (
+                <span className="inline-flex items-center gap-1.5 text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">
+                  <RefreshCw className="w-3 h-3 animate-spin" />
+                  <span>Processing audio...</span>
+                </span>
+              )}
+              <span className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+                {spokenTranscript.length} lines
+              </span>
+            </div>
+          </div>
+
+          <div
+            ref={scrollContainerRef}
+            onScroll={handleTranscriptScroll}
+            className="flex-1 p-4 overflow-y-auto space-y-3 relative max-h-[540px]"
+          >
+            {transcript.length === 0 ? (
+              <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-6 space-y-2">
+                {captureSource === "tab" ? (
+                  <Monitor className="w-7 h-7 text-indigo-500" />
+                ) : (
+                  <Mic className="w-7 h-7 text-indigo-500" />
+                )}
+                <p className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
+                  {captureSource === "tab"
+                    ? "Capturing audio from shared browser tab"
+                    : "Listening through microphone"}
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-xs leading-relaxed">
+                  Audio is segmented in real time and transcribed only when speech is detected. Silence is skipped automatically.
+                </p>
+              </div>
+            ) : (
+              transcript.map((item) => (
+                <div
+                  key={item.id}
+                  className={`rounded-lg p-3 border ${
+                    item.isSystemNote
+                      ? "border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50 dark:bg-zinc-900/40 text-zinc-500 dark:text-zinc-400"
+                      : "border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/40 dark:bg-zinc-900/60"
+                  } space-y-1.5`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <SpeakerPill
+                      speaker={item.speaker}
+                      editable={!item.isSystemNote && !isFinalizing}
+                      onRename={(oldName, newName, scope) =>
+                        onRenameSpeaker(item.id, oldName, newName, scope)
+                      }
+                    />
+                    <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                      {item.timestamp}
+                    </span>
+                  </div>
+                  <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                    {item.text}
+                  </p>
+                </div>
+              ))
+            )}
+
+            {inFlightChunks > 0 && (
+              <div className="rounded-lg p-3 border border-dashed border-indigo-500/30 bg-indigo-500/[0.04] flex items-center gap-2 text-xs text-indigo-600 dark:text-indigo-400">
+                <RefreshCw className="w-3.5 h-3.5 animate-spin shrink-0" />
+                <span>Transcribing incoming audio segment...</span>
+              </div>
+            )}
+          </div>
+
+          {!autoScroll && transcript.length > 0 && (
+            <div className="px-4 py-1.5 border-t border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 flex justify-center">
+              <button
+                type="button"
+                onClick={jumpToLatest}
+                className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+              >
+                <ArrowDown className="w-3 h-3" />
+                <span>Resume auto-scroll</span>
+              </button>
+            </div>
+          )}
+
+          {/* Optional Manual Note Input */}
+          <form
+            onSubmit={handleSubmitManual}
+            className="p-2.5 border-t border-zinc-200 dark:border-zinc-800/80 flex items-center gap-2"
+          >
+            <input
+              type="text"
+              value={manualText}
+              onChange={(e) => setManualText(e.target.value)}
+              disabled={isFinalizing}
+              placeholder="Insert a manual timestamped note..."
+              className="flex-1 px-3 py-1.5 text-xs rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+            <button
+              type="submit"
+              disabled={!manualText.trim() || isFinalizing}
+              className="px-3 py-1.5 bg-zinc-900 dark:bg-zinc-100 disabled:opacity-40 text-white dark:text-zinc-900 rounded-md text-xs font-medium flex items-center gap-1 whitespace-nowrap"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add</span>
+            </button>
+          </form>
+        </section>
+
+        {/* RIGHT PANEL: AI Meeting Intelligence */}
+        <section
+          className={`lg:col-span-4 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] flex flex-col overflow-hidden ${
+            mobilePanel === "intelligence" ? "flex" : "hidden lg:flex"
+          }`}
+        >
+          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ListChecks className="w-4 h-4 text-indigo-500" />
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                AI Meeting Intelligence
+              </h3>
+            </div>
+            {intelligence.updatedAt && (
+              <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                {intelligence.updatedAt}
+              </span>
+            )}
+          </div>
+
+          <div className="flex-1 p-4 overflow-y-auto space-y-5 max-h-[590px]">
+            {intelligence.keyPoints.length === 0 &&
+            intelligence.topics.length === 0 &&
+            intelligence.decisions.length === 0 &&
+            intelligence.unresolvedQuestions.length === 0 &&
+            intelligence.emergingActionItems.length === 0 ? (
+              <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4 space-y-2">
+                <Send className="w-6 h-6 text-zinc-400" />
+                <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                  Live insights populate as conversation unfolds
+                </p>
+                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
+                  Key points, topics, confirmed decisions, open questions, and action items appear here strictly grounded in the transcript.
+                </p>
+              </div>
+            ) : (
+              <>
+                {/* Important Topics */}
+                {intelligence.topics.length > 0 && (
+                  <div className="space-y-1.5">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                      Topics
+                    </h4>
+                    <div className="flex flex-wrap gap-1.5">
+                      {intelligence.topics.map((topic, i) => (
+                        <span
+                          key={i}
+                          className="px-2 py-0.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-[11px] text-zinc-700 dark:text-zinc-300"
+                        >
+                          {topic}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Key Discussion Points */}
+                {intelligence.keyPoints.length > 0 && (
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                      Key Discussion Points
+                    </h4>
+                    <ul className="space-y-1.5">
+                      {intelligence.keyPoints.map((pt, i) => (
+                        <li
+                          key={i}
+                          className="text-xs text-zinc-700 dark:text-zinc-300 leading-relaxed flex items-start gap-2"
+                        >
+                          <span className="text-indigo-500 mt-1 shrink-0">•</span>
+                          <span>{pt}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Confident Decisions */}
+                <div className="space-y-2">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Decisions Identified
+                  </h4>
+                  {intelligence.decisions.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 italic">
+                      No confirmed decisions detected yet.
+                    </p>
+                  ) : (
+                    <ul className="space-y-1.5">
+                      {intelligence.decisions.map((dec, i) => (
+                        <li
+                          key={i}
+                          className="p-2.5 rounded-lg border border-emerald-500/20 bg-emerald-500/[0.06] text-xs text-zinc-800 dark:text-zinc-200 flex items-start gap-2"
+                        >
+                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500 shrink-0 mt-0.5" />
+                          <span>{dec}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+
+                {/* Unresolved Questions */}
+                {intelligence.unresolvedQuestions.length > 0 && (
+                  <div className="space-y-2">
+                    <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                      Questions &amp; Open Points
+                    </h4>
+                    <ul className="space-y-1.5">
+                      {intelligence.unresolvedQuestions.map((q, i) => (
+                        <li
+                          key={i}
+                          className="p-2.5 rounded-lg border border-amber-500/20 bg-amber-500/[0.06] text-xs text-zinc-800 dark:text-zinc-200 flex items-start gap-2"
+                        >
+                          <HelpCircle className="w-3.5 h-3.5 text-amber-500 shrink-0 mt-0.5" />
+                          <span>{q}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+
+                {/* Emerging Action Items */}
+                <div className="space-y-2">
+                  <h4 className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400">
+                    Emerging Action Items
+                  </h4>
+                  {intelligence.emergingActionItems.length === 0 ? (
+                    <p className="text-[11px] text-zinc-500 dark:text-zinc-400 italic">
+                      No action items identified yet.
+                    </p>
+                  ) : (
+                    <ul className="space-y-2">
+                      {intelligence.emergingActionItems.map((act, i) => (
+                        <li
+                          key={i}
+                          className="p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/70 space-y-1"
+                        >
+                          <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100">
+                            {act.task}
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                            <span>@{act.assignee}</span>
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">{act.deadline}</span>
+                            {act.uncertain && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  Needs confirmation
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              </>
+            )}
+          </div>
+        </section>
+      </div>
+    </div>
+  );
+};

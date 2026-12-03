@@ -1,0 +1,6 @@
+{
+  "name": "Vinxa Live",
+  "description": "AI-powered online live meetings, audio capture, real-time transcription, speaker identification, and automated meeting intelligence.",
+  "requestFramePermissions": ["microphone", "display-capture"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
