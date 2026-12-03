@@ -2820,16 +2820,23 @@ ${
   }
 
   const navItems: Array<{
-    id: WorkspaceView;
+    id: WorkspaceView | "ask_meetings";
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: number;
+    onClick?: () => void;
   }> = [
     { id: "dashboard", label: "Overview", icon: LayoutGrid },
     { id: "history", label: "Meetings", icon: History, badge: meetings.length },
     { id: "search", label: "Search", icon: Search },
     { id: "tasks", label: "Action Items", icon: ListChecks, badge: openTasksCount },
     { id: "shared", label: "Shared Notes", icon: Share2, badge: sharedMeetings.length },
+    {
+      id: "ask_meetings",
+      label: "Ask Meetings",
+      icon: MessageSquare,
+      onClick: () => setShowAskMeetingsDrawer(true),
+    },
     { id: "settings", label: "Settings", icon: Settings },
   ];
 
@@ -2874,15 +2881,23 @@ ${
         <nav className="p-3 flex-1 overflow-y-auto space-y-1" aria-label="Workspace navigation">
           {navItems.map((item) => {
             const IconComp = item.icon;
-            const active = currentView === item.id;
+            const active = item.id === "ask_meetings" ? showAskMeetingsDrawer : currentView === item.id;
             return (
               <button
                 key={item.id}
                 type="button"
-                onClick={() => setCurrentView(item.id)}
+                onClick={() => {
+                  if (item.onClick) {
+                    item.onClick();
+                  } else {
+                    setCurrentView(item.id as WorkspaceView);
+                  }
+                }}
                 className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
                   active
-                    ? "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
+                    ? item.id === "ask_meetings"
+                      ? "bg-indigo-600/10 text-indigo-600 dark:text-indigo-400"
+                      : "bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-100"
                     : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
                 }`}
               >
@@ -2898,21 +2913,6 @@ ${
               </button>
             );
           })}
-
-          <button
-            type="button"
-            onClick={() => setShowAskMeetingsDrawer(true)}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-xs font-medium transition-colors whitespace-nowrap ${
-              showAskMeetingsDrawer
-                ? "bg-indigo-600/10 text-indigo-600 dark:text-indigo-400"
-                : "text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <MessageSquare className="w-4 h-4 shrink-0" />
-              <span>Ask Meetings</span>
-            </span>
-          </button>
 
           {isLiveSessionRunning && (
             <button
@@ -3009,7 +3009,10 @@ ${
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setCurrentView(item.id)}
+                  onClick={() => {
+                  if (item.onClick) item.onClick();
+                  else setCurrentView(item.id as WorkspaceView);
+                }}
                   className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     currentView === item.id
                       ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
@@ -5155,7 +5158,10 @@ ${
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setCurrentView(item.id)}
+                  onClick={() => {
+                    if (item.onClick) item.onClick();
+                    else setCurrentView(item.id as WorkspaceView);
+                  }}
                   className="hover:text-zinc-900 dark:hover:text-zinc-100 transition-colors"
                 >
                   {item.label}
