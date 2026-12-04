@@ -46,6 +46,7 @@
       "properties": {
         "id": { "type": "string", "maxLength": 128 },
         "email": { "type": "string", "maxLength": 254 },
+        "targetUid": { "type": "string", "maxLength": 128 },
         "name": { "type": "string", "minLength": 1, "maxLength": 120 },
         "appointedBy": { "type": "string", "maxLength": 254 },
         "appointedAt": { "type": "string", "maxLength": 64 },

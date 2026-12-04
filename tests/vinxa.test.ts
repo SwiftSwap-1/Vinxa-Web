@@ -52,12 +52,15 @@ import {
   sanitizeSummaryReport,
 } from "../src/utils/taskUtils";
 import {
+  checkUserIsAdmin,
   computeEffectiveDailyLimit,
   computeEffectiveTokensUsedToday,
+  getSubAdmins,
   getUtcDateKey,
   mapFirestoreDocToPlatformUser,
+  saveSubAdmins,
 } from "../src/services/adminStore";
-import type { SystemAiConfig } from "../src/types/admin";
+import type { SubAdminRecord, SystemAiConfig } from "../src/types/admin";
 
 function makeSineWave(freqHz: number, sampleRate: number, durationSec: number, amp = 0.25): Float32Array {
   const len = Math.floor(sampleRate * durationSec);
@@ -1847,6 +1850,56 @@ test("Admin Quota & Firestore Profile Sync: enforces particular overrides, syste
   assert.equal(mapped.aiTokenLimitDaily, 750);
   assert.equal(mapped.hasCustomAiLimit, true);
   assert.equal(mapped.aiTokensUsedToday, 30);
+});
+
+test("Sub-Admin Delegation: preserves targetUid, activates permissions, and revokes cleanly", () => {
+  const realWindow = (globalThis as any).window;
+  const realLocalStorage = (globalThis as any).localStorage;
+  const store = new Map<string, string>();
+  const fakeStorage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => store.set(k, v),
+    removeItem: (k: string) => store.delete(k),
+  };
+  const fakeWindow = {
+    localStorage: fakeStorage,
+    dispatchEvent: () => true,
+  };
+  (globalThis as any).window = fakeWindow;
+  (globalThis as any).localStorage = fakeStorage;
+
+  try {
+    const promoted: SubAdminRecord = {
+      id: "sub-1",
+      email: "subadmin.user@example.com",
+      targetUid: "uid-password-123",
+      name: "Sub Admin",
+      appointedBy: "ayushgupt640@gmail.com",
+      appointedAt: "2026-12-04",
+      permissions: ["view_users", "manage_ai_limits"],
+      status: "active",
+    };
+
+    saveSubAdmins([promoted]);
+    assert.equal(getSubAdmins()[0]?.targetUid, "uid-password-123");
+
+    const granted = checkUserIsAdmin("  SubAdmin.User@Example.com ");
+    assert.equal(granted.isAdmin, true);
+    assert.equal(granted.isSubAdmin, true);
+    assert.equal(granted.isSuperAdmin, false);
+    assert.equal(granted.subAdminRecord?.targetUid, "uid-password-123");
+    assert.deepEqual(granted.permissions, ["view_users", "manage_ai_limits"]);
+
+    // Suspended or revoked sub-admin loses access immediately
+    saveSubAdmins([{ ...promoted, status: "suspended" }]);
+    assert.equal(checkUserIsAdmin("subadmin.user@example.com").isAdmin, false);
+
+    saveSubAdmins([]);
+    assert.equal(checkUserIsAdmin("subadmin.user@example.com").isAdmin, false);
+  } finally {
+    (globalThis as any).window = realWindow;
+    (globalThis as any).localStorage = realLocalStorage;
+  }
 });
 
 

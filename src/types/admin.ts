@@ -9,6 +9,7 @@ export type SubAdminPermission =
 export interface SubAdminRecord {
   id: string;
   email: string;
+  targetUid?: string;
   name: string;
   appointedBy: string;
   appointedAt: string;

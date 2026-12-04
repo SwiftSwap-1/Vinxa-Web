@@ -49,6 +49,7 @@ import {
   setUserBanStatusFirestore,
   subscribeAllPlatformUsersFirestore,
   subscribeAuditLogsFirestore,
+  subscribeOwnSubAdminDocFirestore,
   subscribeSubAdminsFirestore,
   updateAllUsersAiTokenLimitFirestore,
   updateUserAiTokenLimitFirestore,
@@ -66,6 +67,7 @@ import {
 interface AdminPanelProps {
   currentUserEmail: string;
   currentUserName: string;
+  subAdminRecord?: SubAdminRecord | null;
   darkMode?: boolean;
   onToggleDarkMode?: () => void;
   onBackToApp?: () => void;
@@ -75,6 +77,7 @@ interface AdminPanelProps {
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   currentUserEmail,
   currentUserName,
+  subAdminRecord = null,
   darkMode = true,
   onToggleDarkMode,
   onBackToApp,
@@ -88,14 +91,43 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [systemConfig, setSystemConfig] = useState<SystemAiConfig>(() => getSystemAiConfig());
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => getAuditLogs());
   const [subAdmins, setSubAdmins] = useState<SubAdminRecord[]>(() => getSubAdmins());
+  const [ownSubAdmin, setOwnSubAdmin] = useState<SubAdminRecord | null>(subAdminRecord);
 
-  // Admin and permission evaluation (reactive to live subAdmins list)
-  const adminAuth = useMemo(
-    () => checkUserIsAdmin(currentUserEmail),
-    [currentUserEmail, subAdmins]
-  );
+  useEffect(() => {
+    setOwnSubAdmin(subAdminRecord || null);
+  }, [subAdminRecord]);
+
+  // Admin and permission evaluation (reactive to live Firestore subAdmin doc or collection)
+  const adminAuth = useMemo(() => {
+    const clean = (currentUserEmail || "").toLowerCase().trim();
+    if (isSuperAdminEmail(clean)) {
+      return checkUserIsAdmin(clean);
+    }
+    const activeSub =
+      (ownSubAdmin && ownSubAdmin.status === "active" ? ownSubAdmin : null) ||
+      (subAdminRecord && subAdminRecord.status === "active" ? subAdminRecord : null) ||
+      subAdmins.find((s) => s.email.toLowerCase().trim() === clean && s.status === "active") ||
+      null;
+    if (activeSub) {
+      return {
+        isAdmin: true,
+        isSuperAdmin: false,
+        isSubAdmin: true,
+        subAdminRecord: activeSub,
+        permissions: activeSub.permissions || [],
+      };
+    }
+    return checkUserIsAdmin(clean);
+  }, [currentUserEmail, subAdmins, ownSubAdmin, subAdminRecord]);
+
   const isSuperAdmin = adminAuth.isSuperAdmin;
   const permissions = adminAuth.permissions;
+  const canReadUsers =
+    isSuperAdmin ||
+    permissions.some((p) =>
+      ["view_users", "ban_users", "delete_data", "manage_ai_limits", "send_mails"].includes(p)
+    );
+  const canReadAuditLogs = isSuperAdmin || permissions.includes("view_audit_logs");
 
   // Search queries
   const [userSearchQuery, setUserSearchQuery] = useState("");
@@ -111,36 +143,58 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [syncError, setSyncError] = useState<string | null>(null);
   const [lastSyncedAt, setLastSyncedAt] = useState<string>("Live");
 
-  // Real-time Firestore subscriptions for users, systemConfig, auditLogs, and subAdmins
+  // Subscribe to sub-admin directory (Super Admin) or own sub-admin doc (Sub-Admin)
   useEffect(() => {
-    const unsubUsers = subscribeAllPlatformUsersFirestore(
-      (nextUsers, nextCfg) => {
-        setUsers(nextUsers);
-        setSystemConfig(nextCfg);
-        setBulkAiLimitInput(nextCfg.defaultUserDailyTokens);
-        setSyncError(null);
-        setLastSyncedAt(
-          new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
-        );
+    if (isSuperAdmin) {
+      return subscribeSubAdminsFirestore(
+        (nextSubs) => setSubAdmins(nextSubs),
+        () => {}
+      );
+    }
+    return subscribeOwnSubAdminDocFirestore(
+      currentUserEmail,
+      (docRecord) => {
+        setOwnSubAdmin(docRecord);
+        setSubAdmins(getSubAdmins());
       },
-      (err) => {
-        setSyncError(
-          err?.message?.includes("permission") || err?.message?.includes("Missing or insufficient")
-            ? "Firestore admin permission error. Please publish the updated firestore.rules in Firebase Console so real-time user profiles and quotas sync across all accounts."
-            : err?.message || "Unable to sync real-time user directory from Firestore."
-        );
-      }
-    );
-
-    const unsubLogs = subscribeAuditLogsFirestore(
-      (nextLogs) => setAuditLogs(nextLogs),
       () => {}
     );
+  }, [isSuperAdmin, currentUserEmail]);
 
-    const unsubSubs = subscribeSubAdminsFirestore(
-      (nextSubs) => setSubAdmins(nextSubs),
-      () => {}
-    );
+  // Real-time Firestore subscriptions for users, systemConfig, and auditLogs scoped to permissions
+  useEffect(() => {
+    const unsubUsers = canReadUsers
+      ? subscribeAllPlatformUsersFirestore(
+          (nextUsers, nextCfg) => {
+            setUsers(nextUsers);
+            setSystemConfig(nextCfg);
+            setBulkAiLimitInput(nextCfg.defaultUserDailyTokens);
+            setSyncError(null);
+            setLastSyncedAt(
+              new Date().toLocaleTimeString([], {
+                hour: "2-digit",
+                minute: "2-digit",
+                second: "2-digit",
+              })
+            );
+          },
+          (err) => {
+            setSyncError(
+              err?.message?.includes("permission") ||
+                err?.message?.includes("Missing or insufficient")
+                ? "Firestore admin permission error. Please publish the updated firestore.rules in Firebase Console so real-time user profiles and quotas sync across all accounts."
+                : err?.message || "Unable to sync real-time user directory from Firestore."
+            );
+          }
+        )
+      : () => {};
+
+    const unsubLogs = canReadAuditLogs
+      ? subscribeAuditLogsFirestore(
+          (nextLogs) => setAuditLogs(nextLogs),
+          () => {}
+        )
+      : () => {};
 
     const handleLocalSync = () => {
       setUsers(getPlatformUsers());
@@ -153,10 +207,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     return () => {
       unsubUsers();
       unsubLogs();
-      unsubSubs();
       window.removeEventListener("vinxa_admin_sync", handleLocalSync);
     };
-  }, []);
+  }, [canReadUsers, canReadAuditLogs]);
 
   // Mail center state
   const [mailUserSearch, setMailUserSearch] = useState("");
@@ -220,7 +273,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleManualRefresh = async () => {
     setRefreshing(true);
     try {
-      const snap = await refreshAdminSnapshotOnceFirestore();
+      const snap = await refreshAdminSnapshotOnceFirestore(currentUserEmail);
       setUsers(snap.users);
       setSystemConfig(snap.systemConfig);
       setBulkAiLimitInput(snap.systemConfig.defaultUserDailyTokens);
@@ -472,9 +525,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     if (!newSubEmail.trim() || !newSubName.trim()) return;
 
+    const cleanEmail = newSubEmail.trim().toLowerCase();
+    const matchedUser = users.find((u) => u.email.toLowerCase().trim() === cleanEmail);
     const newSub: SubAdminRecord = {
       id: `sub-${Date.now()}`,
-      email: newSubEmail.trim().toLowerCase(),
+      email: cleanEmail,
+      ...(matchedUser?.uid ? { targetUid: matchedUser.uid } : {}),
       name: newSubName.trim(),
       appointedBy: currentUserEmail,
       appointedAt: new Date().toISOString().split("T")[0],

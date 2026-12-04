@@ -30,6 +30,10 @@ service cloud.firestore {
         && request.auth.token.email is string;
     }
 
+    function hasSignedInEmail() {
+      return isSignedIn() && request.auth.token.email is string;
+    }
+
     function callerEmailLower() {
       return request.auth.token.email.lower();
     }
@@ -42,10 +46,16 @@ service cloud.firestore {
         ];
     }
 
+    function isSubAdminIdentityVerified(subDoc) {
+      return request.auth.token.email_verified == true
+        || ('targetUid' in subDoc && subDoc.targetUid == request.auth.uid);
+    }
+
     function isAnyActiveSubAdmin() {
-      return hasVerifiedEmail()
+      return hasSignedInEmail()
         && exists(/databases/$(database)/documents/subAdmins/$(callerEmailLower()))
-        && get(/databases/$(database)/documents/subAdmins/$(callerEmailLower())).data.status == 'active';
+        && get(/databases/$(database)/documents/subAdmins/$(callerEmailLower())).data.status == 'active'
+        && isSubAdminIdentityVerified(get(/databases/$(database)/documents/subAdmins/$(callerEmailLower())).data);
     }
 
     function isActiveSubAdminWith(perm) {
@@ -633,6 +643,7 @@ service cloud.firestore {
           && data.keys().hasOnly([
             'id',
             'email',
+            'targetUid',
             'name',
             'appointedBy',
             'appointedAt',
@@ -642,6 +653,7 @@ service cloud.firestore {
           ])
           && isNonEmptyStr(data.id, 128)
           && data.email == emailKey
+          && (!('targetUid' in data) || isValidId(data.targetUid))
           && isNonEmptyStr(data.name, 120)
           && isStr(data.appointedBy, 254)
           && isStr(data.appointedAt, 64)
@@ -652,7 +664,18 @@ service cloud.firestore {
       }
 
       allow get: if isValidEmailKey()
-        && (isSuperAdmin() || (hasVerifiedEmail() && callerEmailLower() == emailKey));
+        && (
+          isSuperAdmin()
+          || (
+            hasSignedInEmail()
+            && callerEmailLower() == emailKey
+            && (
+              resource == null
+              || request.auth.token.email_verified == true
+              || ('targetUid' in resource.data && resource.data.targetUid == request.auth.uid)
+            )
+          )
+        );
       allow list: if isSuperAdmin();
       allow create, update: if isValidEmailKey()
         && isSuperAdmin()

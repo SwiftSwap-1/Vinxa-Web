@@ -660,6 +660,8 @@ function VinxaApp() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
 
+  const [, setAdminSyncVersion] = useState(0);
+
   useEffect(() => {
     if (!currentUser?.uid) {
       setIsAccountBanned(false);
@@ -678,14 +680,15 @@ function VinxaApp() {
       }
     );
 
-    const checkLocalBan = () => {
+    const handleAdminSync = () => {
       setIsAccountBanned(checkUserBanned(currentUser.email));
+      setAdminSyncVersion((v) => v + 1);
     };
-    window.addEventListener("vinxa_admin_sync", checkLocalBan);
+    window.addEventListener("vinxa_admin_sync", handleAdminSync);
 
     return () => {
       unsubQuota();
-      window.removeEventListener("vinxa_admin_sync", checkLocalBan);
+      window.removeEventListener("vinxa_admin_sync", handleAdminSync);
     };
   }, [currentUser?.uid, currentUser?.email]);
 
@@ -4701,6 +4704,7 @@ ${
       <AdminPanel
         currentUserEmail={currentUser.email}
         currentUserName={currentUser.username}
+        subAdminRecord={userQuotaState?.subAdminRecord || null}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode(!darkMode)}
         onBackToApp={() => navigateToView("dashboard")}
@@ -4897,9 +4901,9 @@ ${
                   key={item.id}
                   type="button"
                   onClick={() => {
-                  if (item.onClick) item.onClick();
-                  else navigateToView(item.id as WorkspaceView);
-                }}
+                    if (item.onClick) item.onClick();
+                    else navigateToView(item.id as WorkspaceView);
+                  }}
                   className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     currentView === item.id
                       ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
@@ -4909,6 +4913,20 @@ ${
                   {item.label}
                 </button>
               ))}
+              {canAccessAdminPortal && (
+                <button
+                  type="button"
+                  onClick={() => navigateToView("admin")}
+                  className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
+                    currentView === "admin"
+                      ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>Admin</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setShowAskMeetingsDrawer(true)}
@@ -4979,6 +4997,9 @@ ${
             { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => navigateToView("search") },
             { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => navigateToView("tasks") },
             { id: "ask", label: "Vinxa AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
+            ...(canAccessAdminPortal
+              ? [{ id: "admin" as WorkspaceView, label: "Admin", icon: Shield, onClick: () => navigateToView("admin") }]
+              : []),
             { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => navigateToView("settings") },
           ].map((tab) => {
             const IconComp = tab.icon;

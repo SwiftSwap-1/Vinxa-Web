@@ -458,19 +458,36 @@ export async function appointSubAdminFirestore(
   saveSubAdmins(next);
 
   if (db && isFirebaseConfigured) {
+    const basePayload = {
+      id: normalized.id,
+      email: emailKey,
+      name: normalized.name.slice(0, 120),
+      appointedBy: adminEmail.toLowerCase().trim().slice(0, 254),
+      appointedAt: normalized.appointedAt,
+      permissions: normalized.permissions,
+      status: normalized.status,
+      updatedAt: serverTimestamp(),
+    };
+    const fullPayload = normalized.targetUid
+      ? { ...basePayload, targetUid: normalized.targetUid }
+      : basePayload;
+
     try {
-      await setDoc(doc(db, "subAdmins", emailKey), {
-        id: normalized.id,
-        email: emailKey,
-        name: normalized.name.slice(0, 120),
-        appointedBy: adminEmail.toLowerCase().trim().slice(0, 254),
-        appointedAt: normalized.appointedAt,
-        permissions: normalized.permissions,
-        status: normalized.status,
-        updatedAt: serverTimestamp(),
-      });
+      await setDoc(doc(db, "subAdmins", emailKey), fullPayload);
     } catch (err) {
-      handleFirestoreError(err, OperationType.WRITE, `subAdmins/${emailKey}`);
+      const code = String((err as any)?.code || "").toLowerCase();
+      const msg = String((err as any)?.message || err || "").toLowerCase();
+      const isPerm =
+        code.includes("permission-denied") || msg.includes("missing or insufficient permissions");
+      if (isPerm && normalized.targetUid) {
+        try {
+          await setDoc(doc(db, "subAdmins", emailKey), basePayload);
+        } catch (fallbackErr) {
+          handleFirestoreError(fallbackErr, OperationType.WRITE, `subAdmins/${emailKey}`);
+        }
+      } else {
+        handleFirestoreError(err, OperationType.WRITE, `subAdmins/${emailKey}`);
+      }
     }
   }
 
@@ -1179,6 +1196,23 @@ export function subscribeAuditLogsFirestore(
   );
 }
 
+function mapSubAdminDoc(docId: string, data: DocumentData): SubAdminRecord {
+  return {
+    id: String(data.id || docId),
+    email: String(data.email || docId).toLowerCase(),
+    ...(typeof data.targetUid === "string" && data.targetUid.trim()
+      ? { targetUid: data.targetUid.trim() }
+      : {}),
+    name: String(data.name || ""),
+    appointedBy: String(data.appointedBy || ""),
+    appointedAt: String(data.appointedAt || ""),
+    permissions: Array.isArray(data.permissions)
+      ? (data.permissions as SubAdminPermission[])
+      : [],
+    status: data.status === "suspended" ? "suspended" : "active",
+  };
+}
+
 export function subscribeSubAdminsFirestore(
   onData: (subAdmins: SubAdminRecord[]) => void,
   onError?: (err: Error) => void
@@ -1191,25 +1225,48 @@ export function subscribeSubAdminsFirestore(
   return onSnapshot(
     collection(db, "subAdmins"),
     (snapshot) => {
-      const mapped: SubAdminRecord[] = snapshot.docs.map((d) => {
-        const data = d.data();
-        return {
-          id: String(data.id || d.id),
-          email: String(data.email || d.id).toLowerCase(),
-          name: String(data.name || ""),
-          appointedBy: String(data.appointedBy || ""),
-          appointedAt: String(data.appointedAt || ""),
-          permissions: Array.isArray(data.permissions)
-            ? (data.permissions as SubAdminPermission[])
-            : [],
-          status: data.status === "suspended" ? "suspended" : "active",
-        };
-      });
+      const mapped = snapshot.docs.map((d) => mapSubAdminDoc(d.id, d.data()));
       saveSubAdmins(mapped);
       onData(mapped);
     },
     (err) => {
       console.warn("Firestore subAdmins listener error:", err);
+      onError?.(err as Error);
+    }
+  );
+}
+
+export function subscribeOwnSubAdminDocFirestore(
+  email: string | null | undefined,
+  onData: (subAdmin: SubAdminRecord | null) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const cleanEmail = (email || "").toLowerCase().trim();
+  if (!cleanEmail || !db || !isFirebaseConfigured) {
+    const found = getSubAdmins().find((s) => s.email.toLowerCase().trim() === cleanEmail) || null;
+    onData(found);
+    return () => {};
+  }
+
+  return onSnapshot(
+    doc(db, "subAdmins", cleanEmail),
+    (snap) => {
+      if (snap.exists()) {
+        const mapped = mapSubAdminDoc(snap.id, snap.data());
+        const nextSubs = [
+          mapped,
+          ...getSubAdmins().filter((s) => s.email.toLowerCase().trim() !== cleanEmail),
+        ];
+        saveSubAdmins(nextSubs);
+        onData(mapped);
+      } else {
+        const nextSubs = getSubAdmins().filter((s) => s.email.toLowerCase().trim() !== cleanEmail);
+        saveSubAdmins(nextSubs);
+        onData(null);
+      }
+    },
+    (err) => {
+      console.warn("Firestore own subAdmin doc listener error:", err);
       onError?.(err as Error);
     }
   );
@@ -1245,11 +1302,15 @@ export function subscribeUserAccountQuotaState(
     return () => {};
   }
 
+  let disposed = false;
   let latestUserData: DocumentData | null = null;
   let latestSystemCfg = getSystemAiConfig();
-  let latestSubAdmin: SubAdminRecord | null = null;
+  let latestSubAdmin: SubAdminRecord | null =
+    getSubAdmins().find((s) => s.email.toLowerCase().trim() === cleanEmail && s.status === "active") ||
+    null;
 
   const emitState = () => {
+    if (disposed) return;
     const mappedUser = latestUserData
       ? mapFirestoreDocToPlatformUser(uid, latestUserData, latestSystemCfg)
       : null;
@@ -1307,23 +1368,18 @@ export function subscribeUserAccountQuotaState(
   );
 
   let unsubSubAdmin: () => void = () => {};
-  if (cleanEmail && !isSuperAdminEmail(cleanEmail)) {
+  let subRetryTimer: ReturnType<typeof setTimeout> | null = null;
+  let subAdminFailed = false;
+
+  const attachSubAdminListener = () => {
+    if (disposed || !db || !cleanEmail || isSuperAdminEmail(cleanEmail)) return;
+    unsubSubAdmin();
+    subAdminFailed = false;
     unsubSubAdmin = onSnapshot(
       doc(db, "subAdmins", cleanEmail),
       (snap) => {
         if (snap.exists()) {
-          const data = snap.data();
-          latestSubAdmin = {
-            id: String(data.id || snap.id),
-            email: cleanEmail,
-            name: String(data.name || ""),
-            appointedBy: String(data.appointedBy || ""),
-            appointedAt: String(data.appointedAt || ""),
-            permissions: Array.isArray(data.permissions)
-              ? (data.permissions as SubAdminPermission[])
-              : [],
-            status: data.status === "suspended" ? "suspended" : "active",
-          };
+          latestSubAdmin = mapSubAdminDoc(snap.id, snap.data());
           const nextSubs = [
             latestSubAdmin,
             ...getSubAdmins().filter((s) => s.email.toLowerCase().trim() !== cleanEmail),
@@ -1339,19 +1395,57 @@ export function subscribeUserAccountQuotaState(
         emitState();
       },
       () => {
-        // Non-sub-admins receive permission-denied on non-existent docs or simply have no subAdmin record
+        subAdminFailed = true;
+        if (!disposed && !subRetryTimer) {
+          subRetryTimer = setTimeout(() => {
+            subRetryTimer = null;
+            attachSubAdminListener();
+          }, 15000);
+        }
       }
     );
+  };
+
+  attachSubAdminListener();
+
+  const handleWindowFocus = () => {
+    if (subAdminFailed && !disposed) {
+      attachSubAdminListener();
+    }
+  };
+  const handleLocalAdminSync = () => {
+    if (disposed || !cleanEmail || isSuperAdminEmail(cleanEmail)) return;
+    const localFound =
+      getSubAdmins().find(
+        (s) => s.email.toLowerCase().trim() === cleanEmail && s.status === "active"
+      ) || null;
+    if (localFound && (!latestSubAdmin || latestSubAdmin.status !== localFound.status)) {
+      latestSubAdmin = localFound;
+      emitState();
+    }
+  };
+
+  if (typeof window !== "undefined") {
+    window.addEventListener("focus", handleWindowFocus);
+    window.addEventListener("vinxa_admin_sync", handleLocalAdminSync);
   }
 
   return () => {
+    disposed = true;
+    if (subRetryTimer) clearTimeout(subRetryTimer);
+    if (typeof window !== "undefined") {
+      window.removeEventListener("focus", handleWindowFocus);
+      window.removeEventListener("vinxa_admin_sync", handleLocalAdminSync);
+    }
     unsubUser();
     unsubSystem();
     unsubSubAdmin();
   };
 }
 
-export async function refreshAdminSnapshotOnceFirestore(): Promise<{
+export async function refreshAdminSnapshotOnceFirestore(
+  callerEmail?: string
+): Promise<{
   users: PlatformUserRecord[];
   systemConfig: SystemAiConfig;
   auditLogs: AuditLogEntry[];
@@ -1366,57 +1460,67 @@ export async function refreshAdminSnapshotOnceFirestore(): Promise<{
     };
   }
 
-  const [sysSnap, usersSnap, logsSnap, subSnap] = await Promise.all([
-    getDoc(doc(db, "adminPortal", "systemConfig")),
-    getDocs(collection(db, "users")),
-    getDocs(query(collection(db, "adminAuditLogs"), orderBy("createdAtMs", "desc"), limit(200))),
-    getDocs(collection(db, "subAdmins")).catch(() => null),
+  const cleanCaller = (callerEmail || "").toLowerCase().trim();
+  const callerIsSuper = isSuperAdminEmail(cleanCaller);
+
+  const [sysSnap, usersSnap, logsSnap, subSnap, ownSubSnap] = await Promise.all([
+    getDoc(doc(db, "adminPortal", "systemConfig")).catch(() => null),
+    getDocs(collection(db, "users")).catch(() => null),
+    getDocs(query(collection(db, "adminAuditLogs"), orderBy("createdAtMs", "desc"), limit(200))).catch(
+      () => null
+    ),
+    callerIsSuper ? getDocs(collection(db, "subAdmins")).catch(() => null) : Promise.resolve(null),
+    !callerIsSuper && cleanCaller
+      ? getDoc(doc(db, "subAdmins", cleanCaller)).catch(() => null)
+      : Promise.resolve(null),
   ]);
 
-  const systemConfig = sysSnap.exists()
-    ? mapSystemConfigDoc(sysSnap.data())
-    : DEFAULT_SYSTEM_AI_CONFIG;
+  const systemConfig =
+    sysSnap && sysSnap.exists() ? mapSystemConfigDoc(sysSnap.data()) : getSystemAiConfig();
   saveSystemAiConfig(systemConfig);
 
-  const users = usersSnap.docs
-    .map((d) => mapFirestoreDocToPlatformUser(d.id, d.data(), systemConfig))
-    .sort((a, b) => (b.lastLoginAtMs || 0) - (a.lastLoginAtMs || 0));
-  savePlatformUsers(users);
+  const users = usersSnap
+    ? usersSnap.docs
+        .map((d) => mapFirestoreDocToPlatformUser(d.id, d.data(), systemConfig))
+        .sort((a, b) => (b.lastLoginAtMs || 0) - (a.lastLoginAtMs || 0))
+    : getPlatformUsers();
+  if (usersSnap) savePlatformUsers(users);
 
-  const auditLogs: AuditLogEntry[] = logsSnap.docs.map((d) => {
-    const data = d.data();
-    return {
-      id: String(data.id || d.id),
-      adminEmail: String(data.adminEmail || ""),
-      action: String(data.action || ""),
-      targetUser: typeof data.targetUser === "string" ? data.targetUser : undefined,
-      details: String(data.details || ""),
-      timestamp: String(data.timestamp || ""),
-      createdAtMs:
-        typeof data.createdAtMs === "number"
-          ? data.createdAtMs
-          : getFirestoreTimestampMs(data.createdAt),
-    };
-  });
-  saveAuditLogs(auditLogs);
-
-  const subAdmins: SubAdminRecord[] = subSnap
-    ? subSnap.docs.map((d) => {
+  const auditLogs: AuditLogEntry[] = logsSnap
+    ? logsSnap.docs.map((d) => {
         const data = d.data();
         return {
           id: String(data.id || d.id),
-          email: String(data.email || d.id).toLowerCase(),
-          name: String(data.name || ""),
-          appointedBy: String(data.appointedBy || ""),
-          appointedAt: String(data.appointedAt || ""),
-          permissions: Array.isArray(data.permissions)
-            ? (data.permissions as SubAdminPermission[])
-            : [],
-          status: data.status === "suspended" ? "suspended" : "active",
+          adminEmail: String(data.adminEmail || ""),
+          action: String(data.action || ""),
+          targetUser: typeof data.targetUser === "string" ? data.targetUser : undefined,
+          details: String(data.details || ""),
+          timestamp: String(data.timestamp || ""),
+          createdAtMs:
+            typeof data.createdAtMs === "number"
+              ? data.createdAtMs
+              : getFirestoreTimestampMs(data.createdAt),
         };
       })
-    : getSubAdmins();
-  if (subSnap) saveSubAdmins(subAdmins);
+    : getAuditLogs();
+  if (logsSnap) saveAuditLogs(auditLogs);
+
+  let subAdmins: SubAdminRecord[] = getSubAdmins();
+  if (subSnap) {
+    subAdmins = subSnap.docs.map((d) => mapSubAdminDoc(d.id, d.data()));
+    saveSubAdmins(subAdmins);
+  } else if (ownSubSnap) {
+    if (ownSubSnap.exists()) {
+      const mappedOwn = mapSubAdminDoc(ownSubSnap.id, ownSubSnap.data());
+      subAdmins = [
+        mappedOwn,
+        ...subAdmins.filter((s) => s.email.toLowerCase().trim() !== cleanCaller),
+      ];
+    } else if (cleanCaller) {
+      subAdmins = subAdmins.filter((s) => s.email.toLowerCase().trim() !== cleanCaller);
+    }
+    saveSubAdmins(subAdmins);
+  }
 
   return { users, systemConfig, auditLogs, subAdmins };
 }
