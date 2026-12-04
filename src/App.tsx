@@ -140,6 +140,7 @@ import {
   syncMeetingsToServer,
 } from "./services/meetingsApi";
 import {
+  attachRecordingMetadataInFirestore,
   deleteMeetingFromFirestore,
   fetchMeetingByIdFromFirestore,
   fetchMeetingsPageFromFirestore,
@@ -1196,8 +1197,9 @@ function VinxaApp() {
       });
       syncMeetingsToServer([roomRecord]);
       if (db) {
-        updateMeetingReportInFirestore(currentUser.uid, roomRecord).catch(() => {});
-        updateMeetingTitleInFirestore(currentUser.uid, roomRecord).catch(() => {});
+        void updateMeetingReportInFirestore(currentUser.uid, roomRecord)
+          .then(() => updateMeetingTitleInFirestore(currentUser.uid, roomRecord))
+          .catch(() => {});
       }
     }, 1200);
 
@@ -3462,7 +3464,8 @@ function VinxaApp() {
       await updateMeetingActionItemsInFirestore(
         currentUser.uid,
         meeting.id,
-        updatedItems
+        updatedItems,
+        updatedMeeting
       ).catch(() => {});
     }
   };
@@ -3512,7 +3515,8 @@ function VinxaApp() {
         updateMeetingActionItemsInFirestore(
           currentUser.uid,
           meeting.id,
-          updatedItems
+          updatedItems,
+          updatedMeeting
         ).catch(() => {});
       }
     }
@@ -3558,8 +3562,8 @@ function VinxaApp() {
         assignedBy: assignerName,
         completed: false,
         reminderSent: hasTask,
-        reminderSentToAssignee: hasTask,
-        reminderSentToAssigner: hasTask,
+        reminderSentToAssignee: true,
+        reminderSentToAssigner: true,
         ...(hasTask ? { reminderSentAt: assignedTime } : {}),
         uncertain: Boolean(item.uncertain),
       };
@@ -3773,32 +3777,34 @@ function VinxaApp() {
     navigateToView("review", { meetingId, replace: true });
     syncMeetingsToServer([draftRecord]);
 
-    // Persist draft + audio upload concurrently in background so they never block summary generation
+    // Upload recorded audio concurrently in background without racing a premature Firestore draft write
     let uploadedAudioMeta: Partial<MeetingRecord> | null = null;
-    const backgroundSavePromise =
-      currentUser && db
-        ? saveMeetingToFirestore(currentUser.uid, draftRecord)
-            .catch(() => {})
-            .then(async () => {
-              if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
-                const meta = await uploadMeetingRecordingToStorage(
-                  currentUser.uid,
-                  meetingId,
-                  recordedAudio.blob,
-                  recordedAudio.mimeType
-                ).catch(() => null);
-                if (meta) {
-                  uploadedAudioMeta = meta;
-                  setSelectedMeeting((prev) =>
-                    prev && prev.id === meetingId ? { ...prev, ...meta } : prev
-                  );
-                  setMeetings((prev) =>
-                    prev.map((m) => (m.id === meetingId ? { ...m, ...meta } : m))
-                  );
-                }
+    const audioUploadPromise =
+      currentUser &&
+      recordedAudio &&
+      recordedAudio.blob &&
+      recordedAudio.blob.size > 0
+        ? uploadMeetingRecordingToStorage(
+            currentUser.uid,
+            meetingId,
+            recordedAudio.blob,
+            recordedAudio.mimeType,
+            { skipFirestoreUpdate: true }
+          )
+            .then((meta) => {
+              if (meta) {
+                uploadedAudioMeta = meta;
+                setSelectedMeeting((prev) =>
+                  prev && prev.id === meetingId ? { ...prev, ...meta } : prev
+                );
+                setMeetings((prev) =>
+                  prev.map((m) => (m.id === meetingId ? { ...m, ...meta } : m))
+                );
               }
+              return meta;
             })
-        : Promise.resolve();
+            .catch(() => null)
+        : Promise.resolve(null);
 
     let finalTranscript = [...transcriptRef.current];
     let finalSpeakers = [...speakersRef.current];
@@ -3952,12 +3958,21 @@ function VinxaApp() {
       }
 
       if (currentUser && db) {
-        void backgroundSavePromise.then(async () => {
-          const latestRecord = uploadedAudioMeta
-            ? { ...finalizedRecord, ...uploadedAudioMeta }
-            : finalizedRecord;
+        const currentAudioMeta = uploadedAudioMeta as Partial<MeetingRecord> | null;
+        const latestRecord: MeetingRecord = currentAudioMeta
+          ? { ...finalizedRecord, ...currentAudioMeta }
+          : finalizedRecord;
+        void (async () => {
           try {
-            await updateMeetingReportInFirestore(currentUser.uid, latestRecord);
+            await saveMeetingToFirestore(currentUser.uid, latestRecord);
+            const lateMeta = currentAudioMeta ? null : await audioUploadPromise;
+            if (lateMeta) {
+              await attachRecordingMetadataInFirestore(
+                currentUser.uid,
+                meetingId,
+                lateMeta
+              );
+            }
             if (activeRoomId && activeRoomId !== meetingId) {
               await deleteMeetingFromFirestore(currentUser.uid, { id: activeRoomId }).catch(
                 () => {}
@@ -3972,7 +3987,7 @@ function VinxaApp() {
               "Meeting saved locally. Cloud sync requires Firestore write permissions."
             );
           }
-        });
+        })();
       }
     } finally {
       finalizeResolverRef.current = null;
@@ -4025,7 +4040,8 @@ function VinxaApp() {
         await updateMeetingActionItemsInFirestore(
           currentUser.uid,
           meetingId,
-          updatedItems
+          updatedItems,
+          updatedMeeting
         );
       } catch {
         // Handled gracefully

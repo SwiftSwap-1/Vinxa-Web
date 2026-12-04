@@ -300,13 +300,13 @@ export async function saveMeetingToFirestore(
     recordingSource,
     captureSource: recordingSource,
     status: normalizeMeetingStatus(meeting.status),
-    participants: (meeting.participants || []).slice(0, 50),
+    participants: (meeting.participants || []).map((p) => String(p || "").trim()).filter(Boolean).slice(0, 50),
     summary: (meeting.summary || "").slice(0, 25000),
-    keyTopics: (meeting.keyTopics || []).slice(0, 40),
-    keyPoints: (meeting.keyPoints || []).slice(0, 60),
-    decisions: (meeting.decisions || []).slice(0, 60),
-    unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
-    uncertainties: (meeting.uncertainties || []).slice(0, 40),
+    keyTopics: (meeting.keyTopics || []).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 40),
+    keyPoints: (meeting.keyPoints || []).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 60),
+    decisions: (meeting.decisions || []).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 60),
+    unresolvedQuestions: (meeting.unresolvedQuestions || []).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 40),
+    uncertainties: (meeting.uncertainties || []).map((k) => String(k || "").trim()).filter(Boolean).slice(0, 40),
     actionItems: normalizeActionItems(meeting.actionItems),
     transcript: inlineTranscript,
     transcriptInSubcollection: storeInSubcollection,
@@ -350,6 +350,7 @@ export async function updateMeetingReportInFirestore(
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   const fullTranscript = meeting.transcript || [];
   const storeInSubcollection = fullTranscript.length > INLINE_TRANSCRIPT_LIMIT;
   const inlineTranscript = storeInSubcollection
@@ -357,7 +358,13 @@ export async function updateMeetingReportInFirestore(
     : fullTranscript;
 
   try {
-    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
+    const existingSnap = await getDoc(meetingRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      await saveMeetingToFirestore(uid, meeting);
+      return;
+    }
+
+    await updateDoc(meetingRef, {
       status: normalizeMeetingStatus(meeting.status),
       processingError: (meeting.processingError || "").slice(0, 1000),
       summary: (meeting.summary || "").slice(0, 25000),
@@ -390,13 +397,23 @@ export async function updateMeetingTitleInFirestore(
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   try {
-    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
+    const existingSnap = await getDoc(meetingRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      await saveMeetingToFirestore(uid, meeting);
+      return;
+    }
+    await updateDoc(meetingRef, {
       title: (meeting.title || "Untitled Meeting").slice(0, 200),
       searchKeywords: buildSearchKeywords(meeting),
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === "not-found") {
+      await saveMeetingToFirestore(uid, meeting);
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -491,16 +508,36 @@ export async function fetchMeetingsPageFromFirestore(
 export async function updateMeetingActionItemsInFirestore(
   uid: string,
   meetingId: string,
-  actionItems: ActionItem[]
+  actionItems: ActionItem[],
+  fallbackMeeting?: MeetingRecord
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meetingId}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meetingId);
   try {
-    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+    const existingSnap = await getDoc(meetingRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      if (fallbackMeeting) {
+        await saveMeetingToFirestore(uid, {
+          ...fallbackMeeting,
+          actionItems,
+        });
+      }
+      return;
+    }
+
+    await updateDoc(meetingRef, {
       actionItems: normalizeActionItems(actionItems),
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === "not-found" && fallbackMeeting) {
+      await saveMeetingToFirestore(uid, {
+        ...fallbackMeeting,
+        actionItems,
+      });
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -513,7 +550,18 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   try {
+    const existingSnap = await getDoc(meetingRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      await saveMeetingToFirestore(uid, {
+        ...meeting,
+        transcript,
+        participants,
+      });
+      return;
+    }
+
     const updatePayload: Record<string, unknown> = {
       transcript: transcript.slice(0, INLINE_TRANSCRIPT_LIMIT),
       participants: participants.slice(0, 50),
@@ -530,7 +578,7 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
       updatePayload.speakerMappings = meeting.speakerMappings;
     }
 
-    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), updatePayload);
+    await updateDoc(meetingRef, updatePayload);
 
     if (meeting.transcriptInSubcollection) {
       const segSnap = await getDocs(
@@ -591,8 +639,22 @@ export async function updateMeetingShareInFirestore(
 ): Promise<void> {
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meetingId}`;
+  const meetingRef = doc(db, "users", uid, "meetings", meetingId);
   try {
-    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+    const existingSnap = await getDoc(meetingRef).catch(() => null);
+    if (!existingSnap || !existingSnap.exists()) {
+      if (fallbackMeeting) {
+        await saveMeetingToFirestore(uid, {
+          ...fallbackMeeting,
+          shareEnabled,
+          shareToken,
+          sharedAt,
+        });
+      }
+      return;
+    }
+
+    await updateDoc(meetingRef, {
       shareEnabled,
       shareToken,
       sharedAt,
@@ -697,11 +759,37 @@ export async function fetchSharedMeetingFromFirestore(
   }
 }
 
+export async function attachRecordingMetadataInFirestore(
+  uid: string,
+  meetingId: string,
+  meta: {
+    recordingPath: string;
+    recordingMimeType: string;
+    recordingSizeBytes: number;
+  }
+): Promise<void> {
+  try {
+    const db = requireFirestoreInstance();
+    const meetingRef = doc(db, "users", uid, "meetings", meetingId);
+    const snap = await getDoc(meetingRef).catch(() => null);
+    if (!snap || !snap.exists()) return;
+    await updateDoc(meetingRef, {
+      recordingPath: meta.recordingPath,
+      recordingMimeType: meta.recordingMimeType,
+      recordingSizeBytes: meta.recordingSizeBytes,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Gracefully handle recording metadata update failure
+  }
+}
+
 export async function uploadMeetingRecordingToStorage(
   uid: string,
   meetingId: string,
   blob: Blob,
-  mimeType: string
+  mimeType: string,
+  options?: { skipFirestoreUpdate?: boolean }
 ): Promise<{
   recordingPath: string;
   recordingMimeType: string;
@@ -727,20 +815,18 @@ export async function uploadMeetingRecordingToStorage(
       },
     });
 
-    const db = requireFirestoreInstance();
-    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
-      recordingPath,
-      recordingMimeType: cleanMime,
-      recordingSizeBytes: blob.size,
-      updatedAt: serverTimestamp(),
-    }).catch(() => {});
-
-    return {
+    const meta = {
       recordingPath,
       recordingMimeType: cleanMime,
       recordingSizeBytes: blob.size,
     };
-  } catch (err) {
+
+    if (!options?.skipFirestoreUpdate) {
+      await attachRecordingMetadataInFirestore(uid, meetingId, meta);
+    }
+
+    return meta;
+  } catch {
     // Gracefully handle Firebase Storage CORS / network preflight blocks on custom domains
     return null;
   }
