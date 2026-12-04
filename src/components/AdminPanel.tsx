@@ -49,6 +49,7 @@ import {
   setUserBanStatus,
   deletePlatformUser,
   updateUserAiTokenLimit,
+  updateAllUsersAiTokenLimit,
   resetUserAiTokensUsed,
   checkUserIsAdmin,
   TOKENS_PER_MESSAGE,
@@ -92,6 +93,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [userSearchQuery, setUserSearchQuery] = useState("");
   const [activitySearchQuery, setActivitySearchQuery] = useState("");
   const [activityFilter, setActivityFilter] = useState<string>("ALL");
+
+  const [bulkAiLimitInput, setBulkAiLimitInput] = useState<number>(200);
+
+  // Live auto-refresh interval for user profiles and database responses (every 3 seconds)
+  useEffect(() => {
+    const pollInterval = setInterval(() => {
+      reloadData();
+    }, 3000);
+    return () => clearInterval(pollInterval);
+  }, []);
 
   // Mail center state
   const [mailUserSearch, setMailUserSearch] = useState("");
@@ -307,6 +318,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   };
 
   // Sub-admin appoint
+  const handleBulkAiLimitUpdate = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'manage_ai_limits' permission.",
+      });
+      return;
+    }
+    updateAllUsersAiTokenLimit(bulkAiLimitInput, currentUserEmail);
+    reloadData();
+    setActionFeedback({
+      type: "success",
+      msg: `Successfully updated AI token limit to ${bulkAiLimitInput} for all system users.`,
+    });
+    setTimeout(() => setActionFeedback(null), 4000);
+  };
+
   const handleAppointSubAdmin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin) {
@@ -1108,7 +1137,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                 <div>
                   <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 flex items-center gap-2">
                     <Sliders className="w-4 h-4 text-indigo-500" />
-                    <span>AI Token Limitation Rules</span>
+                    <span>AI Token Limitation Rules & System Quota</span>
                   </h3>
                   <p className="text-xs text-zinc-500 dark:text-zinc-400 mt-1">
                     Every assistant interaction or meeting question consumes exactly{" "}
@@ -1121,20 +1150,37 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
-                <div className="p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-800/40 space-y-3">
-                  <label className="block text-xs font-medium text-zinc-700 dark:text-zinc-300">
-                    Standard User Default Daily Limit
-                  </label>
-                  <div className="flex items-center gap-2">
-                    <input
-                      type="number"
-                      defaultValue="200"
-                      className="w-full px-3 py-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-xl text-xs text-zinc-900 dark:text-zinc-100 font-mono"
-                    />
-                    <span className="text-zinc-500 text-xs whitespace-nowrap">tokens / day (20 msgs)</span>
-                  </div>
+                <div className="p-5 rounded-2xl border border-zinc-200 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-800/40 space-y-4">
+                  <h4 className="text-xs font-semibold uppercase tracking-wider text-zinc-700 dark:text-zinc-300">
+                    Bulk Update All System Users Limit
+                  </h4>
+                  <form onSubmit={handleBulkAiLimitUpdate} className="space-y-3">
+                    <div className="space-y-1">
+                      <label className="block text-xs font-medium text-zinc-600 dark:text-zinc-400">
+                        New Daily Token Limit for All Users
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="number"
+                          min="10"
+                          max="1000000"
+                          value={bulkAiLimitInput}
+                          onChange={(e) => setBulkAiLimitInput(Number(e.target.value))}
+                          className="w-full px-3 py-2 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-xl text-xs text-zinc-900 dark:text-zinc-100 font-mono"
+                        />
+                        <span className="text-zinc-500 text-xs whitespace-nowrap">tokens / day</span>
+                      </div>
+                    </div>
+                    <button
+                      type="submit"
+                      disabled={!isSuperAdmin && !permissions.includes("manage_ai_limits")}
+                      className="w-full py-2 bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-white rounded-xl text-xs font-medium transition-colors"
+                    >
+                      Apply Limit to All System Users
+                    </button>
+                  </form>
                   <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                    When exhausted, assistant queries are cleanly paused until next cycle.
+                    Instantly updates AI limits across all active profiles in the database.
                   </p>
                 </div>
 

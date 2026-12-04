@@ -348,12 +348,20 @@ export function consumeUserTokens(
   }
 
   if (user.aiTokensUsedToday + tokens > user.aiTokenLimitDaily) {
+    const now = new Date();
+    const tomorrow = new Date(now);
+    tomorrow.setDate(tomorrow.getDate() + 1);
+    tomorrow.setHours(0, 0, 0, 0);
+    const diffMs = tomorrow.getTime() - now.getTime();
+    const hoursLeft = Math.floor(diffMs / (1000 * 60 * 60));
+    const minsLeft = Math.floor((diffMs % (1000 * 60 * 60)) / (1000 * 60));
+
     return {
       allowed: false,
       remaining: Math.max(0, user.aiTokenLimitDaily - user.aiTokensUsedToday),
       used: user.aiTokensUsedToday,
       limit: user.aiTokenLimitDaily,
-      error: `Daily AI Token limit reached (${user.aiTokensUsedToday}/${user.aiTokenLimitDaily} tokens used). Each message costs ${tokens} tokens. Please contact an admin or wait until tomorrow.`,
+      error: `Daily limit reached (${user.aiTokensUsedToday}/${user.aiTokenLimitDaily} tokens). Resets at 00:00 UTC (~${hoursLeft}h ${minsLeft}m remaining).`,
     };
   }
 
@@ -456,6 +464,27 @@ export function resetUserAiTokensUsed(
     action: "AI_TOKENS_RESET",
     targetUser: user.email,
     details: `Reset daily AI tokens used to 0 for ${user.email}.`,
+  });
+
+  return updated;
+}
+
+export function updateAllUsersAiTokenLimit(
+  newLimit: number,
+  adminEmail: string
+): PlatformUserRecord[] {
+  const users = getPlatformUsers();
+  const updated = users.map((u) => ({
+    ...u,
+    aiTokenLimitDaily: newLimit,
+  }));
+  savePlatformUsers(updated);
+
+  addAuditLog({
+    adminEmail,
+    action: "AI_LIMIT_BULK_MODIFIED",
+    targetUser: "ALL_USERS",
+    details: `Updated daily AI token limit for all system users to ${newLimit} tokens.`,
   });
 
   return updated;
