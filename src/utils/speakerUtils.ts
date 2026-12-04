@@ -99,6 +99,11 @@ export function applySpeakerRenameToMeeting(
       item.assignee === cleanOld
         ? cleanNew
         : replaceSpeakerLabelInText(item.assignee, cleanOld, cleanNew),
+    assignedBy: item.assignedBy
+      ? item.assignedBy === cleanOld
+        ? cleanNew
+        : replaceSpeakerLabelInText(item.assignedBy, cleanOld, cleanNew)
+      : item.assignedBy,
   }));
 
   const updatedMappings: Record<string, string> = {
@@ -174,6 +179,11 @@ export function applySpeakerRenameToLiveIntelligence(
         act.assignee === cleanOld
           ? cleanNew
           : replaceSpeakerLabelInText(act.assignee, cleanOld, cleanNew),
+      assignedBy: act.assignedBy
+        ? act.assignedBy === cleanOld
+          ? cleanNew
+          : replaceSpeakerLabelInText(act.assignedBy, cleanOld, cleanNew)
+        : act.assignedBy,
     })),
   };
 }

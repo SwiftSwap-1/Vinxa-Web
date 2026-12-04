@@ -14,8 +14,13 @@ export interface SavedMeetingActionItem {
   id: string;
   task: string;
   assignee: string;
+  role?: string;
+  assignedBy?: string;
+  assignedAt?: string;
   deadline: string;
+  deadlineAt?: string;
   completed: boolean;
+  completedAt?: string;
   uncertain?: boolean;
 }
 
@@ -440,7 +445,7 @@ function formatMeetingContextBlocks(
           ? m.actionItems
               .map(
                 (a) =>
-                  `  - [${a.completed ? "Completed" : "Open"}${a.uncertain ? ", Uncertain details" : ""}] ${a.task} (Assignee: ${a.assignee}, Due: ${a.deadline})`
+                  `  - [${a.completed ? "Completed" : "Open"}${a.uncertain ? ", Uncertain details" : ""}] ${a.task} (Role: ${a.role || "Not specified"}, Assignee: ${a.assignee}, Assigned by: ${a.assignedBy || "Meeting Host"}${a.assignedAt ? `, Assigned at: ${a.assignedAt}` : ""}, Due: ${a.deadline}${a.deadlineAt ? ` [${a.deadlineAt}]` : ""})`
               )
               .join("\n")
           : "  None recorded";

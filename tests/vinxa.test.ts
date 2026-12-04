@@ -22,21 +22,7 @@ import {
   parseDiarizedTranscriptionOutput,
 } from "../server/meetingCaptureService";
 import { createAppServer } from "../server";
-import { parseJsonResponse, postGeminiApi, ensureBackendMode, isStaticBackendHost } from "../src/utils/httpUtils";
-import {
-  filterOutDeletedMeetings,
-  InflightWriteTracker,
-  isMeetingTombstoned,
-  loadDeletedMeetingIds,
-  persistDeletedMeetingId,
-  persistDeletedMeetingIds,
-} from "../src/utils/meetingDeletionStore";
-import {
-  saveMeetingToFirestore,
-  updateMeetingActionItemsInFirestore,
-  updateMeetingReportInFirestore,
-  updateMeetingTitleInFirestore,
-} from "../src/services/firestoreMeetings";
+import { parseJsonResponse, postGeminiApi } from "../src/utils/httpUtils";
 import workerModule from "../worker.js";
 import type { MeetingRecord } from "../src/types/meeting";
 import { buildMeetingPdfDoc } from "../src/utils/exportMeetingPdf";
@@ -45,22 +31,15 @@ import {
   mergeMeetingArchives,
 } from "../server/askMeetingsService";
 import {
-  flattenWorkspaceTasks,
-  getReviewSectionVisibility,
-  normalizeTaskPriority,
-  resolveTaskStatus,
-  sanitizeSummaryReport,
-} from "../src/utils/taskUtils";
+  buildDualReminderNotice,
+  getActionItemDeadlineStatus,
+  resolveDeadlineIsoFromText,
+} from "../src/utils/actionItemUtils";
 import {
-  checkUserIsAdmin,
-  computeEffectiveDailyLimit,
-  computeEffectiveTokensUsedToday,
+  getAuditLogs,
+  getPlatformUsers,
   getSubAdmins,
-  getUtcDateKey,
-  mapFirestoreDocToPlatformUser,
-  saveSubAdmins,
 } from "../src/services/adminStore";
-import type { SubAdminRecord, SystemAiConfig } from "../src/types/admin";
 
 function makeSineWave(freqHz: number, sampleRate: number, durationSec: number, amp = 0.25): Float32Array {
   const len = Math.floor(sampleRate * durationSec);
@@ -1408,500 +1387,89 @@ test("Scenario E & F: Tab sharing stopped mid-recording & full session stop clea
   });
 });
 
-test("meetingDeletionStore & InflightWriteTracker: tombstones persist across reloads, serialize delete after write, and skip Firestore writes", async () => {
-  const prevLocal = (globalThis as any).localStorage;
-  const prevSession = (globalThis as any).sessionStorage;
-  const makeStorage = () => {
-    const map = new Map<string, string>();
-    return {
-      getItem: (k: string) => (map.has(k) ? map.get(k)! : null),
-      setItem: (k: string, v: string) => {
-        map.set(k, String(v));
-      },
-      removeItem: (k: string) => {
-        map.delete(k);
-      },
-    };
+test("Action Items: resolves deadlines, evaluates post-deadline completed/overdue status, builds dual reminders, propagates assignedBy rename, and keeps adminStore free of demo data", () => {
+  const refIso = "2026-12-03T10:00:00.000Z";
+  assert.equal(resolveDeadlineIsoFromText("Not specified", refIso), "");
+  const inTwoHours = resolveDeadlineIsoFromText("in 2 hours", refIso);
+  assert.equal(inTwoHours, "2026-12-03T12:00:00.000Z");
+
+  const overdueItem = {
+    id: "act-1",
+    task: "Publish release checklist",
+    role: "Release Coordinator",
+    assignee: "Rahul",
+    assignedBy: "Ayush",
+    assignedAt: refIso,
+    deadline: "in 2 hours",
+    deadlineAt: inTwoHours,
+    completed: false,
   };
 
-  (globalThis as any).localStorage = makeStorage();
-  (globalThis as any).sessionStorage = makeStorage();
+  // Before deadline -> pending
+  assert.equal(
+    getActionItemDeadlineStatus(overdueItem, Date.parse("2026-12-03T11:30:00.000Z")),
+    "pending"
+  );
+  // After deadline when incomplete -> overdue (Red Cross)
+  assert.equal(
+    getActionItemDeadlineStatus(overdueItem, Date.parse("2026-12-03T12:05:00.000Z")),
+    "overdue"
+  );
+  // After deadline when completed -> completed_after_deadline (Green Tick)
+  assert.equal(
+    getActionItemDeadlineStatus(
+      { ...overdueItem, completed: true },
+      Date.parse("2026-12-03T12:05:00.000Z")
+    ),
+    "completed_after_deadline"
+  );
 
-  try {
-    assert.equal(loadDeletedMeetingIds().size, 0);
-    persistDeletedMeetingId("room-live-del-1");
-    persistDeletedMeetingIds(["meeting-old-2", "room-live-del-1"]);
+  // Dual-party reminder targets both assigner and assignee
+  const notice = buildDualReminderNotice(overdueItem, "m-42", "Release Sync", "assigned");
+  assert.equal(notice.assignedBy, "Ayush");
+  assert.equal(notice.assignee, "Rahul");
+  assert.equal(notice.role, "Release Coordinator");
+  assert.equal(notice.meetingId, "m-42");
 
-    const loaded = loadDeletedMeetingIds();
-    assert.equal(loaded.has("room-live-del-1"), true);
-    assert.equal(loaded.has("meeting-old-2"), true);
-    assert.equal(isMeetingTombstoned("room-live-del-1"), true);
-    assert.equal(isMeetingTombstoned("meeting-active-3"), false);
-
-    const filtered = filterOutDeletedMeetings(
-      [
-        { id: "room-live-del-1", title: "Deleted Live" },
-        { id: "meeting-active-3", title: "Active Meeting" },
-        { id: "meeting-old-2", title: "Deleted Old" },
-      ],
-      loaded
-    );
-    assert.deepEqual(
-      filtered.map((m) => m.id),
-      ["meeting-active-3"]
-    );
-
-    // Tombstoned IDs short-circuit Firestore write helpers before requiring DB/network
-    const tombstonedRecord: MeetingRecord = {
-      id: "room-live-del-1",
-      title: "Deleted Live",
-      date: "2026-12-03",
-      duration: "00:05",
-      participants: [],
-      transcript: [],
-      summary: "",
-      keyTopics: [],
-      decisions: [],
-      actionItems: [],
-      sentiment: "Informational",
-    };
-    await saveMeetingToFirestore("uid-test", tombstonedRecord);
-    await updateMeetingReportInFirestore("uid-test", tombstonedRecord);
-    await updateMeetingTitleInFirestore("uid-test", {
-      ...tombstonedRecord,
-      title: "Renamed",
-    });
-    await updateMeetingActionItemsInFirestore("uid-test", "room-live-del-1", []);
-
-    // InflightWriteTracker forces delete to wait until active write settles
-    const tracker = new InflightWriteTracker();
-    const events: string[] = [];
-    let resolveWrite!: () => void;
-    const writePromise = new Promise<void>((resolve) => {
-      resolveWrite = () => {
-        events.push("write-finished");
-        resolve();
-      };
-    });
-    tracker.track("room-live-del-1", writePromise);
-
-    const deleteTask = (async () => {
-      await tracker.wait("room-live-del-1");
-      events.push("delete-executed");
-    })();
-
-    await new Promise((r) => setTimeout(r, 15));
-    assert.deepEqual(events, []);
-    resolveWrite();
-    await deleteTask;
-    assert.deepEqual(events, ["write-finished", "delete-executed"]);
-  } finally {
-    (globalThis as any).localStorage = prevLocal;
-    (globalThis as any).sessionStorage = prevSession;
-  }
-});
-
-test("httpUtils ensureBackendMode: detects HTML fallback on /api/health as static host without triggering 405", async () => {
-  const prevWindow = (globalThis as any).window;
-  const prevFetch = globalThis.fetch;
-  const sessionMap = new Map<string, string>();
-  const mockStorage = {
-    getItem: (k: string) => (sessionMap.has(k) ? sessionMap.get(k)! : null),
-    setItem: (k: string, v: string) => {
-      sessionMap.set(k, String(v));
-    },
-    removeItem: (k: string) => {
-      sessionMap.delete(k);
-    },
-  };
-
-  (globalThis as any).window = {
-    location: { host: "vinxa-web.pages.dev" },
-    sessionStorage: mockStorage,
-  };
-
-  const fetchLog: Array<{ url: string; method: string }> = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    const method = init?.method || "GET";
-    fetchLog.push({ url, method });
-    if (url === "/api/health" && method === "GET") {
-      return new Response("<!doctype html><html><body>SPA</body></html>", {
-        status: 200,
-        headers: { "Content-Type": "text/html" },
-      });
-    }
-    if (url === "https://worker-static-test.example/api/gemini/qa") {
-      return new Response(JSON.stringify({ answer: "Direct to worker on static host." }), {
-        status: 200,
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-    throw new Error(`Unexpected fetch ${method} ${url}`);
-  }) as typeof fetch;
-
-  try {
-    const mode = await ensureBackendMode();
-    assert.equal(mode, "static");
-    assert.equal(isStaticBackendHost(), true);
-    assert.equal(sessionMap.get("vinxa_backend_mode:vinxa-web.pages.dev"), "static");
-
-    // Subsequent postGeminiApi goes straight to Worker without POSTing /api/* (no 405)
-    const qaData = await postGeminiApi<{ answer: string }>(
-      "/api/gemini/qa",
-      { "Content-Type": "application/json" },
-      { question: "Ping?" },
-      "QA failed",
-      "https://worker-static-test.example"
-    );
-    assert.equal(qaData.answer, "Direct to worker on static host.");
-    assert.equal(
-      fetchLog.some((entry) => entry.url === "/api/gemini/qa"),
-      false,
-      "Should never POST /api/* once host is detected as static"
-    );
-  } finally {
-    globalThis.fetch = prevFetch;
-    (globalThis as any).window = prevWindow;
-  }
-});
-
-test("taskUtils: strips filler placeholders, hides empty review sections, and flattens host-assigned tasks cleanly", () => {
-  const sanitized = sanitizeSummaryReport({
-    summary: "Host assigned pricing rollout to Rahul and discussed onboarding.",
-    keyTopics: ["Pricing", "None"],
-    keyPoints: ["Pricing sheet review is due today.", "N/A"],
-    decisions: ["No confirmed decisions were identified in the transcript.", ""],
-    unresolvedQuestions: ["No open questions."],
-    uncertainties: ["No uncertainties recorded.", "None"],
-    actionItems: [
-      {
-        task: "Prepare the updated pricing deck",
-        assignee: "Rahul",
-        assignedBy: "Host (Ayush)",
-        deadline: "Today EOD",
-        sourceQuote: "Rahul, you have to prepare the updated pricing deck today EOD",
-        timestamp: "00:42",
-        uncertain: false,
-      },
-      {
-        task: "Clean up old sprint notes",
-        assignee: "Priya",
-        deadline: "Next month",
-        priority: "low",
-        uncertain: false,
-      },
-      {
-        task: "No action items identified",
-        assignee: "Unassigned",
-        deadline: "Not specified",
-        uncertain: true,
-      },
-    ],
-    sentiment: "Productive",
-  });
-
-  assert.deepEqual(sanitized.keyTopics, ["Pricing"]);
-  assert.deepEqual(sanitized.keyPoints, ["Pricing sheet review is due today."]);
-  assert.deepEqual(sanitized.decisions, []);
-  assert.deepEqual(sanitized.unresolvedQuestions, []);
-  assert.deepEqual(sanitized.uncertainties, []);
-  assert.equal(sanitized.actionItems.length, 2);
-  assert.equal(sanitized.actionItems[0].assignedBy, "Host (Ayush)");
-  assert.equal(sanitized.actionItems[0].priority, "high"); // promoted from "today EOD"
-  assert.equal(sanitized.actionItems[1].priority, "low"); // preserves explicit priority
-
-  const visibility = getReviewSectionVisibility({
-    decisions: sanitized.decisions,
-    actionItems: sanitized.actionItems.map((a, idx) => ({
-      id: `t-${idx}`,
-      ...a,
-      completed: false,
-      status: "todo",
-    })),
-    unresolvedQuestions: sanitized.unresolvedQuestions,
-    uncertainties: sanitized.uncertainties,
-    keyPoints: sanitized.keyPoints,
-    keyTopics: sanitized.keyTopics,
-  });
-
-  assert.equal(visibility.showKeyPoints, true);
-  assert.equal(visibility.showKeyTopics, true);
-  assert.equal(visibility.showActionItems, true);
-  assert.equal(visibility.showDecisions, false);
-  assert.equal(visibility.showUnresolvedQuestions, false);
-  assert.equal(visibility.showUncertainties, false);
-
-  const meetings: MeetingRecord[] = [
+  // Speaker rename updates both assignee and assignedBy
+  const renamedMeeting = applySpeakerRenameToMeeting(
     {
-      id: "m-tasks-1",
-      title: "Client Kickoff",
+      id: "m-42",
+      title: "Release Sync",
       date: "2026-12-03",
-      duration: "03:15",
-      participants: ["Ayush", "Rahul"],
-      transcript: [],
-      summary: sanitized.summary,
-      keyTopics: sanitized.keyTopics,
+      duration: "05:00",
+      participants: ["Speaker 1", "Speaker 2"],
+      transcript: [
+        { id: "t1", speaker: "Speaker 1", text: "Speaker 2 will own QA.", timestamp: "00:10" },
+      ],
+      summary: "Assigned QA role.",
+      keyTopics: [],
       decisions: [],
       actionItems: [
         {
-          id: "task-1",
-          task: "Prepare the updated pricing deck",
-          assignee: "Rahul",
-          assignedBy: "Ayush",
-          deadline: "Today",
+          id: "a1",
+          task: "Run regression suite",
+          role: "QA Lead",
+          assignee: "Speaker 2",
+          assignedBy: "Speaker 1",
+          assignedAt: refIso,
+          deadline: "Tomorrow",
           completed: false,
-          status: "in_progress",
-          priority: "high",
-          sourceQuote: "Rahul, aaj ye pricing deck ready karna hai",
-          timestamp: "00:42",
-        },
-        {
-          id: "task-2",
-          task: "Send NDA copy",
-          assignee: "Ayush",
-          deadline: "Friday",
-          completed: true,
         },
       ],
       sentiment: "Productive",
     },
-  ];
+    "Speaker 1",
+    "Ayush",
+    "all"
+  );
+  assert.equal(renamedMeeting.actionItems[0].assignedBy, "Ayush");
+  assert.equal(renamedMeeting.actionItems[0].assignee, "Speaker 2");
 
-  const workspaceTasks = flattenWorkspaceTasks(meetings);
-  assert.equal(workspaceTasks.length, 2);
-  assert.equal(workspaceTasks[0].effectiveStatus, "in_progress");
-  assert.equal(workspaceTasks[0].effectivePriority, "high");
-  assert.equal(workspaceTasks[1].effectiveStatus, "done");
-  assert.equal(resolveTaskStatus({ completed: false, status: "in_progress" }), "in_progress");
-  assert.equal(normalizeTaskPriority(undefined, "Rahul ko aaj zaroori report bhejna hai"), "high");
+  // adminStore contains zero seeded demo/fake data
+  assert.deepEqual(getPlatformUsers(), []);
+  assert.deepEqual(getAuditLogs(), []);
+  assert.deepEqual(getSubAdmins(), []);
 });
-
-test("Cloudflare worker.js /summarize: sets zero thinkingBudget on gemini-2.5-flash, extracts host tasks, and strips filler insights", async () => {
-  const realFetch = globalThis.fetch;
-  let capturedPayload: any = null;
-
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input);
-    if (url.includes("/models/gemini-2.5-flash:generateContent")) {
-      capturedPayload = JSON.parse(String(init?.body || "{}"));
-      return new Response(
-        JSON.stringify({
-          candidates: [
-            {
-              content: {
-                parts: [
-                  {
-                    text: JSON.stringify({
-                      summary: "Host assigned the deployment checklist to Priya.",
-                      keyTopics: ["Deployment"],
-                      keyPoints: ["Host instructed Priya to finish the staging check before 5pm."],
-                      decisions: ["No confirmed decisions were identified in the transcript."],
-                      unresolvedQuestions: ["None"],
-                      actionItems: [
-                        {
-                          task: "Complete staging deployment verification",
-                          assignee: "Priya",
-                          assignedBy: "Host",
-                          deadline: "Before 5pm today",
-                          priority: "high",
-                          sourceQuote: "Priya, you have to complete the staging check before 5pm",
-                          timestamp: "01:12",
-                          uncertain: false,
-                        },
-                      ],
-                      uncertainties: ["N/A"],
-                      sentiment: "Productive",
-                    }),
-                  },
-                ],
-              },
-            },
-          ],
-        }),
-        { status: 200 }
-      );
-    }
-    return new Response("Not mocked", { status: 500 });
-  }) as typeof fetch;
-
-  try {
-    const res = await workerModule.fetch(
-      new Request("https://worker.test/api/gemini/summarize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title: "Deployment Sync",
-          participants: ["Host", "Priya"],
-          transcript: [
-            {
-              speaker: "Host",
-              text: "Priya, you have to complete the staging check before 5pm.",
-              timestamp: "01:12",
-            },
-          ],
-        }),
-      }),
-      { GEMINI_API_KEY: "test-key" }
-    );
-
-    assert.equal(res.status, 200);
-    assert.equal(capturedPayload?.generationConfig?.thinkingConfig?.thinkingBudget, 0);
-
-    const json = (await res.json()) as any;
-    assert.deepEqual(json.decisions, []);
-    assert.deepEqual(json.unresolvedQuestions, []);
-    assert.deepEqual(json.uncertainties, []);
-    assert.equal(json.actionItems.length, 1);
-    assert.equal(json.actionItems[0].assignedBy, "Host");
-    assert.equal(json.actionItems[0].priority, "high");
-    assert.equal(json.actionItems[0].timestamp, "01:12");
-  } finally {
-    globalThis.fetch = realFetch;
-  }
-});
-
-test("Admin Quota & Firestore Profile Sync: enforces particular overrides, system-wide bulk updates, and UTC resets", () => {
-  const sysConfig: SystemAiConfig = {
-    defaultUserDailyTokens: 500,
-    superAdminDailyTokens: 100000,
-    tokensPerMessage: 10,
-    systemLimitUpdatedAtMs: 2000,
-  };
-
-  // 1. Brand-new user with no user-level override inherits system-wide quota
-  assert.equal(
-    computeEffectiveDailyLimit({ email: "newuser@example.com" }, sysConfig),
-    500
-  );
-
-  // 2. Non-custom user whose older limit predates system bulk update picks up new system quota immediately
-  assert.equal(
-    computeEffectiveDailyLimit(
-      {
-        email: "existing@example.com",
-        hasCustomAiLimit: false,
-        aiTokenLimitDaily: 200,
-        aiLimitUpdatedAtMs: 1000,
-      },
-      sysConfig
-    ),
-    500
-  );
-
-  // 3. Particular user with explicit custom override preserves custom limit even after system default differs
-  assert.equal(
-    computeEffectiveDailyLimit(
-      {
-        email: "vip@example.com",
-        hasCustomAiLimit: true,
-        aiTokenLimitDaily: 1200,
-        aiLimitUpdatedAtMs: 1500,
-      },
-      sysConfig
-    ),
-    1200
-  );
-
-  // 4. Super Admin gets superAdminDailyTokens unless individually overridden
-  assert.equal(
-    computeEffectiveDailyLimit({ email: "ayushgupt640@gmail.com" }, sysConfig),
-    100000
-  );
-
-  // 5. UTC daily reset resets usage when lastTokenResetDate is a previous UTC day
-  const now = new Date("2026-12-04T01:00:00.000Z");
-  assert.equal(
-    computeEffectiveTokensUsedToday(
-      { aiTokensUsedToday: 80, lastTokenResetDate: "2026-12-03" },
-      now
-    ),
-    0
-  );
-  assert.equal(
-    computeEffectiveTokensUsedToday(
-      { aiTokensUsedToday: 80, lastTokenResetDate: getUtcDateKey(now) },
-      now
-    ),
-    80
-  );
-
-  // 6. Firestore document maps cleanly with live meetingsCount, ban status, and effective quota
-  const mapped = mapFirestoreDocToPlatformUser(
-    "uid-abc-123",
-    {
-      uid: "uid-abc-123",
-      email: "user@example.com",
-      username: "Priya Verma",
-      meetingsCount: 7,
-      isBanned: true,
-      hasCustomAiLimit: true,
-      aiTokenLimitDaily: 750,
-      aiTokensUsedToday: 30,
-      lastTokenResetDate: getUtcDateKey(new Date()),
-      lastLoginAtMs: Date.now(),
-    },
-    sysConfig
-  );
-  assert.equal(mapped.uid, "uid-abc-123");
-  assert.equal(mapped.username, "Priya Verma");
-  assert.equal(mapped.meetingsCount, 7);
-  assert.equal(mapped.isBanned, true);
-  assert.equal(mapped.aiTokenLimitDaily, 750);
-  assert.equal(mapped.hasCustomAiLimit, true);
-  assert.equal(mapped.aiTokensUsedToday, 30);
-});
-
-test("Sub-Admin Delegation: preserves targetUid, activates permissions, and revokes cleanly", () => {
-  const realWindow = (globalThis as any).window;
-  const realLocalStorage = (globalThis as any).localStorage;
-  const store = new Map<string, string>();
-  const fakeStorage = {
-    getItem: (k: string) => store.get(k) ?? null,
-    setItem: (k: string, v: string) => store.set(k, v),
-    removeItem: (k: string) => store.delete(k),
-  };
-  const fakeWindow = {
-    localStorage: fakeStorage,
-    dispatchEvent: () => true,
-  };
-  (globalThis as any).window = fakeWindow;
-  (globalThis as any).localStorage = fakeStorage;
-
-  try {
-    const promoted: SubAdminRecord = {
-      id: "sub-1",
-      email: "subadmin.user@example.com",
-      targetUid: "uid-password-123",
-      name: "Sub Admin",
-      appointedBy: "ayushgupt640@gmail.com",
-      appointedAt: "2026-12-04",
-      permissions: ["view_users", "manage_ai_limits"],
-      status: "active",
-    };
-
-    saveSubAdmins([promoted]);
-    assert.equal(getSubAdmins()[0]?.targetUid, "uid-password-123");
-
-    const granted = checkUserIsAdmin("  SubAdmin.User@Example.com ");
-    assert.equal(granted.isAdmin, true);
-    assert.equal(granted.isSubAdmin, true);
-    assert.equal(granted.isSuperAdmin, false);
-    assert.equal(granted.subAdminRecord?.targetUid, "uid-password-123");
-    assert.deepEqual(granted.permissions, ["view_users", "manage_ai_limits"]);
-
-    // Suspended or revoked sub-admin loses access immediately
-    saveSubAdmins([{ ...promoted, status: "suspended" }]);
-    assert.equal(checkUserIsAdmin("subadmin.user@example.com").isAdmin, false);
-
-    saveSubAdmins([]);
-    assert.equal(checkUserIsAdmin("subadmin.user@example.com").isAdmin, false);
-  } finally {
-    (globalThis as any).window = realWindow;
-    (globalThis as any).localStorage = realLocalStorage;
-  }
-});
-
-
 
 

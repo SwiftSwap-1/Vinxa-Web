@@ -17,7 +17,6 @@ import {
   SAMPLE_RATE_16K,
   VadChunkSegmenter,
 } from "../utils/audioProcessing";
-import { ensureBackendMode, isStaticBackendHost } from "../utils/httpUtils";
 
 export type MicPermissionState = PermissionStatus;
 export type WsConnectionState =
@@ -2137,64 +2136,15 @@ export class MeetingCaptureSocket {
       return;
     }
 
-    const envWsUrl =
-      typeof import.meta !== "undefined" && (import.meta as any).env?.VITE_WS_URL
-        ? String((import.meta as any).env.VITE_WS_URL).trim()
-        : "";
-
-    if (!envWsUrl && typeof window !== "undefined") {
-      if (isStaticBackendHost()) {
-        this.outboundQueue = [];
-        this.setState("failed", 0);
-        if (!this.hasNotifiedFallback) {
-          this.hasNotifiedFallback = true;
-          this.onReconnectExhausted?.(
-            "WebSocket stream unavailable on this host; using HTTP chunked transcription mode."
-          );
-        }
-        return;
-      }
-
-      this.setState(
-        this.hasStartedOnce ? "reconnecting" : "connecting",
-        this.reconnectAttempt
-      );
-
-      void ensureBackendMode().then((mode) => {
-        if (this.closedByClient) return;
-        if (mode === "static") {
-          this.outboundQueue = [];
-          this.setState("failed", 0);
-          if (!this.hasNotifiedFallback) {
-            this.hasNotifiedFallback = true;
-            this.onReconnectExhausted?.(
-              "WebSocket stream unavailable on this host; using HTTP chunked transcription mode."
-            );
-          }
-          return;
-        }
-        this.connectWebSocketNow(envWsUrl);
-      });
-      return;
-    }
-
     this.setState(
       this.hasStartedOnce ? "reconnecting" : "connecting",
       this.reconnectAttempt
     );
-    this.connectWebSocketNow(envWsUrl);
-  }
 
-  private connectWebSocketNow(envWsUrl: string) {
-    if (this.closedByClient) return;
-    if (
-      this.ws &&
-      (this.ws.readyState === WebSocket.OPEN ||
-        this.ws.readyState === WebSocket.CONNECTING)
-    ) {
-      return;
-    }
-
+    const envWsUrl =
+      typeof import.meta !== "undefined" && (import.meta as any).env?.VITE_WS_URL
+        ? String((import.meta as any).env.VITE_WS_URL).trim()
+        : "";
     const wsHost = envWsUrl
       ? envWsUrl.replace(/^wss?:\/\//i, "").replace(/^https?:\/\//i, "").replace(/\/+$/, "")
       : window.location.host;

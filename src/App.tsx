@@ -39,8 +39,8 @@ import {
   ExternalLink,
   Volume2,
   Eye,
-
   EyeOff,
+  XCircle,
 } from "lucide-react";
 import {
   onAuthStateChanged,
@@ -85,15 +85,8 @@ import {
 import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
-import { SUPER_ADMIN_EMAILS, type UserLiveQuotaState } from "./types/admin";
-import {
-  TOKENS_PER_MESSAGE,
-  checkUserBanned,
-  checkUserIsAdmin,
-  consumeUserTokensFirestore,
-  subscribeUserAccountQuotaState,
-  syncCurrentSignedInUser,
-} from "./services/adminStore";
+import { SUPER_ADMIN_EMAILS } from "./types/admin";
+import { checkUserBanned, checkUserIsAdmin, syncCurrentSignedInUser } from "./services/adminStore";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -182,6 +175,14 @@ import {
   applySpeakerRenameToMeeting,
   deriveParticipantsFromTranscript,
 } from "./utils/speakerUtils";
+import {
+  buildDualReminderNotice,
+  formatActionDateTime,
+  getActionItemDeadlineStatus,
+  parseActionItemDeadlineMs,
+  resolveDeadlineIsoFromText,
+  type DualReminderNotice,
+} from "./utils/actionItemUtils";
 
 interface UserAccount {
   uid: string;
@@ -547,8 +548,6 @@ function VinxaApp() {
   const [settingsSuccess, setSettingsSuccess] = useState("");
   const [syncNotice, setSyncNotice] = useState("");
   const [isAccountBanned, setIsAccountBanned] = useState(false);
-  const [userQuotaState, setUserQuotaState] = useState<UserLiveQuotaState | null>(null);
-  const lastSyncedMeetingsCountRef = useRef<number | null>(null);
   const [autoSummarize, setAutoSummarize] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_auto_summarize");
     return saved ? JSON.parse(saved) : true;
@@ -660,49 +659,23 @@ function VinxaApp() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
 
-  const [, setAdminSyncVersion] = useState(0);
-
   useEffect(() => {
-    if (!currentUser?.uid) {
+    if (!currentUser?.email) {
       setIsAccountBanned(false);
-      setUserQuotaState(null);
-      lastSyncedMeetingsCountRef.current = null;
       return;
     }
-
     syncCurrentSignedInUser(currentUser, meetings.length);
-    const unsubQuota = subscribeUserAccountQuotaState(
-      currentUser.uid,
-      currentUser.email,
-      (state) => {
-        setUserQuotaState(state);
-        setIsAccountBanned(state.isBanned);
-      }
-    );
-
-    const handleAdminSync = () => {
+    const checkBan = () => {
       setIsAccountBanned(checkUserBanned(currentUser.email));
-      setAdminSyncVersion((v) => v + 1);
     };
-    window.addEventListener("vinxa_admin_sync", handleAdminSync);
-
+    checkBan();
+    window.addEventListener("vinxa_admin_sync", checkBan);
+    window.addEventListener("storage", checkBan);
     return () => {
-      unsubQuota();
-      window.removeEventListener("vinxa_admin_sync", handleAdminSync);
+      window.removeEventListener("vinxa_admin_sync", checkBan);
+      window.removeEventListener("storage", checkBan);
     };
-  }, [currentUser?.uid, currentUser?.email]);
-
-  // Keep Firestore user profile activity (meetingsCount) synced for Admin Panel in real time
-  useEffect(() => {
-    if (!authReady || !currentUser || !auth?.currentUser || !db || meetingsLoading) return;
-    syncCurrentSignedInUser(currentUser, meetings.length);
-    if (lastSyncedMeetingsCountRef.current === meetings.length) return;
-    lastSyncedMeetingsCountRef.current = meetings.length;
-    syncUserProfileToFirestore(auth.currentUser, {
-      username: currentUser.username,
-      meetingsCount: meetings.length,
-    }).catch(() => {});
-  }, [authReady, currentUser?.uid, meetings.length, meetingsLoading]);
+  }, [currentUser?.email, meetings.length]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [retryingReport, setRetryingReport] = useState(false);
@@ -739,6 +712,9 @@ function VinxaApp() {
   const [liveAlert, setLiveAlert] = useState<{ title: string; source: CaptureSource } | null>(
     null
   );
+  const [dualReminders, setDualReminders] = useState<DualReminderNotice[]>([]);
+  const [actionNowMs, setActionNowMs] = useState<number>(() => Date.now());
+  const notifiedReminderKeysRef = useRef<Set<string>>(new Set());
 
   // Live Meeting Studio 10-State Lifecycle
   const [recordingState, setRecordingState] = useState<RecordingLifecycleState>(() =>
@@ -877,6 +853,13 @@ function VinxaApp() {
     const timeout = setTimeout(() => setLiveAlert(null), 6000);
     return () => clearTimeout(timeout);
   }, [liveAlert]);
+
+  useEffect(() => {
+    const ticker = setInterval(() => {
+      setActionNowMs(Date.now());
+    }, 15000);
+    return () => clearInterval(ticker);
+  }, []);
 
   // Build clean URL path for a workspace view
   const buildWorkspacePath = (
@@ -1140,7 +1123,11 @@ function VinxaApp() {
           id: `act-${idx}-${nowMs}`,
           task: item.task,
           assignee: item.assignee || "Unassigned (not specified)",
+          role: item.role || "Not specified",
+          assignedBy: item.assignedBy || currentUser?.username || currentUser?.email || "Meeting Host",
+          assignedAt: new Date(nowMs).toISOString(),
           deadline: item.deadline || "Not specified",
+          ...(item.deadlineAt ? { deadlineAt: item.deadlineAt } : {}),
           completed: false,
           uncertain: Boolean(item.uncertain),
         })),
@@ -1357,7 +1344,10 @@ function VinxaApp() {
           emergingActionItems: (dbMeeting.actionItems || []).map((a) => ({
             task: a.task,
             assignee: a.assignee,
+            role: a.role,
+            assignedBy: a.assignedBy,
             deadline: a.deadline,
+            deadlineAt: a.deadlineAt,
             uncertain: Boolean(a.uncertain),
           })),
           updatedAt: "",
@@ -1526,7 +1516,6 @@ function VinxaApp() {
             username: displayUsername,
             autoSummarize,
             defaultCaptureSource,
-            markLogin: true,
           });
           setSyncNotice("");
         } catch (error) {
@@ -1787,7 +1776,10 @@ function VinxaApp() {
           id: `live-ai-${idx}`,
           task: a.task,
           assignee: a.assignee,
+          role: a.role,
+          assignedBy: a.assignedBy,
           deadline: a.deadline,
+          deadlineAt: a.deadlineAt,
           completed: false,
           uncertain: a.uncertain,
         })),
@@ -2010,12 +2002,6 @@ function VinxaApp() {
         signupPassword
       );
       await updateProfile(cred.user, { displayName: signupUsername.trim() });
-      syncUserProfileToFirestore(cred.user, {
-        username: signupUsername.trim(),
-        autoSummarize,
-        defaultCaptureSource,
-        markLogin: true,
-      }).catch(() => {});
       const analytics = getFirebaseAnalytics();
       if (analytics) {
         logEvent(analytics, "sign_up", { method: "email" });
@@ -3346,40 +3332,205 @@ function VinxaApp() {
     }
   };
 
+  const dispatchDualRemindersForItems = (
+    items: MeetingRecord["actionItems"],
+    meetingId: string,
+    meetingTitleText: string,
+    reason: "assigned" | "due_soon" | "overdue",
+    force = false
+  ) => {
+    const nextNotices: DualReminderNotice[] = [];
+    for (const act of items) {
+      const key = `${meetingId}:${act.id}:${reason}`;
+      if (!force && notifiedReminderKeysRef.current.has(key)) continue;
+      notifiedReminderKeysRef.current.add(key);
+      const notice = buildDualReminderNotice(act, meetingId, meetingTitleText, reason);
+      nextNotices.push(notice);
+      if (
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        try {
+          const prefix =
+            reason === "overdue"
+              ? "Overdue Role & Task"
+              : reason === "due_soon"
+              ? "Upcoming Deadline Reminder"
+              : "Role & Task Assigned";
+          new Notification(`${prefix}: ${notice.role}`, {
+            body: `Reminder to ${notice.assignedBy} & ${notice.assignee}: ${notice.task} (Due: ${notice.deadlineLabel})`,
+          });
+        } catch {
+          // Ignore notification dispatch failures
+        }
+      }
+    }
+    if (nextNotices.length > 0) {
+      setDualReminders((prev) => {
+        const seen = new Set(prev.map((n) => n.id));
+        const merged = [...nextNotices.filter((n) => !seen.has(n.id)), ...prev];
+        return merged.slice(0, 6);
+      });
+    }
+  };
+
+  const triggerManualDualReminder = async (meeting: MeetingRecord, actionId?: string) => {
+    const targetItems = actionId
+      ? meeting.actionItems.filter((a) => a.id === actionId)
+      : meeting.actionItems.filter((a) => !a.completed);
+    if (targetItems.length === 0) return;
+
+    const nowIso = new Date().toISOString();
+    const hasOverdue = targetItems.some(
+      (a) => getActionItemDeadlineStatus(a, Date.now()) === "overdue"
+    );
+    dispatchDualRemindersForItems(
+      targetItems,
+      meeting.id,
+      meeting.title,
+      hasOverdue ? "overdue" : "assigned",
+      true
+    );
+
+    const targetIds = new Set(targetItems.map((a) => a.id));
+    const updatedItems = meeting.actionItems.map((item) =>
+      targetIds.has(item.id)
+        ? {
+            ...item,
+            reminderSent: true,
+            reminderSentToAssignee: true,
+            reminderSentToAssigner: true,
+            reminderSentAt: nowIso,
+          }
+        : item
+    );
+    const updatedMeeting = { ...meeting, actionItems: updatedItems };
+    if (selectedMeeting?.id === meeting.id) {
+      setSelectedMeeting(updatedMeeting);
+    }
+    setMeetings((prev) => prev.map((m) => (m.id === meeting.id ? updatedMeeting : m)));
+    syncMeetingsToServer([updatedMeeting]);
+    if (currentUser && db) {
+      await updateMeetingActionItemsInFirestore(
+        currentUser.uid,
+        meeting.id,
+        updatedItems
+      ).catch(() => {});
+    }
+  };
+
+  useEffect(() => {
+    if (!currentUser || meetings.length === 0) return;
+    const dueSoonThresholdMs = 24 * 60 * 60 * 1000;
+
+    for (const meeting of meetings) {
+      if (meeting.status === "processing" || !meeting.actionItems?.length) continue;
+
+      const itemsNeedingSync: MeetingRecord["actionItems"] = [];
+      for (const act of meeting.actionItems) {
+        if (act.completed) continue;
+        const dlStatus = getActionItemDeadlineStatus(act, actionNowMs);
+        const dlMs = parseActionItemDeadlineMs(act);
+
+        if (dlStatus === "overdue") {
+          dispatchDualRemindersForItems([act], meeting.id, meeting.title, "overdue");
+        } else if (dlMs !== null && dlMs - actionNowMs > 0 && dlMs - actionNowMs <= dueSoonThresholdMs) {
+          dispatchDualRemindersForItems([act], meeting.id, meeting.title, "due_soon");
+        } else if (!act.reminderSentToAssignee || !act.reminderSentToAssigner) {
+          dispatchDualRemindersForItems([act], meeting.id, meeting.title, "assigned");
+          itemsNeedingSync.push(act);
+        }
+      }
+
+      if (itemsNeedingSync.length > 0 && db) {
+        const nowIso = new Date().toISOString();
+        const neededIds = new Set(itemsNeedingSync.map((i) => i.id));
+        const updatedItems = meeting.actionItems.map((item) =>
+          neededIds.has(item.id)
+            ? {
+                ...item,
+                reminderSent: true,
+                reminderSentToAssignee: true,
+                reminderSentToAssigner: true,
+                reminderSentAt: item.reminderSentAt || nowIso,
+              }
+            : item
+        );
+        const updatedMeeting = { ...meeting, actionItems: updatedItems };
+        setMeetings((prev) =>
+          prev.map((m) => (m.id === meeting.id ? updatedMeeting : m))
+        );
+        syncMeetingsToServer([updatedMeeting]);
+        updateMeetingActionItemsInFirestore(
+          currentUser.uid,
+          meeting.id,
+          updatedItems
+        ).catch(() => {});
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [meetings, actionNowMs, currentUser?.uid]);
+
   const buildReportMeetingFields = (
     base: MeetingRecord,
     report: MeetingSummaryReport,
     status: MeetingRecord["status"],
     processingError?: string
-  ): MeetingRecord => ({
-    ...base,
-    summary: report.summary,
-    keyTopics: report.keyTopics || [],
-    keyPoints: report.keyPoints || [],
-    decisions: report.decisions || [],
-    unresolvedQuestions: report.unresolvedQuestions || [],
-    uncertainties: report.uncertainties || [],
-    actionItems: (report.actionItems || []).map((item, idx) => {
-      const assignedTime = new Date().toISOString();
-      const deadlineDate = new Date(Date.now() + 86400000).toISOString();
+  ): MeetingRecord => {
+    const finalizedAtIso = new Date().toISOString();
+    const mappedActionItems = (report.actionItems || []).map((item, idx) => {
+      const assignedTime =
+        item.assignedAt && !Number.isNaN(Date.parse(item.assignedAt))
+          ? new Date(item.assignedAt).toISOString()
+          : finalizedAtIso;
+      const deadlineText = (item.deadline || "").trim() || "Not specified";
+      const rawDeadlineAt = (item.deadlineAt || "").trim();
+      const parsedDeadlineMs = rawDeadlineAt ? Date.parse(rawDeadlineAt) : NaN;
+      const deadlineAtIso =
+        !Number.isNaN(parsedDeadlineMs) && parsedDeadlineMs > 0
+          ? new Date(parsedDeadlineMs).toISOString()
+          : resolveDeadlineIsoFromText(deadlineText, assignedTime);
+      const assigneeName = (item.assignee || "").trim() || "Unassigned (not specified)";
+      const assignerName =
+        (item.assignedBy || "").trim() ||
+        currentUser?.username ||
+        currentUser?.email ||
+        "Meeting Host";
+      const roleName = (item.role || "").trim() || "Not specified";
+      const hasTask = Boolean(item.task?.trim());
+
       return {
         id: `act-${idx}-${base.createdAtMs || Date.now()}`,
         task: item.task,
-        assignee: item.assignee || "Unassigned (not specified)",
-        role: item.task.includes(":") ? item.task.split(":")[0] : "Team Member",
+        assignee: assigneeName,
+        role: roleName,
         assignedAt: assignedTime,
-        deadline: item.deadline || "Within 24 hours",
-        deadlineAt: deadlineDate,
-        assignedBy: currentUser?.email || currentUser?.username || "Host / Organizer",
+        deadline: deadlineText,
+        ...(deadlineAtIso ? { deadlineAt: deadlineAtIso } : {}),
+        assignedBy: assignerName,
         completed: false,
-        reminderSent: true,
+        reminderSent: hasTask,
+        reminderSentToAssignee: hasTask,
+        reminderSentToAssigner: hasTask,
+        ...(hasTask ? { reminderSentAt: assignedTime } : {}),
         uncertain: Boolean(item.uncertain),
       };
-    }),
-    sentiment: report.sentiment || "Productive",
-    status,
-    processingError: processingError || undefined,
-  });
+    });
+
+    return {
+      ...base,
+      summary: report.summary,
+      keyTopics: report.keyTopics || [],
+      keyPoints: report.keyPoints || [],
+      decisions: report.decisions || [],
+      unresolvedQuestions: report.unresolvedQuestions || [],
+      uncertainties: report.uncertainties || [],
+      actionItems: mappedActionItems,
+      sentiment: report.sentiment || "Productive",
+      status,
+      processingError: processingError || undefined,
+    };
+  };
 
   const handleRetryGenerateReport = async (targetMeeting: MeetingRecord) => {
     if (retryingReport) return;
@@ -3404,6 +3555,8 @@ function VinxaApp() {
           title: targetMeeting.title,
           transcript: targetMeeting.transcript,
           participants: targetMeeting.participants,
+          meetingEndedAtIso: new Date().toISOString(),
+          timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
         },
         "AI summary generation failed."
       );
@@ -3417,6 +3570,14 @@ function VinxaApp() {
       setMeetings((prev) =>
         prev.map((m) => (m.id === finalRecord.id ? finalRecord : m))
       );
+      if (finalRecord.actionItems.length > 0) {
+        dispatchDualRemindersForItems(
+          finalRecord.actionItems,
+          finalRecord.id,
+          finalRecord.title,
+          "assigned"
+        );
+      }
       syncMeetingsToServer([finalRecord]);
       removeLocalPendingMeeting(finalRecord.id);
 
@@ -3509,7 +3670,11 @@ function VinxaApp() {
         id: `act-${idx}-${createdMs}`,
         task: item.task,
         assignee: item.assignee || "Unassigned (not specified)",
+        role: item.role || "Not specified",
+        assignedBy: item.assignedBy || currentUser?.username || currentUser?.email || "Meeting Host",
+        assignedAt: new Date(createdMs).toISOString(),
         deadline: item.deadline || "Not specified",
+        ...(item.deadlineAt ? { deadlineAt: item.deadlineAt } : {}),
         completed: false,
         uncertain: Boolean(item.uncertain),
       })),
@@ -3612,6 +3777,8 @@ function VinxaApp() {
             title: activeTitle,
             transcript: finalTranscript,
             participants: finalSpeakers,
+            meetingEndedAtIso: new Date().toISOString(),
+            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
           },
           "AI summary generation failed."
         );
@@ -3677,6 +3844,14 @@ function VinxaApp() {
       finalizedRecord,
       ...prev.filter((m) => m.id !== meetingId && m.id !== activeRoomId),
     ]);
+    if (finalizedRecord.actionItems.length > 0) {
+      dispatchDualRemindersForItems(
+        finalizedRecord.actionItems,
+        finalizedRecord.id,
+        finalizedRecord.title,
+        "assigned"
+      );
+    }
     syncMeetingsToServer([finalizedRecord]);
 
     if (finalStatus === "failed") {
@@ -3718,9 +3893,21 @@ function VinxaApp() {
       (selectedMeeting?.id === meetingId ? selectedMeeting : null);
     if (!target) return;
 
-    const updatedItems = target.actionItems.map((item) =>
-      item.id === actionId ? { ...item, completed: !item.completed } : item
-    );
+    const nowIso = new Date().toISOString();
+    const updatedItems = target.actionItems.map((item) => {
+      if (item.id !== actionId) return item;
+      const nextCompleted = !item.completed;
+      const nextItem = {
+        ...item,
+        completed: nextCompleted,
+      };
+      if (nextCompleted) {
+        nextItem.completedAt = nowIso;
+      } else {
+        delete nextItem.completedAt;
+      }
+      return nextItem;
+    });
     const updatedMeeting = { ...target, actionItems: updatedItems };
 
     if (selectedMeeting?.id === meetingId) {
@@ -3796,7 +3983,11 @@ ${
     ? meeting.actionItems
         .map(
           (a) =>
-            `- [${a.completed ? "x" : " "}] ${a.task} (@${a.assignee} · Deadline: ${a.deadline}${
+            `- [${a.completed ? "x" : " "}] ${a.task} (@${a.assignee}${
+              a.role && a.role !== "Not specified" ? ` · Role: ${a.role}` : ""
+            }${a.assignedBy ? ` · Assigned by: ${a.assignedBy}` : ""}${
+              a.assignedAt ? ` · Assigned: ${formatActionDateTime(a.assignedAt)}` : ""
+            } · Deadline: ${a.deadlineAt ? formatActionDateTime(a.deadlineAt) : a.deadline}${
               a.uncertain ? " · Needs confirmation" : ""
             })`
         )
@@ -4122,19 +4313,6 @@ ${
   const handleAskMeeting = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!qaQuestion.trim() || !selectedMeeting) return;
-
-    const tokenResult = await consumeUserTokensFirestore(
-      currentUser?.uid,
-      currentUser?.email,
-      TOKENS_PER_MESSAGE
-    );
-    if (!tokenResult.allowed) {
-      setQaAnswer(
-        tokenResult.error ||
-          `Daily token quota exceeded. Each AI question uses ${TOKENS_PER_MESSAGE} tokens.`
-      );
-      return;
-    }
 
     setQaLoading(true);
     setQaAnswer("");
@@ -4622,12 +4800,8 @@ ${
     );
   }
 
-  const adminAuth = currentUser
-    ? checkUserIsAdmin(currentUser.email)
-    : { isAdmin: false };
-  const canAccessAdminPortal =
-    adminAuth.isAdmin ||
-    Boolean(userQuotaState?.subAdminRecord && userQuotaState.subAdminRecord.status === "active");
+  const adminAuth = currentUser ? checkUserIsAdmin(currentUser.email) : { isAdmin: false };
+  const canAccessAdminPortal = adminAuth.isAdmin;
 
   const navItems: Array<{
     id: WorkspaceView | "ask_meetings";
@@ -4704,7 +4878,6 @@ ${
       <AdminPanel
         currentUserEmail={currentUser.email}
         currentUserName={currentUser.username}
-        subAdminRecord={userQuotaState?.subAdminRecord || null}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode(!darkMode)}
         onBackToApp={() => navigateToView("dashboard")}
@@ -4791,49 +4964,13 @@ ${
         </nav>
 
         <div className="p-3 shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
-          <div className="px-2 py-1.5 space-y-1.5">
-            <div>
-              <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
-                {currentUser.username}
-              </p>
-              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-                {currentUser.email}
-              </p>
-            </div>
-            {userQuotaState && (
-              <button
-                type="button"
-                onClick={() => setShowAskMeetingsDrawer(true)}
-                className="w-full text-left pt-1 group"
-                title={
-                  userQuotaState.hasCustomAiLimit
-                    ? "Custom daily AI token limit set by admin"
-                    : "System-wide daily AI token limit"
-                }
-              >
-                <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
-                  <span>AI Quota</span>
-                  <span>
-                    {userQuotaState.remaining} / {userQuotaState.limit}
-                  </span>
-                </div>
-                <div className="w-full h-1 bg-zinc-200 dark:bg-zinc-800 rounded-full overflow-hidden mt-1">
-                  <div
-                    className={`h-full transition-all ${
-                      userQuotaState.isBanned || userQuotaState.remaining <= 0
-                        ? "bg-rose-500"
-                        : "bg-indigo-600 dark:bg-indigo-500"
-                    }`}
-                    style={{
-                      width: `${Math.min(
-                        100,
-                        (userQuotaState.used / Math.max(1, userQuotaState.limit)) * 100
-                      )}%`,
-                    }}
-                  />
-                </div>
-              </button>
-            )}
+          <div className="px-2 py-1.5">
+            <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+              {currentUser.username}
+            </p>
+            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+              {currentUser.email}
+            </p>
           </div>
 
           <div className="flex items-center gap-1">
@@ -4901,9 +5038,9 @@ ${
                   key={item.id}
                   type="button"
                   onClick={() => {
-                    if (item.onClick) item.onClick();
-                    else navigateToView(item.id as WorkspaceView);
-                  }}
+                  if (item.onClick) item.onClick();
+                  else navigateToView(item.id as WorkspaceView);
+                }}
                   className={`px-2.5 py-1.5 rounded-md transition-colors whitespace-nowrap shrink-0 ${
                     currentView === item.id
                       ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
@@ -4913,20 +5050,6 @@ ${
                   {item.label}
                 </button>
               ))}
-              {canAccessAdminPortal && (
-                <button
-                  type="button"
-                  onClick={() => navigateToView("admin")}
-                  className={`px-2.5 py-1.5 rounded-md flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                    currentView === "admin"
-                      ? "text-zinc-900 dark:text-zinc-100 bg-zinc-100 dark:bg-zinc-800/80"
-                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
-                  }`}
-                >
-                  <Shield className="w-3.5 h-3.5" />
-                  <span>Admin</span>
-                </button>
-              )}
               <button
                 type="button"
                 onClick={() => setShowAskMeetingsDrawer(true)}
@@ -4997,9 +5120,6 @@ ${
             { id: "search" as WorkspaceView, label: "Search", icon: Search, onClick: () => navigateToView("search") },
             { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => navigateToView("tasks") },
             { id: "ask", label: "Vinxa AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
-            ...(canAccessAdminPortal
-              ? [{ id: "admin" as WorkspaceView, label: "Admin", icon: Shield, onClick: () => navigateToView("admin") }]
-              : []),
             { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => navigateToView("settings") },
           ].map((tab) => {
             const IconComp = tab.icon;
@@ -5082,6 +5202,41 @@ ${
                 onClick={() => setLiveAlert(null)}
                 className="p-1 rounded hover:bg-emerald-500/20 shrink-0"
                 aria-label="Dismiss alert"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
+          {dualReminders.length > 0 && (
+            <div
+              role="status"
+              className="mb-4 p-3.5 rounded-xl border border-indigo-500/30 bg-indigo-500/10 text-indigo-800 dark:text-indigo-200 text-xs flex items-start justify-between gap-3 no-print"
+            >
+              <div className="flex items-start gap-2.5 min-w-0">
+                <Bell className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0 mt-0.5" />
+                <div className="min-w-0 space-y-1">
+                  <p className="font-semibold">
+                    Role &amp; Work Reminders ({dualReminders.length}) — Notified Assigner &amp; Assignee
+                  </p>
+                  <ul className="space-y-0.5 text-[11px] text-indigo-700/90 dark:text-indigo-300/90">
+                    {dualReminders.slice(0, 3).map((rem) => (
+                      <li key={rem.id} className="truncate">
+                        {rem.reason === "overdue" ? "[Missed Deadline] " : ""}
+                        <span className="font-medium">{rem.role}</span>: {rem.task} ·{" "}
+                        <span>Assigned by {rem.assignedBy}</span> →{" "}
+                        <span>@{rem.assignee}</span> ·{" "}
+                        <span className="font-mono tabular-nums">Due {rem.deadlineLabel}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setDualReminders([])}
+                className="p-1 rounded hover:bg-indigo-500/20 shrink-0"
+                aria-label="Dismiss reminders"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -5394,51 +5549,110 @@ ${
                       </div>
                     ) : (
                       <div className="divide-y divide-zinc-200/80 dark:divide-zinc-800/80">
-                        {allActionItems.slice(0, 5).map((act) => (
-                          <div
-                            key={`${act.meetingId}-${act.id}`}
-                            className="px-5 py-3.5 flex items-start justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-zinc-900/50 transition-colors"
-                          >
-                            <label className="flex items-start gap-3 cursor-pointer min-w-0 flex-1">
-                              <input
-                                type="checkbox"
-                                checked={act.completed}
-                                onChange={() => toggleActionItem(act.meetingId, act.id)}
-                                className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500"
-                              />
-                              <div className="min-w-0 flex-1 space-y-1">
-                                <p
-                                  className={`text-xs font-medium leading-snug ${
-                                    act.completed
-                                      ? "line-through text-zinc-400 dark:text-zinc-500"
-                                      : "text-zinc-900 dark:text-zinc-100"
-                                  }`}
-                                >
-                                  {act.task}
-                                </p>
-                                <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
-                                  <span>@{act.assignee}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">
-                                    {act.deadline}
-                                  </span>
-                                </div>
-                              </div>
-                            </label>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const m = meetings.find((item) => item.id === act.meetingId);
-                                if (m) {
-                                  openMeetingReview(m);
-                                }
-                              }}
-                              className="text-[11px] font-medium text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400 whitespace-nowrap shrink-0 pt-0.5"
+                        {allActionItems.slice(0, 5).map((act) => {
+                          const dlStatus = getActionItemDeadlineStatus(act, actionNowMs);
+                          return (
+                            <div
+                              key={`${act.meetingId}-${act.id}`}
+                              className="px-5 py-3.5 flex items-start justify-between gap-3 hover:bg-zinc-50 dark:hover:bg-zinc-900/50 transition-colors"
                             >
-                              Open
-                            </button>
-                          </div>
-                        ))}
+                              <label className="flex items-start gap-3 cursor-pointer min-w-0 flex-1">
+                                <input
+                                  type="checkbox"
+                                  checked={act.completed}
+                                  onChange={() => toggleActionItem(act.meetingId, act.id)}
+                                  className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500"
+                                />
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex items-start gap-1.5">
+                                    {(dlStatus === "completed" ||
+                                      dlStatus === "completed_after_deadline") && (
+                                      <CheckCircle2
+                                        className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                                        aria-label="Completed"
+                                      />
+                                    )}
+                                    {dlStatus === "overdue" && (
+                                      <XCircle
+                                        className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                                        aria-label="Not completed after deadline"
+                                      />
+                                    )}
+                                    <p
+                                      className={`text-xs font-medium leading-snug ${
+                                        act.completed
+                                          ? "line-through text-zinc-400 dark:text-zinc-500"
+                                          : "text-zinc-900 dark:text-zinc-100"
+                                      }`}
+                                    >
+                                      {act.task}
+                                    </p>
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    <span>@{act.assignee}</span>
+                                    {act.role && act.role !== "Not specified" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>Role: {act.role}</span>
+                                      </>
+                                    )}
+                                    {act.assignedBy && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>By: {act.assignedBy}</span>
+                                      </>
+                                    )}
+                                    {act.assignedAt && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono tabular-nums">
+                                          Assigned: {formatActionDateTime(act.assignedAt)}
+                                        </span>
+                                      </>
+                                    )}
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      Due:{" "}
+                                      {act.deadlineAt
+                                        ? formatActionDateTime(act.deadlineAt)
+                                        : act.deadline}
+                                    </span>
+                                    {dlStatus === "completed_after_deadline" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                                          <CheckCircle2 className="w-3 h-3" />
+                                          <span>Completed</span>
+                                        </span>
+                                      </>
+                                    )}
+                                    {dlStatus === "overdue" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
+                                          <XCircle className="w-3 h-3" />
+                                          <span>Missed deadline</span>
+                                        </span>
+                                      </>
+                                    )}
+                                  </div>
+                                </div>
+                              </label>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const m = meetings.find((item) => item.id === act.meetingId);
+                                  if (m) {
+                                    openMeetingReview(m);
+                                  }
+                                }}
+                                className="text-[11px] font-medium text-zinc-500 hover:text-indigo-600 dark:hover:text-indigo-400 whitespace-nowrap shrink-0 pt-0.5"
+                              >
+                                Open
+                              </button>
+                            </div>
+                          );
+                        })}
                       </div>
                     )}
                   </section>
@@ -5968,11 +6182,23 @@ ${
                     </div>
 
                     <div className="p-5 rounded-xl border border-zinc-200 dark:border-zinc-800/90 bg-white dark:bg-[#111114] space-y-3">
-                      <div className="flex items-center gap-2 border-b border-zinc-100 dark:border-zinc-800/80 pb-3">
-                        <ListChecks className="w-4 h-4 text-indigo-500" />
-                        <h3 className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
-                          Action Items &amp; Deadlines
-                        </h3>
+                      <div className="flex items-center justify-between gap-2 border-b border-zinc-100 dark:border-zinc-800/80 pb-3">
+                        <div className="flex items-center gap-2">
+                          <ListChecks className="w-4 h-4 text-indigo-500" />
+                          <h3 className="font-semibold text-sm text-zinc-900 dark:text-zinc-100">
+                            Action Items &amp; Deadlines
+                          </h3>
+                        </div>
+                        {selectedMeeting.actionItems.length > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => triggerManualDualReminder(selectedMeeting)}
+                            className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1.5 whitespace-nowrap no-print"
+                          >
+                            <Bell className="w-3 h-3 text-indigo-500" />
+                            <span>Remind Both</span>
+                          </button>
+                        )}
                       </div>
                       {selectedMeeting.actionItems.length === 0 ? (
                         <p className="text-xs text-zinc-500 dark:text-zinc-400 italic py-2">
@@ -5980,47 +6206,114 @@ ${
                         </p>
                       ) : (
                         <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-                          {selectedMeeting.actionItems.map((act) => (
-                            <li
-                              key={act.id}
-                              className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5 text-xs"
-                            >
-                              <input
-                                type="checkbox"
-                                checked={act.completed}
-                                onChange={() =>
-                                  toggleActionItem(selectedMeeting.id, act.id)
-                                }
-                                className="mt-0.5 h-4 w-4 text-indigo-600 rounded border-zinc-300 dark:border-zinc-700 focus:ring-indigo-500 no-print"
-                              />
-                              <div className="min-w-0 flex-1">
-                                <p
-                                  className={`font-medium ${
-                                    act.completed
-                                      ? "line-through text-zinc-400"
-                                      : "text-zinc-900 dark:text-zinc-100"
-                                  }`}
-                                >
-                                  {act.task}
-                                </p>
-                                <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
-                                  <span>@{act.assignee}</span>
-                                  <span aria-hidden="true">·</span>
-                                  <span className="font-mono tabular-nums">
-                                    {act.deadline}
-                                  </span>
-                                  {act.uncertain && (
-                                    <>
-                                      <span aria-hidden="true">·</span>
-                                      <span className="text-amber-600 dark:text-amber-400 font-medium">
-                                        Needs confirmation
-                                      </span>
-                                    </>
-                                  )}
-                                </p>
-                              </div>
-                            </li>
-                          ))}
+                          {selectedMeeting.actionItems.map((act) => {
+                            const dlStatus = getActionItemDeadlineStatus(act, actionNowMs);
+                            return (
+                              <li
+                                key={act.id}
+                                className="py-2.5 first:pt-0 last:pb-0 flex items-start gap-2.5 text-xs"
+                              >
+                                <input
+                                  type="checkbox"
+                                  checked={act.completed}
+                                  onChange={() =>
+                                    toggleActionItem(selectedMeeting.id, act.id)
+                                  }
+                                  className="mt-0.5 h-4 w-4 text-indigo-600 rounded border-zinc-300 dark:border-zinc-700 focus:ring-indigo-500 no-print"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex items-start gap-1.5">
+                                    {(dlStatus === "completed" ||
+                                      dlStatus === "completed_after_deadline") && (
+                                      <CheckCircle2
+                                        className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                                        aria-label="Completed"
+                                      />
+                                    )}
+                                    {dlStatus === "overdue" && (
+                                      <XCircle
+                                        className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                                        aria-label="Not completed after deadline"
+                                      />
+                                    )}
+                                    <p
+                                      className={`font-medium ${
+                                        act.completed
+                                          ? "line-through text-zinc-400"
+                                          : "text-zinc-900 dark:text-zinc-100"
+                                      }`}
+                                    >
+                                      {act.task}
+                                    </p>
+                                  </div>
+                                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-0.5 flex flex-wrap items-center gap-1.5">
+                                    <span>@{act.assignee}</span>
+                                    {act.role && act.role !== "Not specified" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>Role: {act.role}</span>
+                                      </>
+                                    )}
+                                    {act.assignedBy && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>Assigned by: {act.assignedBy}</span>
+                                      </>
+                                    )}
+                                    {act.assignedAt && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="font-mono tabular-nums">
+                                          Assigned: {formatActionDateTime(act.assignedAt)}
+                                        </span>
+                                      </>
+                                    )}
+                                    <span aria-hidden="true">·</span>
+                                    <span className="font-mono tabular-nums">
+                                      Due:{" "}
+                                      {act.deadlineAt
+                                        ? formatActionDateTime(act.deadlineAt)
+                                        : act.deadline}
+                                    </span>
+                                    {dlStatus === "completed_after_deadline" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                                          <CheckCircle2 className="w-3 h-3" />
+                                          <span>Completed</span>
+                                        </span>
+                                      </>
+                                    )}
+                                    {dlStatus === "overdue" && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
+                                          <XCircle className="w-3 h-3" />
+                                          <span>Not Completed</span>
+                                        </span>
+                                      </>
+                                    )}
+                                    {act.reminderSentToAssignee && act.reminderSentToAssigner && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span>
+                                          Reminder sent to {act.assignedBy || "Assigner"} &amp; {act.assignee}
+                                        </span>
+                                      </>
+                                    )}
+                                    {act.uncertain && (
+                                      <>
+                                        <span aria-hidden="true">·</span>
+                                        <span className="text-amber-600 dark:text-amber-400 font-medium">
+                                          Needs confirmation
+                                        </span>
+                                      </>
+                                    )}
+                                  </p>
+                                </div>
+                              </li>
+                            );
+                          })}
                         </ul>
                       )}
                     </div>
@@ -6701,59 +6994,141 @@ ${
                     </p>
                   </div>
                 ) : (
-                  filteredActionItems.map((act) => (
-                    <div
-                      key={`${act.meetingId}-${act.id}`}
-                      className="px-5 py-4 flex items-center justify-between gap-4 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
-                    >
-                      <label className="flex items-start gap-3 cursor-pointer flex-1 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={act.completed}
-                          onChange={() => toggleActionItem(act.meetingId, act.id)}
-                          className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500"
-                        />
-                        <div className="min-w-0 space-y-1">
-                          <p
-                            className={`text-sm font-medium ${
-                              act.completed
-                                ? "line-through text-zinc-400 dark:text-zinc-500"
-                                : "text-zinc-900 dark:text-zinc-100"
-                            }`}
-                          >
-                            {act.task}
-                          </p>
-                          <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                            <span>@{act.assignee}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono tabular-nums">{act.deadline}</span>
-                            <span aria-hidden="true">·</span>
-                            <span className="truncate">{act.meetingTitle}</span>
-                            {act.uncertain && (
-                              <>
-                                <span aria-hidden="true">·</span>
-                                <span className="text-amber-600 dark:text-amber-400">
-                                  Needs confirmation
-                                </span>
-                              </>
-                            )}
-                          </div>
-                        </div>
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const m = meetings.find((item) => item.id === act.meetingId);
-                          if (m) {
-                            openMeetingReview(m);
-                          }
-                        }}
-                        className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                  filteredActionItems.map((act) => {
+                    const dlStatus = getActionItemDeadlineStatus(act, actionNowMs);
+                    const sourceMeeting = meetings.find((item) => item.id === act.meetingId);
+                    return (
+                      <div
+                        key={`${act.meetingId}-${act.id}`}
+                        className="px-5 py-4 flex items-center justify-between gap-4 hover:bg-zinc-50 dark:hover:bg-zinc-900/40 transition-colors"
                       >
-                        Open Note
-                      </button>
-                    </div>
-                  ))
+                        <label className="flex items-start gap-3 cursor-pointer flex-1 min-w-0">
+                          <input
+                            type="checkbox"
+                            checked={act.completed}
+                            onChange={() => toggleActionItem(act.meetingId, act.id)}
+                            className="mt-0.5 h-4 w-4 rounded border-zinc-300 dark:border-zinc-700 text-indigo-600 focus:ring-indigo-500"
+                          />
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex items-start gap-1.5">
+                              {(dlStatus === "completed" ||
+                                dlStatus === "completed_after_deadline") && (
+                                <CheckCircle2
+                                  className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                                  aria-label="Completed"
+                                />
+                              )}
+                              {dlStatus === "overdue" && (
+                                <XCircle
+                                  className="w-4 h-4 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                                  aria-label="Not completed after deadline"
+                                />
+                              )}
+                              <p
+                                className={`text-sm font-medium ${
+                                  act.completed
+                                    ? "line-through text-zinc-400 dark:text-zinc-500"
+                                    : "text-zinc-900 dark:text-zinc-100"
+                                }`}
+                              >
+                                {act.task}
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                              <span>@{act.assignee}</span>
+                              {act.role && act.role !== "Not specified" && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Role: {act.role}</span>
+                                </>
+                              )}
+                              {act.assignedBy && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>Assigned by: {act.assignedBy}</span>
+                                </>
+                              )}
+                              {act.assignedAt && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="font-mono tabular-nums">
+                                    Assigned: {formatActionDateTime(act.assignedAt)}
+                                  </span>
+                                </>
+                              )}
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono tabular-nums">
+                                Due:{" "}
+                                {act.deadlineAt
+                                  ? formatActionDateTime(act.deadlineAt)
+                                  : act.deadline}
+                              </span>
+                              <span aria-hidden="true">·</span>
+                              <span className="truncate">{act.meetingTitle}</span>
+                              {dlStatus === "completed_after_deadline" && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                                    <CheckCircle2 className="w-3.5 h-3.5" />
+                                    <span>Completed</span>
+                                  </span>
+                                </>
+                              )}
+                              {dlStatus === "overdue" && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
+                                    <XCircle className="w-3.5 h-3.5" />
+                                    <span>Not Completed</span>
+                                  </span>
+                                </>
+                              )}
+                              {act.reminderSentToAssignee && act.reminderSentToAssigner && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span>
+                                    Reminder sent to {act.assignedBy || "Assigner"} &amp; {act.assignee}
+                                  </span>
+                                </>
+                              )}
+                              {act.uncertain && (
+                                <>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="text-amber-600 dark:text-amber-400">
+                                    Needs confirmation
+                                  </span>
+                                </>
+                              )}
+                            </div>
+                          </div>
+                        </label>
+                        <div className="flex items-center gap-2 shrink-0">
+                          {sourceMeeting && (
+                            <button
+                              type="button"
+                              onClick={() => triggerManualDualReminder(sourceMeeting, act.id)}
+                              className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 flex items-center gap-1 whitespace-nowrap"
+                              title="Send reminder to both assigner and assignee"
+                            >
+                              <Bell className="w-3.5 h-3.5 text-indigo-500" />
+                              <span>Remind Both</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (sourceMeeting) {
+                                openMeetingReview(sourceMeeting);
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 text-xs font-medium text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap shrink-0"
+                          >
+                            Open Note
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })
                 )}
               </div>
             </div>
@@ -7208,38 +7583,6 @@ ${
                   </span>
                 </div>
 
-                {userQuotaState && (
-                  <div className="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-3 text-xs">
-                    <div className="space-y-0.5">
-                      <div className="flex items-center gap-2">
-                        <span className="font-medium text-zinc-900 dark:text-zinc-100">
-                          Daily AI Token Allocation
-                        </span>
-                        <span
-                          className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
-                            userQuotaState.hasCustomAiLimit
-                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
-                              : "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
-                          }`}
-                        >
-                          {userQuotaState.hasCustomAiLimit ? "Custom Account Limit" : "System-Wide Limit"}
-                        </span>
-                      </div>
-                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                        {userQuotaState.tokensPerMessage} tokens per AI question · Resets daily at 00:00 UTC
-                      </p>
-                    </div>
-                    <div className="text-right font-mono tabular-nums">
-                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                        {userQuotaState.remaining} / {userQuotaState.limit} remaining
-                      </div>
-                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
-                        Used today: {userQuotaState.used} tokens
-                      </div>
-                    </div>
-                  </div>
-                )}
-
                 <form onSubmit={handleUpdateAccount} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
@@ -7370,9 +7713,7 @@ ${
         isOpen={showAskMeetingsDrawer}
         onClose={() => setShowAskMeetingsDrawer(false)}
         meetings={askMeetingsArchive}
-        userUid={currentUser?.uid}
         userEmail={currentUser?.email}
-        quotaState={userQuotaState || undefined}
         onPrepareMeetings={prepareAskMeetingsArchive}
         onOpenMeeting={async (meetingId, focus) => {
           const foundInMem = meetings.find((m) => m.id === meetingId);

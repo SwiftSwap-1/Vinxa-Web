@@ -1,7 +1,6 @@
 import { auth, db } from "../lib/firebase";
 import { fetchSharedMeetingFromFirestore } from "./firestoreMeetings";
 import {
-  ensureBackendMode,
   isStaticBackendHost,
   isStaticHostResponse,
   markStaticBackendHost,
@@ -81,7 +80,7 @@ export function searchMeetingsLocally(
       }
     }
     for (const act of meeting.actionItems || []) {
-      const combined = `${act.task} ${act.assignee} ${act.deadline}`.toLowerCase();
+      const combined = `${act.task} ${act.role || ""} ${act.assignee} ${act.assignedBy || ""} ${act.deadline}`.toLowerCase();
       if (combined.includes(qLower)) {
         matches.push({
           field: "action_item",
@@ -126,8 +125,7 @@ export async function getFirebaseAuthHeaders(): Promise<Record<string, string>> 
 }
 
 export async function syncMeetingsToServer(meetings: MeetingRecord[]): Promise<void> {
-  if (!auth?.currentUser || meetings.length === 0) return;
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) return;
+  if (!auth?.currentUser || meetings.length === 0 || isStaticBackendHost()) return;
   try {
     const headers = await getFirebaseAuthHeaders();
     const res = await fetch("/api/meetings/sync", {
@@ -146,10 +144,7 @@ export async function syncMeetingsToServer(meetings: MeetingRecord[]): Promise<v
 export async function fetchMeetingByIdApi(
   meetingId: string
 ): Promise<{ meeting: MeetingRecord | null; redirectedMeetingId?: string }> {
-  if (!auth?.currentUser) {
-    return { meeting: null };
-  }
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) {
+  if (!auth?.currentUser || isStaticBackendHost()) {
     return { meeting: null };
   }
   try {
@@ -185,8 +180,7 @@ export async function finalizeRoomServerApi(
   roomId: string,
   meeting: MeetingRecord
 ): Promise<void> {
-  if (!auth?.currentUser) return;
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) return;
+  if (!auth?.currentUser || isStaticBackendHost()) return;
   try {
     const headers = await getFirebaseAuthHeaders();
     const res = await fetch("/api/meetings/finalize-room", {
@@ -207,7 +201,7 @@ export async function searchMeetingsApi(
   sentiment = "All",
   fallbackMeetings: MeetingRecord[] = []
 ): Promise<SearchResultItem[]> {
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) {
+  if (isStaticBackendHost()) {
     return searchMeetingsLocally(fallbackMeetings, query, sentiment);
   }
   const headers = await getFirebaseAuthHeaders();
@@ -234,7 +228,7 @@ export async function searchMeetingsApi(
 export async function listSharedMeetingsApi(
   fallbackMeetings: MeetingRecord[] = []
 ): Promise<MeetingRecord[]> {
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) {
+  if (isStaticBackendHost()) {
     return fallbackMeetings.filter((m) => m.shareEnabled && m.shareToken);
   }
   const headers = await getFirebaseAuthHeaders();
@@ -406,29 +400,21 @@ export async function revokeMeetingShareApi(
 }
 
 export async function deleteMeetingServerApi(meetingId: string): Promise<void> {
-  if (!auth?.currentUser) return;
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) return;
+  if (!auth?.currentUser || isStaticBackendHost()) return;
   const headers = await getFirebaseAuthHeaders();
-  const res = await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
+  await fetch(`/api/meetings/${encodeURIComponent(meetingId)}`, {
     method: "DELETE",
     headers,
   });
-  if (res.status === 405 || res.status === 404) {
-    markStaticBackendHost();
-  }
 }
 
 export async function deleteAllMeetingsServerApi(): Promise<void> {
-  if (!auth?.currentUser) return;
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) return;
+  if (!auth?.currentUser || isStaticBackendHost()) return;
   const headers = await getFirebaseAuthHeaders();
-  const res = await fetch("/api/meetings", {
+  await fetch("/api/meetings", {
     method: "DELETE",
     headers,
   });
-  if (res.status === 405 || res.status === 404) {
-    markStaticBackendHost();
-  }
 }
 
 export async function fetchSharedMeetingByTokenApi(
@@ -437,10 +423,6 @@ export async function fetchSharedMeetingByTokenApi(
   const fsMeeting = await fetchSharedMeetingFromFirestore(token);
   if (fsMeeting) {
     return fsMeeting;
-  }
-
-  if ((await ensureBackendMode()) === "static" || isStaticBackendHost()) {
-    throw new Error("This shared meeting note is unavailable or has been revoked.");
   }
 
   const res = await fetch(`/api/shared/${encodeURIComponent(token)}`);

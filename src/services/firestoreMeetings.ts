@@ -30,7 +30,6 @@ import type {
   MeetingRecord,
   TranscriptItem,
 } from "../types/meeting";
-import { isMeetingTombstoned } from "../utils/meetingDeletionStore";
 
 const INLINE_TRANSCRIPT_LIMIT = 80;
 
@@ -46,18 +45,71 @@ function normalizeMeetingStatus(raw: unknown): MeetingProcessingStatus {
   return "completed";
 }
 
+function normalizeActionItemForStorage(raw: any, index = 0): ActionItem {
+  const item: ActionItem = {
+    id: typeof raw?.id === "string" && raw.id.trim() ? raw.id.trim() : `act-${index + 1}`,
+    task: String(raw?.task || "").slice(0, 2000),
+    assignee: String(raw?.assignee || "Unassigned (not specified)").slice(0, 160),
+    deadline: String(raw?.deadline || "Not specified").slice(0, 160),
+    completed: Boolean(raw?.completed),
+  };
+  if (typeof raw?.role === "string" && raw.role.trim()) {
+    item.role = raw.role.trim().slice(0, 160);
+  }
+  if (typeof raw?.assignedBy === "string" && raw.assignedBy.trim()) {
+    item.assignedBy = raw.assignedBy.trim().slice(0, 160);
+  }
+  if (typeof raw?.assignedAt === "string" && raw.assignedAt.trim()) {
+    item.assignedAt = raw.assignedAt.trim().slice(0, 80);
+  }
+  if (typeof raw?.deadlineAt === "string" && raw.deadlineAt.trim()) {
+    item.deadlineAt = raw.deadlineAt.trim().slice(0, 80);
+  }
+  if (typeof raw?.completedAt === "string" && raw.completedAt.trim()) {
+    item.completedAt = raw.completedAt.trim().slice(0, 80);
+  }
+  if (typeof raw?.reminderSent === "boolean") {
+    item.reminderSent = raw.reminderSent;
+  }
+  if (typeof raw?.reminderSentToAssignee === "boolean") {
+    item.reminderSentToAssignee = raw.reminderSentToAssignee;
+  }
+  if (typeof raw?.reminderSentToAssigner === "boolean") {
+    item.reminderSentToAssigner = raw.reminderSentToAssigner;
+  }
+  if (typeof raw?.reminderSentAt === "string" && raw.reminderSentAt.trim()) {
+    item.reminderSentAt = raw.reminderSentAt.trim().slice(0, 80);
+  }
+  if (typeof raw?.uncertain === "boolean") {
+    item.uncertain = raw.uncertain;
+  }
+  return item;
+}
+
+function normalizeActionItems(rawList: unknown): ActionItem[] {
+  if (!Array.isArray(rawList)) return [];
+  return rawList.slice(0, 100).map((item, idx) => normalizeActionItemForStorage(item, idx));
+}
+
 export function buildSearchKeywords(meeting: {
   title: string;
   participants?: string[];
   keyTopics?: string[];
   decisions?: string[];
+  actionItems?: ActionItem[];
   summary?: string;
 }): string[] {
+  const actionTerms = (meeting.actionItems || []).flatMap((a) => [
+    a.assignee || "",
+    a.role || "",
+    a.assignedBy || "",
+  ]);
   const combined = [
     meeting.title || "",
     ...(meeting.participants || []),
     ...(meeting.keyTopics || []),
     ...(meeting.decisions || []),
+    ...actionTerms,
     (meeting.summary || "").slice(0, 600),
   ]
     .join(" ")
@@ -72,169 +124,53 @@ export function buildSearchKeywords(meeting: {
   return Array.from(new Set(words)).slice(0, 100);
 }
 
-const userProfileSyncLocks = new Map<string, Promise<void>>();
-
-function isPermissionDeniedError(err: unknown): boolean {
-  const code = String((err as any)?.code || "").toLowerCase();
-  const msg = String((err as any)?.message || err || "").toLowerCase();
-  return (
-    code.includes("permission-denied") ||
-    msg.includes("missing or insufficient permissions") ||
-    msg.includes("permission_denied")
-  );
-}
-
 export async function syncUserProfileToFirestore(
   fbUser: FirebaseUser,
   prefs?: {
     username?: string;
     autoSummarize?: boolean;
     defaultCaptureSource?: CaptureSource;
-    meetingsCount?: number;
-    storageUsedBytes?: number;
-    markLogin?: boolean;
   }
 ): Promise<void> {
-  const prev = userProfileSyncLocks.get(fbUser.uid) || Promise.resolve();
-  const next = prev
-    .catch(() => {})
-    .then(async () => {
-      const db = requireFirestoreInstance();
-      const userRef = doc(db, "users", fbUser.uid);
-      const path = `users/${fbUser.uid}`;
-      const username = (
-        prefs?.username?.trim() ||
-        fbUser.displayName?.trim() ||
-        fbUser.email?.split("@")[0]?.trim() ||
-        "User"
-      ).slice(0, 120);
-      const cleanEmail = (fbUser.email || "").toLowerCase().trim().slice(0, 254);
-      const todayUtc = new Date().toISOString().slice(0, 10);
+  const db = requireFirestoreInstance();
+  const userRef = doc(db, "users", fbUser.uid);
+  const path = `users/${fbUser.uid}`;
+  const username = (
+    prefs?.username ||
+    fbUser.displayName ||
+    fbUser.email?.split("@")[0] ||
+    "User"
+  )
+    .trim()
+    .slice(0, 120);
 
-      try {
-        const existingSnap = await getDoc(userRef);
-        if (!existingSnap.exists()) {
-          const fullCreatePayload = {
-            uid: fbUser.uid,
-            username,
-            email: cleanEmail,
-            autoSummarize: prefs?.autoSummarize ?? true,
-            defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
-            meetingsCount:
-              typeof prefs?.meetingsCount === "number"
-                ? Math.max(0, Math.floor(prefs.meetingsCount))
-                : 0,
-            storageUsedBytes:
-              typeof prefs?.storageUsedBytes === "number"
-                ? Math.max(0, Math.floor(prefs.storageUsedBytes))
-                : 0,
-            lastLoginAt: "Just now",
-            lastLoginAtMs: Date.now(),
-            isBanned: false,
-            aiTokensUsedToday: 0,
-            lastTokenResetDate: todayUtc,
-            createdAt: serverTimestamp(),
-            updatedAt: serverTimestamp(),
-          };
-          try {
-            await setDoc(userRef, fullCreatePayload);
-          } catch (createErr) {
-            if (!isPermissionDeniedError(createErr)) throw createErr;
-            // Fallback to core profile fields if Firestore Console still runs legacy rules
-            await setDoc(userRef, {
-              uid: fbUser.uid,
-              username,
-              email: cleanEmail,
-              autoSummarize: prefs?.autoSummarize ?? true,
-              defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
-              createdAt: serverTimestamp(),
-              updatedAt: serverTimestamp(),
-            });
-          }
-        } else {
-          const existingData = existingSnap.data();
-          const resolvedEmail = (
-            cleanEmail ||
-            String(existingData?.email || "").toLowerCase().trim()
-          ).slice(0, 254);
-          const shouldResetDaily =
-            typeof existingData?.lastTokenResetDate === "string" &&
-            existingData.lastTokenResetDate !== todayUtc;
-          const legacyEmail =
-            typeof existingData?.email === "string" && existingData.email.trim()
-              ? existingData.email.trim().slice(0, 254)
-              : resolvedEmail;
-
-          const coreUpdatePayload = {
-            username,
-            email: resolvedEmail,
-            ...(typeof prefs?.autoSummarize === "boolean"
-              ? { autoSummarize: prefs.autoSummarize }
-              : {}),
-            ...(prefs?.defaultCaptureSource
-              ? { defaultCaptureSource: prefs.defaultCaptureSource }
-              : {}),
-            updatedAt: serverTimestamp(),
-          };
-
-          const legacyFallbackUpdatePayload = {
-            username,
-            email: legacyEmail,
-            ...(typeof prefs?.autoSummarize === "boolean"
-              ? { autoSummarize: prefs.autoSummarize }
-              : typeof existingData?.autoSummarize !== "boolean"
-              ? { autoSummarize: true }
-              : {}),
-            ...(prefs?.defaultCaptureSource
-              ? { defaultCaptureSource: prefs.defaultCaptureSource }
-              : !existingData?.defaultCaptureSource
-              ? { defaultCaptureSource: "microphone" as CaptureSource }
-              : {}),
-            updatedAt: serverTimestamp(),
-          };
-
-          const fullUpdatePayload = {
-            ...coreUpdatePayload,
-            ...(typeof prefs?.meetingsCount === "number"
-              ? { meetingsCount: Math.max(0, Math.floor(prefs.meetingsCount)) }
-              : {}),
-            ...(typeof prefs?.storageUsedBytes === "number"
-              ? { storageUsedBytes: Math.max(0, Math.floor(prefs.storageUsedBytes)) }
-              : {}),
-            ...(prefs?.markLogin
-              ? {
-                  lastLoginAt: "Just now",
-                  lastLoginAtMs: Date.now(),
-                }
-              : {}),
-            ...(shouldResetDaily
-              ? {
-                  aiTokensUsedToday: 0,
-                  lastTokenResetDate: todayUtc,
-                }
-              : {}),
-          };
-
-          try {
-            await updateDoc(userRef, fullUpdatePayload);
-          } catch (updateErr) {
-            if (!isPermissionDeniedError(updateErr)) throw updateErr;
-            // Fallback to core profile fields if Firestore Console still runs legacy rules
-            await updateDoc(userRef, legacyFallbackUpdatePayload);
-          }
-        }
-      } catch (err) {
-        handleFirestoreError(err, OperationType.WRITE, path);
-      }
-    });
-
-  userProfileSyncLocks.set(fbUser.uid, next);
   try {
-    await next;
-  } finally {
-    if (userProfileSyncLocks.get(fbUser.uid) === next) {
-      userProfileSyncLocks.delete(fbUser.uid);
+    const existingSnap = await getDoc(userRef);
+    if (!existingSnap.exists()) {
+      await setDoc(userRef, {
+        uid: fbUser.uid,
+        username,
+        email: (fbUser.email || "").slice(0, 254),
+        autoSummarize: prefs?.autoSummarize ?? true,
+        defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(userRef, {
+        username,
+        email: (fbUser.email || "").slice(0, 254),
+        ...(typeof prefs?.autoSummarize === "boolean"
+          ? { autoSummarize: prefs.autoSummarize }
+          : {}),
+        ...(prefs?.defaultCaptureSource
+          ? { defaultCaptureSource: prefs.defaultCaptureSource }
+          : {}),
+        updatedAt: serverTimestamp(),
+      });
     }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 
@@ -259,7 +195,7 @@ export function mapFirestoreDocToMeeting(
     summary: data.summary || "",
     keyTopics: Array.isArray(data.keyTopics) ? data.keyTopics : [],
     decisions: Array.isArray(data.decisions) ? data.decisions : [],
-    actionItems: Array.isArray(data.actionItems) ? data.actionItems : [],
+    actionItems: normalizeActionItems(data.actionItems),
     sentiment: data.sentiment || "Productive",
     captureSource: source,
     keyPoints: Array.isArray(data.keyPoints) ? data.keyPoints : [],
@@ -344,9 +280,6 @@ export async function saveMeetingToFirestore(
   uid: string,
   meeting: MeetingRecord
 ): Promise<void> {
-  if (isMeetingTombstoned(meeting.id)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const meetingPath = `users/${uid}/meetings/${meeting.id}`;
   const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
@@ -374,7 +307,7 @@ export async function saveMeetingToFirestore(
     decisions: (meeting.decisions || []).slice(0, 60),
     unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
     uncertainties: (meeting.uncertainties || []).slice(0, 40),
-    actionItems: (meeting.actionItems || []).slice(0, 100),
+    actionItems: normalizeActionItems(meeting.actionItems),
     transcript: inlineTranscript,
     transcriptInSubcollection: storeInSubcollection,
     transcriptSegmentCount: fullTranscript.length,
@@ -415,12 +348,8 @@ export async function updateMeetingReportInFirestore(
   uid: string,
   meeting: MeetingRecord
 ): Promise<void> {
-  if (isMeetingTombstoned(meeting.id)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
-  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   const fullTranscript = meeting.transcript || [];
   const storeInSubcollection = fullTranscript.length > INLINE_TRANSCRIPT_LIMIT;
   const inlineTranscript = storeInSubcollection
@@ -428,16 +357,7 @@ export async function updateMeetingReportInFirestore(
     : fullTranscript;
 
   try {
-    const existingSnap = await getDoc(meetingRef).catch(() => null);
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
-    if (existingSnap && !existingSnap.exists()) {
-      await saveMeetingToFirestore(uid, meeting);
-      return;
-    }
-
-    await updateDoc(meetingRef, {
+    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
       status: normalizeMeetingStatus(meeting.status),
       processingError: (meeting.processingError || "").slice(0, 1000),
       summary: (meeting.summary || "").slice(0, 25000),
@@ -446,7 +366,7 @@ export async function updateMeetingReportInFirestore(
       decisions: (meeting.decisions || []).slice(0, 60),
       unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
       uncertainties: (meeting.uncertainties || []).slice(0, 40),
-      actionItems: (meeting.actionItems || []).slice(0, 100),
+      actionItems: normalizeActionItems(meeting.actionItems),
       sentiment: (meeting.sentiment || "Productive").slice(0, 64),
       participants: (meeting.participants || []).slice(0, 50),
       transcript: inlineTranscript,
@@ -456,21 +376,9 @@ export async function updateMeetingReportInFirestore(
       updatedAt: serverTimestamp(),
     });
   } catch (err: any) {
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
     if (err?.code === "not-found") {
       await saveMeetingToFirestore(uid, meeting);
       return;
-    }
-    if (err?.code === "permission-denied") {
-      const verifySnap = await getDoc(meetingRef).catch(() => null);
-      if (verifySnap && !verifySnap.exists()) {
-        if (!isMeetingTombstoned(meeting.id)) {
-          await saveMeetingToFirestore(uid, meeting);
-        }
-        return;
-      }
     }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -480,44 +388,15 @@ export async function updateMeetingTitleInFirestore(
   uid: string,
   meeting: MeetingRecord
 ): Promise<void> {
-  if (isMeetingTombstoned(meeting.id)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
-  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   try {
-    const existingSnap = await getDoc(meetingRef).catch(() => null);
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
-    if (existingSnap && !existingSnap.exists()) {
-      await saveMeetingToFirestore(uid, meeting);
-      return;
-    }
-
-    await updateDoc(meetingRef, {
+    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), {
       title: (meeting.title || "Untitled Meeting").slice(0, 200),
       searchKeywords: buildSearchKeywords(meeting),
       updatedAt: serverTimestamp(),
     });
-  } catch (err: any) {
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
-    if (err?.code === "not-found") {
-      await saveMeetingToFirestore(uid, meeting);
-      return;
-    }
-    if (err?.code === "permission-denied") {
-      const verifySnap = await getDoc(meetingRef).catch(() => null);
-      if (verifySnap && !verifySnap.exists()) {
-        if (!isMeetingTombstoned(meeting.id)) {
-          await saveMeetingToFirestore(uid, meeting);
-        }
-        return;
-      }
-    }
+  } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -614,25 +493,14 @@ export async function updateMeetingActionItemsInFirestore(
   meetingId: string,
   actionItems: ActionItem[]
 ): Promise<void> {
-  if (isMeetingTombstoned(meetingId)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meetingId}`;
-  const meetingRef = doc(db, "users", uid, "meetings", meetingId);
   try {
-    const existingSnap = await getDoc(meetingRef).catch(() => null);
-    if ((existingSnap && !existingSnap.exists()) || isMeetingTombstoned(meetingId)) {
-      return;
-    }
-    await updateDoc(meetingRef, {
-      actionItems: actionItems.slice(0, 100),
+    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
+      actionItems: normalizeActionItems(actionItems),
       updatedAt: serverTimestamp(),
     });
   } catch (err) {
-    if (isMeetingTombstoned(meetingId)) {
-      return;
-    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -643,30 +511,13 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
   transcript: TranscriptItem[],
   participants: string[]
 ): Promise<void> {
-  if (isMeetingTombstoned(meeting.id)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meeting.id}`;
-  const meetingRef = doc(db, "users", uid, "meetings", meeting.id);
   try {
-    const existingSnap = await getDoc(meetingRef).catch(() => null);
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
-    if (existingSnap && !existingSnap.exists()) {
-      await saveMeetingToFirestore(uid, {
-        ...meeting,
-        transcript,
-        participants,
-      });
-      return;
-    }
-
     const updatePayload: Record<string, unknown> = {
       transcript: transcript.slice(0, INLINE_TRANSCRIPT_LIMIT),
       participants: participants.slice(0, 50),
-      actionItems: (meeting.actionItems || []).slice(0, 100),
+      actionItems: normalizeActionItems(meeting.actionItems),
       summary: (meeting.summary || "").slice(0, 25000),
       decisions: (meeting.decisions || []).slice(0, 60),
       keyPoints: (meeting.keyPoints || []).slice(0, 60),
@@ -679,7 +530,7 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
       updatePayload.speakerMappings = meeting.speakerMappings;
     }
 
-    await updateDoc(meetingRef, updatePayload);
+    await updateDoc(doc(db, "users", uid, "meetings", meeting.id), updatePayload);
 
     if (meeting.transcriptInSubcollection) {
       const segSnap = await getDocs(
@@ -718,9 +569,6 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
       }
     }
   } catch (err: any) {
-    if (isMeetingTombstoned(meeting.id)) {
-      return;
-    }
     if (err?.code === "not-found") {
       await saveMeetingToFirestore(uid, {
         ...meeting,
@@ -728,19 +576,6 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
         participants,
       });
       return;
-    }
-    if (err?.code === "permission-denied") {
-      const verifySnap = await getDoc(meetingRef).catch(() => null);
-      if (verifySnap && !verifySnap.exists()) {
-        if (!isMeetingTombstoned(meeting.id)) {
-          await saveMeetingToFirestore(uid, {
-            ...meeting,
-            transcript,
-            participants,
-          });
-        }
-        return;
-      }
     }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -754,39 +589,16 @@ export async function updateMeetingShareInFirestore(
   sharedAt: string,
   fallbackMeeting?: MeetingRecord
 ): Promise<void> {
-  if (isMeetingTombstoned(meetingId)) {
-    return;
-  }
   const db = requireFirestoreInstance();
   const path = `users/${uid}/meetings/${meetingId}`;
-  const meetingRef = doc(db, "users", uid, "meetings", meetingId);
   try {
-    const existingSnap = await getDoc(meetingRef).catch(() => null);
-    if (isMeetingTombstoned(meetingId)) {
-      return;
-    }
-    if (existingSnap && !existingSnap.exists()) {
-      if (fallbackMeeting) {
-        await saveMeetingToFirestore(uid, {
-          ...fallbackMeeting,
-          shareEnabled,
-          shareToken,
-          sharedAt,
-        });
-      }
-      return;
-    }
-
-    await updateDoc(meetingRef, {
+    await updateDoc(doc(db, "users", uid, "meetings", meetingId), {
       shareEnabled,
       shareToken,
       sharedAt,
       updatedAt: serverTimestamp(),
     });
   } catch (err: any) {
-    if (isMeetingTombstoned(meetingId)) {
-      return;
-    }
     if (err?.code === "not-found" && fallbackMeeting) {
       await saveMeetingToFirestore(uid, {
         ...fallbackMeeting,
@@ -795,20 +607,6 @@ export async function updateMeetingShareInFirestore(
         sharedAt,
       });
       return;
-    }
-    if (err?.code === "permission-denied" && fallbackMeeting) {
-      const verifySnap = await getDoc(meetingRef).catch(() => null);
-      if (verifySnap && !verifySnap.exists()) {
-        if (!isMeetingTombstoned(meetingId)) {
-          await saveMeetingToFirestore(uid, {
-            ...fallbackMeeting,
-            shareEnabled,
-            shareToken,
-            sharedAt,
-          });
-        }
-        return;
-      }
     }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
@@ -840,7 +638,7 @@ export async function publishSharedMeetingSnapshot(
     decisions: (meeting.decisions || []).slice(0, 60),
     unresolvedQuestions: (meeting.unresolvedQuestions || []).slice(0, 40),
     uncertainties: (meeting.uncertainties || []).slice(0, 40),
-    actionItems: (meeting.actionItems || []).slice(0, 100),
+    actionItems: normalizeActionItems(meeting.actionItems),
     transcript: (meeting.transcript || []).slice(0, 500),
     sentiment: (meeting.sentiment || "Productive").slice(0, 64),
   };
@@ -909,7 +707,7 @@ export async function uploadMeetingRecordingToStorage(
   recordingMimeType: string;
   recordingSizeBytes: number;
 } | null> {
-  if (!storage || !blob || blob.size === 0 || isMeetingTombstoned(meetingId)) return null;
+  if (!storage || !blob || blob.size === 0) return null;
   const cleanMime = (mimeType || blob.type || "audio/webm").split(";")[0].trim();
   const ext = cleanMime.includes("mp4")
     ? "m4a"

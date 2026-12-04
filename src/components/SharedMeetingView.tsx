@@ -18,6 +18,7 @@ import {
   Star,
   Sun,
   Eye,
+  XCircle,
 } from "lucide-react";
 import { BrandMark } from "./BrandMark";
 import { SpeakerPill } from "./SpeakerPill";
@@ -27,6 +28,10 @@ import {
   exportMeetingToPdf,
   previewPdfMeetingData,
 } from "../utils/exportMeetingPdf";
+import {
+  formatActionDateTime,
+  getActionItemDeadlineStatus,
+} from "../utils/actionItemUtils";
 
 interface SharedMeetingViewProps {
   token: string;
@@ -387,34 +392,89 @@ ${m.transcript
                   </p>
                 ) : (
                   <ul className="space-y-2.5 text-xs">
-                    {meeting.actionItems.map((act) => (
-                      <li key={act.id} className="space-y-0.5">
-                        <p
-                          className={`font-medium ${
-                            act.completed
-                              ? "line-through text-zinc-400"
-                              : "text-zinc-900 dark:text-zinc-100"
-                          }`}
-                        >
-                          [{act.completed ? "Done" : "Open"}] {act.task}
-                        </p>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-1.5">
-                          <span>@{act.assignee} {act.role ? `(${act.role})` : ""}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="font-mono tabular-nums">{act.deadline}</span>
-                          {act.deadlineAt && new Date().getTime() > new Date(act.deadlineAt).getTime() && (
-                            <>
-                              <span aria-hidden="true">·</span>
-                              {act.completed ? (
-                                <span className="text-emerald-600 dark:text-emerald-400 font-medium">✅ Completed</span>
-                              ) : (
-                                <span className="text-rose-600 dark:text-rose-400 font-medium">❌ Overdue</span>
-                              )}
-                            </>
-                          )}
-                        </p>
-                      </li>
-                    ))}
+                    {meeting.actionItems.map((act) => {
+                      const dlStatus = getActionItemDeadlineStatus(act);
+                      return (
+                        <li key={act.id} className="space-y-0.5">
+                          <div className="flex items-start gap-1.5">
+                            {dlStatus === "completed" || dlStatus === "completed_after_deadline" ? (
+                              <CheckCircle2
+                                className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                                aria-label="Completed"
+                              />
+                            ) : dlStatus === "overdue" ? (
+                              <XCircle
+                                className="w-3.5 h-3.5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5"
+                                aria-label="Missed deadline"
+                              />
+                            ) : null}
+                            <p
+                              className={`font-medium ${
+                                act.completed
+                                  ? "line-through text-zinc-400"
+                                  : "text-zinc-900 dark:text-zinc-100"
+                              }`}
+                            >
+                              {act.task}
+                            </p>
+                          </div>
+                          <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-1.5">
+                            <span>@{act.assignee}</span>
+                            {act.role && act.role !== "Not specified" && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Role: {act.role}</span>
+                              </>
+                            )}
+                            {act.assignedBy && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>By: {act.assignedBy}</span>
+                              </>
+                            )}
+                            {act.assignedAt && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="font-mono tabular-nums">
+                                  Assigned: {formatActionDateTime(act.assignedAt)}
+                                </span>
+                              </>
+                            )}
+                            <span aria-hidden="true">·</span>
+                            <span className="font-mono tabular-nums">
+                              Due:{" "}
+                              {act.deadlineAt
+                                ? formatActionDateTime(act.deadlineAt)
+                                : act.deadline}
+                            </span>
+                            {dlStatus === "completed_after_deadline" && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-1 text-emerald-600 dark:text-emerald-400 font-medium">
+                                  <CheckCircle2 className="w-3 h-3" />
+                                  <span>Completed</span>
+                                </span>
+                              </>
+                            )}
+                            {dlStatus === "overdue" && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="inline-flex items-center gap-1 text-rose-600 dark:text-rose-400 font-medium">
+                                  <XCircle className="w-3 h-3" />
+                                  <span>Not Completed</span>
+                                </span>
+                              </>
+                            )}
+                            {act.reminderSentToAssignee && act.reminderSentToAssigner && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Reminder sent to both</span>
+                              </>
+                            )}
+                          </p>
+                        </li>
+                      );
+                    })}
                   </ul>
                 )}
               </section>

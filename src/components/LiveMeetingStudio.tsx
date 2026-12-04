@@ -1183,6 +1183,18 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                           </p>
                           <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-zinc-500 dark:text-zinc-400">
                             <span>@{act.assignee}</span>
+                            {act.role && act.role !== "Not specified" && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>Role: {act.role}</span>
+                              </>
+                            )}
+                            {act.assignedBy && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span>By: {act.assignedBy}</span>
+                              </>
+                            )}
                             <span aria-hidden="true">·</span>
                             <span className="font-mono tabular-nums">{act.deadline}</span>
                             {act.uncertain && (

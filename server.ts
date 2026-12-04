@@ -355,7 +355,7 @@ export async function createAppServer(options?: {
 
   app.post("/api/gemini/summarize", requireAuth, aiRateLimit, async (req, res) => {
     try {
-      const { title, transcript, participants } = req.body;
+      const { title, transcript, participants, meetingEndedAtIso, timeZone } = req.body;
       if (!transcript || !Array.isArray(transcript) || transcript.length === 0) {
         return res.status(400).json({ error: "Transcript is empty or missing." });
       }
@@ -364,6 +364,8 @@ export async function createAppServer(options?: {
         title: title || "Untitled Meeting",
         transcript,
         participants: Array.isArray(participants) ? participants : [],
+        meetingEndedAtIso: typeof meetingEndedAtIso === "string" ? meetingEndedAtIso : undefined,
+        timeZone: typeof timeZone === "string" ? timeZone : undefined,
       });
 
       return res.json(report);

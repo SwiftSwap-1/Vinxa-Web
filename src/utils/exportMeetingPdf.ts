@@ -10,12 +10,19 @@ export interface PdfTranscriptItem {
   highlighted?: boolean;
 }
 
+import { formatActionDateTime, getActionItemDeadlineStatus } from "./actionItemUtils";
+
 export interface PdfActionItem {
   id: string;
   task: string;
   assignee: string;
+  role?: string;
+  assignedBy?: string;
+  assignedAt?: string;
   deadline: string;
+  deadlineAt?: string;
   completed: boolean;
+  completedAt?: string;
   uncertain?: boolean;
 }
 
@@ -318,18 +325,27 @@ export function buildMeetingPdfDoc(meeting: PdfMeetingData): jsPDF {
 
     for (let i = 0; i < meeting.actionItems.length; i++) {
       const item = meeting.actionItems[i];
-      const taskLabel = item.uncertain
-        ? `${item.task} [Needs confirmation]`
-        : item.task;
+      const dlStatus = getActionItemDeadlineStatus(item);
+      const rolePrefix =
+        item.role && item.role !== "Not specified" ? `[Role: ${item.role}] ` : "";
+      const assignMetaParts: string[] = [];
+      if (item.assignedBy) assignMetaParts.push(`By: ${item.assignedBy}`);
+      if (item.assignedAt) assignMetaParts.push(`Assigned: ${formatActionDateTime(item.assignedAt)}`);
+      const assignMeta = assignMetaParts.length > 0 ? ` (${assignMetaParts.join(" | ")})` : "";
+      const taskLabel = `${rolePrefix}${item.task}${assignMeta}${
+        item.uncertain ? " [Needs confirmation]" : ""
+      }`;
       const taskLines = doc.splitTextToSize(sanitizePdfText(taskLabel), contentWidth - 92);
       const assigneeLines = doc.splitTextToSize(
         sanitizePdfText(item.assignee || "Unassigned"),
         32
       );
-      const dueLines = doc.splitTextToSize(
-        sanitizePdfText(item.deadline || "Not specified"),
-        28
-      );
+      const dueStr = item.deadlineAt
+        ? `${formatActionDateTime(item.deadlineAt)}${
+            item.deadline && item.deadline !== "Not specified" ? ` (${item.deadline})` : ""
+          }`
+        : item.deadline || "Not specified";
+      const dueLines = doc.splitTextToSize(sanitizePdfText(dueStr), 28);
       const rowLines = Math.max(taskLines.length, assigneeLines.length, dueLines.length);
       const rowHeight = Math.max(8, rowLines * 4.4 + 4);
 
@@ -343,9 +359,12 @@ export function buildMeetingPdfDoc(meeting: PdfMeetingData): jsPDF {
 
       doc.setFont("helvetica", "bold");
       doc.setFontSize(7.5);
-      if (item.completed) {
+      if (dlStatus === "completed" || dlStatus === "completed_after_deadline") {
         doc.setTextColor(...palette.emerald);
         doc.text("DONE", margin + 3, y + 5.2);
+      } else if (dlStatus === "overdue") {
+        doc.setTextColor(225, 29, 72);
+        doc.text("OVERDUE", margin + 3, y + 5.2);
       } else {
         doc.setTextColor(...palette.amber);
         doc.text("OPEN", margin + 3, y + 5.2);
