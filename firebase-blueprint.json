@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Private user workspace profile and recording preferences.",
+      "description": "User workspace profile, live activity counters, moderation status, and AI daily token allocation.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -10,10 +10,66 @@
         "email": { "type": "string", "maxLength": 254 },
         "autoSummarize": { "type": "boolean" },
         "defaultCaptureSource": { "type": "string", "enum": ["tab", "microphone"] },
+        "meetingsCount": { "type": "number" },
+        "storageUsedBytes": { "type": "number" },
+        "lastLoginAt": { "type": "string", "maxLength": 80 },
+        "lastLoginAtMs": { "type": "number" },
+        "isBanned": { "type": "boolean" },
+        "aiTokenLimitDaily": { "type": "number" },
+        "hasCustomAiLimit": { "type": "boolean" },
+        "aiLimitUpdatedAtMs": { "type": "number" },
+        "aiTokensUsedToday": { "type": "number" },
+        "lastTokenResetDate": { "type": "string", "maxLength": 24 },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "username", "email", "createdAt", "updatedAt"]
+    },
+    "SystemAiConfig": {
+      "title": "SystemAiConfig",
+      "description": "Non-PII system-wide daily AI token quota settings shared in real time with signed-in users.",
+      "type": "object",
+      "properties": {
+        "defaultUserDailyTokens": { "type": "number" },
+        "superAdminDailyTokens": { "type": "number" },
+        "tokensPerMessage": { "type": "number" },
+        "systemLimitUpdatedAtMs": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 254 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["defaultUserDailyTokens", "superAdminDailyTokens", "tokensPerMessage", "systemLimitUpdatedAtMs", "updatedAt"]
+    },
+    "SubAdmin": {
+      "title": "SubAdmin",
+      "description": "Delegated sub-administrator permission record keyed by lowercase email.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "appointedBy": { "type": "string", "maxLength": 254 },
+        "appointedAt": { "type": "string", "maxLength": 64 },
+        "permissions": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "email", "name", "appointedBy", "appointedAt", "permissions", "status", "updatedAt"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable administrative action audit entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetUser": { "type": "string", "maxLength": 254 },
+        "details": { "type": "string", "maxLength": 2000 },
+        "timestamp": { "type": "string", "maxLength": 64 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminEmail", "action", "details", "timestamp", "createdAtMs", "createdAt"]
     },
     "Meeting": {
       "title": "Meeting",
@@ -136,7 +192,19 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "User workspace profile scoped strictly to the owning UID."
+      "description": "User workspace profile, live activity counters, moderation status, and quota usage."
+    },
+    "/adminPortal/systemConfig": {
+      "schema": { "$ref": "#/entities/SystemAiConfig" },
+      "description": "System-wide AI token quota configuration synced to signed-in users."
+    },
+    "/subAdmins/{emailKey}": {
+      "schema": { "$ref": "#/entities/SubAdmin" },
+      "description": "Delegated sub-administrator records keyed by lowercase email."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Immutable audit log entries for administrative actions."
     },
     "/users/{userId}/meetings/{meetingId}": {
       "schema": { "$ref": "#/entities/Meeting" },

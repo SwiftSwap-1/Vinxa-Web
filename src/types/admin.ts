@@ -22,12 +22,38 @@ export interface PlatformUserRecord {
   username: string;
   createdAt: string;
   lastLoginAt: string;
+  lastLoginAtMs?: number;
   meetingsCount: number;
   storageUsedBytes: number;
   isBanned: boolean;
   aiTokenLimitDaily: number;
+  hasCustomAiLimit?: boolean;
+  aiLimitUpdatedAtMs?: number;
   aiTokensUsedToday: number;
+  lastTokenResetDate?: string;
   isSubAdmin?: boolean;
+}
+
+export interface SystemAiConfig {
+  defaultUserDailyTokens: number;
+  superAdminDailyTokens: number;
+  tokensPerMessage: number;
+  systemLimitUpdatedAtMs: number;
+  updatedBy?: string;
+}
+
+export interface UserLiveQuotaState {
+  uid?: string;
+  email: string;
+  username: string;
+  used: number;
+  limit: number;
+  remaining: number;
+  isBanned: boolean;
+  hasCustomAiLimit: boolean;
+  systemDefaultDailyTokens: number;
+  tokensPerMessage: number;
+  subAdminRecord?: SubAdminRecord | null;
 }
 
 export interface AuditLogEntry {
@@ -37,6 +63,7 @@ export interface AuditLogEntry {
   targetUser?: string;
   details: string;
   timestamp: string;
+  createdAtMs?: number;
 }
 
 export interface MailReasonTemplate {

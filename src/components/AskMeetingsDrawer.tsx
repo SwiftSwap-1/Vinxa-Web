@@ -26,10 +26,12 @@ import {
   type SavedMeeting,
 } from "../services/askMeetingsService";
 import {
-  consumeUserTokens,
+  consumeUserTokensFirestore,
   getUserAiUsage,
+  subscribeUserAccountQuotaState,
   TOKENS_PER_MESSAGE,
 } from "../services/adminStore";
+import type { UserLiveQuotaState } from "../types/admin";
 
 export interface MeetingHighlightFocus {
   timestamp?: string;
@@ -51,7 +53,9 @@ interface AskMeetingsDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   meetings: SavedMeeting[];
+  userUid?: string;
   userEmail?: string;
+  quotaState?: UserLiveQuotaState;
   onPrepareMeetings?: (targetMeetings: SavedMeeting[]) => Promise<SavedMeeting[]>;
   onOpenMeeting: (meetingId: string, focus?: MeetingHighlightFocus) => void;
   onStartMeeting: () => void;
@@ -134,7 +138,9 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   isOpen,
   onClose,
   meetings,
+  userUid,
   userEmail,
+  quotaState,
   onPrepareMeetings,
   onOpenMeeting,
   onStartMeeting,
@@ -146,19 +152,50 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   const [errorMsg, setErrorMsg] = useState("");
   const endRef = useRef<HTMLDivElement>(null);
 
-  // Live Token usage state
-  const [tokenUsage, setTokenUsage] = useState(() => getUserAiUsage(userEmail));
+  // Live Token usage state synced from Firestore + parent prop + local cache
+  const [tokenUsage, setTokenUsage] = useState(() => {
+    if (quotaState) {
+      return {
+        used: quotaState.used,
+        limit: quotaState.limit,
+        isBanned: quotaState.isBanned,
+        hasCustomAiLimit: quotaState.hasCustomAiLimit,
+        username: quotaState.username,
+      };
+    }
+    return getUserAiUsage(userEmail || userUid);
+  });
 
   useEffect(() => {
-    const refreshUsage = () => setTokenUsage(getUserAiUsage(userEmail));
-    refreshUsage();
+    if (quotaState) {
+      setTokenUsage({
+        used: quotaState.used,
+        limit: quotaState.limit,
+        isBanned: quotaState.isBanned,
+        hasCustomAiLimit: quotaState.hasCustomAiLimit,
+        username: quotaState.username,
+      });
+    }
+  }, [quotaState]);
+
+  useEffect(() => {
+    if (quotaState) return;
+    const unsub = subscribeUserAccountQuotaState(userUid, userEmail, (state) => {
+      setTokenUsage({
+        used: state.used,
+        limit: state.limit,
+        isBanned: state.isBanned,
+        hasCustomAiLimit: state.hasCustomAiLimit,
+        username: state.username,
+      });
+    });
+    const refreshUsage = () => setTokenUsage(getUserAiUsage(userEmail || userUid));
     window.addEventListener("vinxa_admin_sync", refreshUsage);
-    window.addEventListener("storage", refreshUsage);
     return () => {
+      unsub();
       window.removeEventListener("vinxa_admin_sync", refreshUsage);
-      window.removeEventListener("storage", refreshUsage);
     };
-  }, [userEmail, isOpen]);
+  }, [userUid, userEmail, isOpen, Boolean(quotaState)]);
 
   useEffect(() => {
     if (isOpen) {
@@ -313,8 +350,12 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
     const trimmed = rawQuestion.trim();
     if (!trimmed || loading) return;
 
-    // Check token quota & deduct 10 tokens per message
-    const tokenResult = consumeUserTokens(userEmail, TOKENS_PER_MESSAGE);
+    // Check token quota & atomically deduct 10 tokens per message in Firestore
+    const tokenResult = await consumeUserTokensFirestore(
+      userUid,
+      userEmail,
+      TOKENS_PER_MESSAGE
+    );
     if (!tokenResult.allowed) {
       setErrorMsg(
         tokenResult.error ||
@@ -322,7 +363,11 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
       );
       return;
     }
-    setTokenUsage(getUserAiUsage(userEmail));
+    setTokenUsage((prev) => ({
+      ...prev,
+      used: tokenResult.used,
+      limit: tokenResult.limit,
+    }));
 
     const targetPool = scopedMeetings.length > 0 ? scopedMeetings : meetings;
 
@@ -405,8 +450,19 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
                     {meetings.length} {meetings.length === 1 ? "meeting" : "meetings"} ·{" "}
                     {totalHighlightsCount} highlights
                   </p>
-                  <span className="text-[10px] px-2 py-0.5 rounded-full font-mono font-medium bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border border-indigo-500/20 whitespace-nowrap">
-                    ⚡ {Math.max(0, tokenUsage.limit - tokenUsage.used)} / {tokenUsage.limit} tokens
+                  <span
+                    className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-medium border whitespace-nowrap ${
+                      tokenUsage.isBanned || tokenUsage.used >= tokenUsage.limit
+                        ? "bg-rose-500/10 text-rose-600 dark:text-rose-400 border-rose-500/25"
+                        : "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 border-indigo-500/20"
+                    }`}
+                    title={
+                      tokenUsage.hasCustomAiLimit
+                        ? "Custom daily AI limit set by administrator"
+                        : "System-wide daily AI limit"
+                    }
+                  >
+                    {Math.max(0, tokenUsage.limit - tokenUsage.used)} / {tokenUsage.limit} tokens
                   </span>
                 </div>
               </div>

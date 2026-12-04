@@ -1,15 +1,96 @@
 const DEFAULT_AI_WORKER_URL = "https://vinxa-ai.ayushgupt640.workers.dev";
+const STATIC_HOST_STORAGE_PREFIX = "vinxa_backend_mode:";
 
 let staticHostDetected = false;
+let backendProbePromise: Promise<"fullstack" | "static"> | null = null;
+
+function getStorageKey(): string {
+  if (typeof window === "undefined") return "";
+  return `${STATIC_HOST_STORAGE_PREFIX}${window.location.host}`;
+}
 
 export function isStaticBackendHost(): boolean {
-  return typeof window !== "undefined" && staticHostDetected;
+  if (typeof window === "undefined") return false;
+  if (staticHostDetected) return true;
+  try {
+    if (window.sessionStorage?.getItem(getStorageKey()) === "static") {
+      staticHostDetected = true;
+      return true;
+    }
+  } catch {}
+  return false;
 }
 
 export function markStaticBackendHost(): void {
   if (typeof window !== "undefined") {
     staticHostDetected = true;
+    try {
+      window.sessionStorage?.setItem(getStorageKey(), "static");
+    } catch {}
   }
+}
+
+export async function ensureBackendMode(): Promise<"fullstack" | "static"> {
+  if (typeof window === "undefined") {
+    return "fullstack";
+  }
+  if (isStaticBackendHost()) {
+    return "static";
+  }
+  try {
+    const cached = window.sessionStorage?.getItem(getStorageKey());
+    if (cached === "fullstack") return "fullstack";
+    if (cached === "static") {
+      staticHostDetected = true;
+      return "static";
+    }
+  } catch {}
+
+  if (!backendProbePromise) {
+    backendProbePromise = (async () => {
+      try {
+        const controller =
+          typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller
+          ? setTimeout(() => controller.abort(), 3500)
+          : null;
+        try {
+          const res = await fetch("/api/health", {
+            method: "GET",
+            headers: { Accept: "application/json" },
+            ...(controller ? { signal: controller.signal } : {}),
+          });
+          const rawText = await res.text();
+          const trimmed = rawText.trim();
+          const contentType = (res.headers.get("content-type") || "").toLowerCase();
+
+          if (
+            res.ok &&
+            trimmed &&
+            !trimmed.startsWith("<") &&
+            (contentType.includes("json") || trimmed.startsWith("{"))
+          ) {
+            try {
+              const data = JSON.parse(rawText);
+              if (data?.status === "ok" && data?.service === "Vinxa Live Server") {
+                try {
+                  window.sessionStorage?.setItem(getStorageKey(), "fullstack");
+                } catch {}
+                return "fullstack";
+              }
+            } catch {}
+          }
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      } catch {
+        // Network error / abort during health check falls back to static mode for this host
+      }
+      markStaticBackendHost();
+      return "static";
+    })();
+  }
+  return backendProbePromise;
 }
 
 export function isStaticHostResponse(status: number, rawText: string): boolean {
@@ -70,6 +151,10 @@ export async function postGeminiApi<T = any>(
 ): Promise<T> {
   const normalizedPath = apiPath.startsWith("/") ? apiPath : `/${apiPath}`;
   const serializedBody = JSON.stringify(payload);
+
+  if (typeof window !== "undefined" && workerBaseUrl && !isStaticBackendHost()) {
+    await ensureBackendMode();
+  }
 
   const shouldFallbackToWorker = (status: number, rawText: string, errMsg: string): boolean => {
     const trimmed = rawText.trim();
@@ -139,7 +224,7 @@ export async function postGeminiApi<T = any>(
 
   const timeoutSignal =
     typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-      ? AbortSignal.timeout(45000)
+      ? AbortSignal.timeout(20000)
       : undefined;
 
   let workerRes = await fetch(`${workerBaseUrl}${normalizedPath}`, {
@@ -149,10 +234,10 @@ export async function postGeminiApi<T = any>(
     ...(timeoutSignal ? { signal: timeoutSignal } : {}),
   });
   if (workerRes.status === 429 || workerRes.status === 502 || workerRes.status === 504) {
-    await new Promise((r) => setTimeout(r, 900));
+    await new Promise((r) => setTimeout(r, 500));
     const retrySignal =
       typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-        ? AbortSignal.timeout(45000)
+        ? AbortSignal.timeout(20000)
         : undefined;
     workerRes = await fetch(`${workerBaseUrl}${normalizedPath}`, {
       method: "POST",

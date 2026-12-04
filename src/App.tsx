@@ -85,8 +85,15 @@ import {
 import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
-import { SUPER_ADMIN_EMAILS } from "./types/admin";
-import { checkUserBanned, checkUserIsAdmin, syncCurrentSignedInUser } from "./services/adminStore";
+import { SUPER_ADMIN_EMAILS, type UserLiveQuotaState } from "./types/admin";
+import {
+  TOKENS_PER_MESSAGE,
+  checkUserBanned,
+  checkUserIsAdmin,
+  consumeUserTokensFirestore,
+  subscribeUserAccountQuotaState,
+  syncCurrentSignedInUser,
+} from "./services/adminStore";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -540,6 +547,8 @@ function VinxaApp() {
   const [settingsSuccess, setSettingsSuccess] = useState("");
   const [syncNotice, setSyncNotice] = useState("");
   const [isAccountBanned, setIsAccountBanned] = useState(false);
+  const [userQuotaState, setUserQuotaState] = useState<UserLiveQuotaState | null>(null);
+  const lastSyncedMeetingsCountRef = useRef<number | null>(null);
   const [autoSummarize, setAutoSummarize] = useState<boolean>(() => {
     const saved = localStorage.getItem("vinxa_auto_summarize");
     return saved ? JSON.parse(saved) : true;
@@ -652,22 +661,45 @@ function VinxaApp() {
   const [meetingsLoading, setMeetingsLoading] = useState(false);
 
   useEffect(() => {
-    if (!currentUser?.email) {
+    if (!currentUser?.uid) {
       setIsAccountBanned(false);
+      setUserQuotaState(null);
+      lastSyncedMeetingsCountRef.current = null;
       return;
     }
+
     syncCurrentSignedInUser(currentUser, meetings.length);
-    const checkBan = () => {
+    const unsubQuota = subscribeUserAccountQuotaState(
+      currentUser.uid,
+      currentUser.email,
+      (state) => {
+        setUserQuotaState(state);
+        setIsAccountBanned(state.isBanned);
+      }
+    );
+
+    const checkLocalBan = () => {
       setIsAccountBanned(checkUserBanned(currentUser.email));
     };
-    checkBan();
-    window.addEventListener("vinxa_admin_sync", checkBan);
-    window.addEventListener("storage", checkBan);
+    window.addEventListener("vinxa_admin_sync", checkLocalBan);
+
     return () => {
-      window.removeEventListener("vinxa_admin_sync", checkBan);
-      window.removeEventListener("storage", checkBan);
+      unsubQuota();
+      window.removeEventListener("vinxa_admin_sync", checkLocalBan);
     };
-  }, [currentUser?.email, meetings.length]);
+  }, [currentUser?.uid, currentUser?.email]);
+
+  // Keep Firestore user profile activity (meetingsCount) synced for Admin Panel in real time
+  useEffect(() => {
+    if (!authReady || !currentUser || !auth?.currentUser || !db || meetingsLoading) return;
+    syncCurrentSignedInUser(currentUser, meetings.length);
+    if (lastSyncedMeetingsCountRef.current === meetings.length) return;
+    lastSyncedMeetingsCountRef.current = meetings.length;
+    syncUserProfileToFirestore(auth.currentUser, {
+      username: currentUser.username,
+      meetingsCount: meetings.length,
+    }).catch(() => {});
+  }, [authReady, currentUser?.uid, meetings.length, meetingsLoading]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [retryingReport, setRetryingReport] = useState(false);
@@ -1491,6 +1523,7 @@ function VinxaApp() {
             username: displayUsername,
             autoSummarize,
             defaultCaptureSource,
+            markLogin: true,
           });
           setSyncNotice("");
         } catch (error) {
@@ -1974,6 +2007,12 @@ function VinxaApp() {
         signupPassword
       );
       await updateProfile(cred.user, { displayName: signupUsername.trim() });
+      syncUserProfileToFirestore(cred.user, {
+        username: signupUsername.trim(),
+        autoSummarize,
+        defaultCaptureSource,
+        markLogin: true,
+      }).catch(() => {});
       const analytics = getFirebaseAnalytics();
       if (analytics) {
         logEvent(analytics, "sign_up", { method: "email" });
@@ -4081,6 +4120,19 @@ ${
     e.preventDefault();
     if (!qaQuestion.trim() || !selectedMeeting) return;
 
+    const tokenResult = await consumeUserTokensFirestore(
+      currentUser?.uid,
+      currentUser?.email,
+      TOKENS_PER_MESSAGE
+    );
+    if (!tokenResult.allowed) {
+      setQaAnswer(
+        tokenResult.error ||
+          `Daily token quota exceeded. Each AI question uses ${TOKENS_PER_MESSAGE} tokens.`
+      );
+      return;
+    }
+
     setQaLoading(true);
     setQaAnswer("");
     try {
@@ -4567,8 +4619,12 @@ ${
     );
   }
 
-  const adminAuth = currentUser ? checkUserIsAdmin(currentUser.email) : { isAdmin: false };
-  const canAccessAdminPortal = adminAuth.isAdmin;
+  const adminAuth = currentUser
+    ? checkUserIsAdmin(currentUser.email)
+    : { isAdmin: false };
+  const canAccessAdminPortal =
+    adminAuth.isAdmin ||
+    Boolean(userQuotaState?.subAdminRecord && userQuotaState.subAdminRecord.status === "active");
 
   const navItems: Array<{
     id: WorkspaceView | "ask_meetings";
@@ -4731,13 +4787,49 @@ ${
         </nav>
 
         <div className="p-3 shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
-          <div className="px-2 py-1.5">
-            <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
-              {currentUser.username}
-            </p>
-            <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
-              {currentUser.email}
-            </p>
+          <div className="px-2 py-1.5 space-y-1.5">
+            <div>
+              <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                {currentUser.username}
+              </p>
+              <p className="text-[11px] text-zinc-500 dark:text-zinc-400 truncate">
+                {currentUser.email}
+              </p>
+            </div>
+            {userQuotaState && (
+              <button
+                type="button"
+                onClick={() => setShowAskMeetingsDrawer(true)}
+                className="w-full text-left pt-1 group"
+                title={
+                  userQuotaState.hasCustomAiLimit
+                    ? "Custom daily AI token limit set by admin"
+                    : "System-wide daily AI token limit"
+                }
+              >
+                <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-zinc-500 dark:text-zinc-400 group-hover:text-indigo-600 dark:group-hover:text-indigo-400 transition-colors">
+                  <span>AI Quota</span>
+                  <span>
+                    {userQuotaState.remaining} / {userQuotaState.limit}
+                  </span>
+                </div>
+                <div className="w-full h-1 bg-zinc-200 dark:bg-zinc-800 rounded-full overflow-hidden mt-1">
+                  <div
+                    className={`h-full transition-all ${
+                      userQuotaState.isBanned || userQuotaState.remaining <= 0
+                        ? "bg-rose-500"
+                        : "bg-indigo-600 dark:bg-indigo-500"
+                    }`}
+                    style={{
+                      width: `${Math.min(
+                        100,
+                        (userQuotaState.used / Math.max(1, userQuotaState.limit)) * 100
+                      )}%`,
+                    }}
+                  />
+                </div>
+              </button>
+            )}
           </div>
 
           <div className="flex items-center gap-1">
@@ -7095,6 +7187,38 @@ ${
                   </span>
                 </div>
 
+                {userQuotaState && (
+                  <div className="p-3.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="space-y-0.5">
+                      <div className="flex items-center gap-2">
+                        <span className="font-medium text-zinc-900 dark:text-zinc-100">
+                          Daily AI Token Allocation
+                        </span>
+                        <span
+                          className={`text-[10px] px-1.5 py-0.5 rounded font-medium ${
+                            userQuotaState.hasCustomAiLimit
+                              ? "bg-amber-500/15 text-amber-700 dark:text-amber-300"
+                              : "bg-indigo-500/10 text-indigo-600 dark:text-indigo-400"
+                          }`}
+                        >
+                          {userQuotaState.hasCustomAiLimit ? "Custom Account Limit" : "System-Wide Limit"}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {userQuotaState.tokensPerMessage} tokens per AI question · Resets daily at 00:00 UTC
+                      </p>
+                    </div>
+                    <div className="text-right font-mono tabular-nums">
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        {userQuotaState.remaining} / {userQuotaState.limit} remaining
+                      </div>
+                      <div className="text-[10px] text-zinc-500 dark:text-zinc-400">
+                        Used today: {userQuotaState.used} tokens
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <form onSubmit={handleUpdateAccount} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
@@ -7225,7 +7349,9 @@ ${
         isOpen={showAskMeetingsDrawer}
         onClose={() => setShowAskMeetingsDrawer(false)}
         meetings={askMeetingsArchive}
+        userUid={currentUser?.uid}
         userEmail={currentUser?.email}
+        quotaState={userQuotaState || undefined}
         onPrepareMeetings={prepareAskMeetingsArchive}
         onOpenMeeting={async (meetingId, focus) => {
           const foundInMem = meetings.find((m) => m.id === meetingId);

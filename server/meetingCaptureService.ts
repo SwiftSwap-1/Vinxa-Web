@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import type { WebSocket, WebSocketServer } from "ws";
 import type {
   AcousticFeatures,
@@ -9,6 +9,7 @@ import type {
   ServerWsMessage,
   TranscriptItem,
 } from "../src/types/meeting";
+import { sanitizeSummaryReport } from "../src/utils/taskUtils";
 import { getFirebaseAuthApiKey, verifyFirebaseBearerToken } from "./meetingsStore";
 
 export interface SpeakerVoiceProfile {
@@ -799,6 +800,16 @@ async function transcribeAudioChunkStreaming(
   return results;
 }
 
+function buildReasoningThinkingConfig(model: string) {
+  if (model === "gemini-4-hydrogen") {
+    return { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } };
+  }
+  if (model.startsWith("gemini-2.5-flash")) {
+    return { thinkingConfig: { thinkingBudget: 0 } };
+  }
+  return {};
+}
+
 async function generateLiveIntelligence(
   session: CaptureSessionState
 ): Promise<LiveIntelligence> {
@@ -813,7 +824,7 @@ async function generateLiveIntelligence(
     .map((t) => `[${t.timestamp}] ${t.speaker}: ${t.text}`)
     .join("\n");
 
-  const prompt = `Analyze this live meeting transcript excerpt and extract real-time structured intelligence.
+  const prompt = `Analyze this live meeting transcript excerpt (English, Hindi, or Hinglish) and extract real-time structured intelligence.
 
 Meeting Title: ${session.title}
 Detected Speakers: ${session.speakers.join(", ") || "Speaker 1"}
@@ -822,10 +833,10 @@ Transcript:
 ${transcriptText}
 
 Strict Grounding Rules:
-- Extract ONLY information explicitly supported by the transcript above.
+- Extract ONLY information explicitly supported by the transcript above. Return [] for any empty category.
 - Do NOT invent decisions, task owners, or deadlines.
 - Only include a decision if speakers clearly agreed or decided on it.
-- For emergingActionItems: if no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
+- Capture host/speaker task directives (e.g., "you have to do...", "please handle...", "make sure to...", "tume ye karna hai") in emergingActionItems with assignee, assignedBy, deadline, priority, sourceQuote, timestamp, and uncertain.`;
 
   const response = await withGeminiRetry(
     (model) =>
@@ -833,6 +844,7 @@ Strict Grounding Rules:
         model,
         contents: prompt,
         config: {
+          ...buildReasoningThinkingConfig(model),
           systemInstruction:
             "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, deadlines, or decisions not grounded in the transcript.",
           responseMimeType: "application/json",
@@ -850,7 +862,11 @@ Strict Grounding Rules:
                   properties: {
                     task: { type: Type.STRING },
                     assignee: { type: Type.STRING },
+                    assignedBy: { type: Type.STRING },
                     deadline: { type: Type.STRING },
+                    priority: { type: Type.STRING },
+                    sourceQuote: { type: Type.STRING },
+                    timestamp: { type: Type.STRING },
                     uncertain: { type: Type.BOOLEAN },
                   },
                   required: ["task", "assignee", "deadline", "uncertain"],
@@ -868,25 +884,27 @@ Strict Grounding Rules:
         },
       }),
     PRIMARY_REASONING_MODEL,
-    FALLBACK_REASONING_MODEL
+    FALLBACK_REASONING_MODEL,
+    1
   );
 
   const parsed = parseJsonObject(response.text || "{}");
+  const clean = sanitizeSummaryReport({
+    summary: "live",
+    keyTopics: parsed.topics,
+    keyPoints: parsed.keyPoints,
+    decisions: parsed.decisions,
+    unresolvedQuestions: parsed.unresolvedQuestions,
+    actionItems: parsed.emergingActionItems,
+    uncertainties: [],
+    sentiment: "Informational",
+  });
   return {
-    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 8) : [],
-    topics: Array.isArray(parsed.topics) ? parsed.topics.slice(0, 6) : [],
-    decisions: Array.isArray(parsed.decisions) ? parsed.decisions.slice(0, 8) : [],
-    unresolvedQuestions: Array.isArray(parsed.unresolvedQuestions)
-      ? parsed.unresolvedQuestions.slice(0, 8)
-      : [],
-    emergingActionItems: Array.isArray(parsed.emergingActionItems)
-      ? parsed.emergingActionItems.slice(0, 8).map((a: any) => ({
-          task: String(a?.task || "").trim(),
-          assignee: String(a?.assignee || "Unassigned (uncertain)").trim(),
-          deadline: String(a?.deadline || "Not specified").trim(),
-          uncertain: Boolean(a?.uncertain),
-        }))
-      : [],
+    keyPoints: clean.keyPoints.slice(0, 8),
+    topics: clean.keyTopics.slice(0, 6),
+    decisions: clean.decisions.slice(0, 8),
+    unresolvedQuestions: clean.unresolvedQuestions.slice(0, 8),
+    emergingActionItems: clean.actionItems.slice(0, 8),
     updatedAt: new Date().toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
@@ -911,9 +929,7 @@ export async function generateFinalMeetingReport(params: {
       decisions: [],
       unresolvedQuestions: [],
       actionItems: [],
-      uncertainties: [
-        "No spoken transcript was recorded, so decisions, owners, and deadlines could not be extracted.",
-      ],
+      uncertainties: [],
       sentiment: "Informational",
     };
   }
@@ -928,7 +944,7 @@ export async function generateFinalMeetingReport(params: {
     )
     .join("\n");
 
-  const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
+  const prompt = `Analyze the finalized meeting transcript below (English, Hindi, or Hinglish) and produce a strictly grounded meeting report.
 
 Meeting Title: ${params.title || "Untitled Meeting"}
 Speakers: ${
@@ -938,87 +954,94 @@ Speakers: ${
 Transcript:
 ${transcriptText}
 
-Strict Grounding Rules:
-1. Summary: Concise 2-5 sentence executive summary grounded strictly in what was actually said.
-2. Key Topics & Key Points: Only topics and discussion points directly evidenced in the transcript (prioritize [HIGHLIGHTED] moments when relevant).
-3. Key Decisions: ONLY include decisions clearly agreed upon or confirmed in the transcript. If none were explicitly decided, return an empty array [].
-4. Unresolved Questions: Open questions or unresolved points raised during the discussion.
-5. Action Items: Only tasks mentioned or committed to in the transcript.
-   - assignee: Name the responsible speaker/person ONLY if clearly supported by the transcript; otherwise set "Unassigned (not specified)" and mark uncertain=true.
-   - deadline: State the mentioned deadline ONLY if explicitly stated in the transcript; otherwise set "Not specified" and mark uncertain=true.
-6. Uncertainties: Explicitly note any unclear task ownership, unmentioned deadlines, tentative proposals, [UNCERTAIN SPEAKER] segments, or ambiguous details so readers know what needs confirmation.
-7. Sentiment: One word such as Productive, Strategic, Technical, Collaborative, Exploratory, or Urgent.`;
+Strict Rules (NEVER fabricate or add filler):
+1. summary: 2-4 sentence executive summary grounded strictly in what was said.
+2. keyTopics & keyPoints: Only topics and takeaways evidenced in the transcript (prioritize [HIGHLIGHTED] turns). Return [] if none.
+3. decisions: ONLY decisions clearly agreed upon in the transcript. Return [] if none were explicitly decided.
+4. unresolvedQuestions: Genuine open questions raised. Return [] if none.
+5. actionItems: Carefully capture EVERY task, assignment, follow-up, or host/speaker directive in English, Hindi, or Hinglish (e.g., "you have to do this task", "you need to...", "please send...", "make sure to...", "I'll handle...", "tume ye karna hai", "aapko ye complete karna hai"). Return [] if no tasks were spoken.
+   - task: Crisp actionable software task title.
+   - assignee: Person/speaker responsible or addressed, or "Unassigned (not specified)" with uncertain=true.
+   - assignedBy: Speaker who assigned or committed to this task.
+   - deadline: Stated deadline/date/time, or "Not specified" with uncertain=true.
+   - priority: "high" (urgent/today/ASAP/blocker), "low", or "medium".
+   - sourceQuote: Exact short verbatim quote from transcript showing this task.
+   - timestamp: Transcript timestamp where spoken.
+   - uncertain: true if owner or deadline is ambiguous/omitted.
+6. uncertainties: ONLY genuine ambiguities (unclear ownership, missing deadline on a task, or [UNCERTAIN SPEAKER] segments). Return [] if everything in the transcript is clear—NEVER output filler like "None" or "No uncertainties".
+7. sentiment: One word (Productive, Strategic, Technical, Collaborative, Informational, Urgent).`;
 
-  const response = await withGeminiRetry(
-    (model) =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            "You are an expert meeting analyst. Never invent decisions, task owners, or deadlines that are not supported by the transcript. Mark uncertain information explicitly.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
-              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-              decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              actionItems: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    task: { type: Type.STRING },
-                    assignee: { type: Type.STRING },
-                    deadline: { type: Type.STRING },
-                    uncertain: { type: Type.BOOLEAN },
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    setTimeout(() => {
+      const err = new Error(
+        "AI summary request timed out; please retry."
+      ) as Error & { status?: number };
+      err.status = 504;
+      reject(err);
+    }, 18000);
+  });
+
+  const response = await Promise.race([
+    withGeminiRetry(
+      (model) =>
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            ...buildReasoningThinkingConfig(model),
+            systemInstruction:
+              "You are a fast, expert meeting analyst. Extract tasks, host directives, and decisions strictly grounded in the transcript without inventing filler.",
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                actionItems: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      task: { type: Type.STRING },
+                      assignee: { type: Type.STRING },
+                      assignedBy: { type: Type.STRING },
+                      deadline: { type: Type.STRING },
+                      priority: { type: Type.STRING },
+                      sourceQuote: { type: Type.STRING },
+                      timestamp: { type: Type.STRING },
+                      uncertain: { type: Type.BOOLEAN },
+                    },
+                    required: ["task", "assignee", "deadline", "uncertain"],
                   },
-                  required: ["task", "assignee", "deadline", "uncertain"],
                 },
+                uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
+                sentiment: { type: Type.STRING },
               },
-              uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
-              sentiment: { type: Type.STRING },
+              required: [
+                "summary",
+                "keyTopics",
+                "keyPoints",
+                "decisions",
+                "unresolvedQuestions",
+                "actionItems",
+                "uncertainties",
+                "sentiment",
+              ],
             },
-            required: [
-              "summary",
-              "keyTopics",
-              "keyPoints",
-              "decisions",
-              "unresolvedQuestions",
-              "actionItems",
-              "uncertainties",
-              "sentiment",
-            ],
           },
-        },
-      }),
-    PRIMARY_REASONING_MODEL,
-    FALLBACK_REASONING_MODEL
-  );
+        }),
+      PRIMARY_REASONING_MODEL,
+      FALLBACK_REASONING_MODEL,
+      1
+    ),
+    timeoutPromise,
+  ]);
 
   const parsed = parseJsonObject(response.text || "{}");
-  return {
-    summary: String(parsed.summary || "").trim() || "Summary unavailable.",
-    keyTopics: Array.isArray(parsed.keyTopics) ? parsed.keyTopics : [],
-    keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
-    decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-    unresolvedQuestions: Array.isArray(parsed.unresolvedQuestions)
-      ? parsed.unresolvedQuestions
-      : [],
-    actionItems: Array.isArray(parsed.actionItems)
-      ? parsed.actionItems.map((a: any) => ({
-          task: String(a?.task || "").trim(),
-          assignee: String(a?.assignee || "Unassigned (not specified)").trim(),
-          deadline: String(a?.deadline || "Not specified").trim(),
-          uncertain: Boolean(a?.uncertain),
-        }))
-      : [],
-    uncertainties: Array.isArray(parsed.uncertainties) ? parsed.uncertainties : [],
-    sentiment: String(parsed.sentiment || "Productive").trim(),
-  };
+  return sanitizeSummaryReport(parsed);
 }
 
 function getOrCreateSession(

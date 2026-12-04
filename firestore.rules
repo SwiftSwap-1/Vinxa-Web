@@ -7,6 +7,7 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // --- Cross-Collection Request & Primitive Helpers ---
     function incoming() {
       return request.resource.data;
     }
@@ -19,282 +20,327 @@ service cloud.firestore {
       return request.auth != null;
     }
 
-    function isSuperAdmin() {
-      return isSignedIn() && (
-        request.auth.token.email == 'ayushgupt640@gmail.com' ||
-        request.auth.token.email == 'untitledworld9@gmail.com'
-      );
-    }
-
     function isOwner(userId) {
       return isSignedIn() && request.auth.uid == userId;
     }
 
+    function hasVerifiedEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email is string;
+    }
+
+    function callerEmailLower() {
+      return request.auth.token.email.lower();
+    }
+
+    function isSuperAdmin() {
+      return hasVerifiedEmail()
+        && callerEmailLower() in [
+          'ayushgupt640@gmail.com',
+          'untitledworld9@gmail.com'
+        ];
+    }
+
+    function isAnyActiveSubAdmin() {
+      return hasVerifiedEmail()
+        && exists(/databases/$(database)/documents/subAdmins/$(callerEmailLower()))
+        && get(/databases/$(database)/documents/subAdmins/$(callerEmailLower())).data.status == 'active';
+    }
+
+    function isActiveSubAdminWith(perm) {
+      return isAnyActiveSubAdmin()
+        && perm in get(/databases/$(database)/documents/subAdmins/$(callerEmailLower())).data.permissions;
+    }
+
     function isValidId(id) {
-      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
-    function isValidUserProfile(data, userId) {
-      return data.keys().hasAll(['uid', 'username', 'email', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly([
-          'uid',
-          'username',
-          'email',
-          'autoSummarize',
-          'defaultCaptureSource',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.uid == userId
-        && isValidId(data.uid)
-        && data.username is string
-        && data.username.size() >= 1
-        && data.username.size() <= 120
-        && data.email is string
-        && data.email.size() <= 254
-        && (!('autoSummarize' in data) || data.autoSummarize is bool)
-        && (!('defaultCaptureSource' in data) || data.defaultCaptureSource in ['tab', 'microphone'])
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isStr(val, maxLen) {
+      return val is string && val.size() <= maxLen;
     }
 
-    function isValidMeeting(data, userId, meetingId) {
-      return data.keys().hasAll([
-          'meetingId',
-          'ownerId',
-          'title',
-          'date',
-          'duration',
-          'recordingSource',
-          'status',
-          'participants',
-          'summary',
-          'decisions',
-          'actionItems',
-          'sentiment',
-          'createdAtMs',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.keys().hasOnly([
-          'meetingId',
-          'ownerId',
-          'title',
-          'date',
-          'duration',
-          'recordingSource',
-          'captureSource',
-          'status',
-          'processingError',
-          'speakerMappings',
-          'participants',
-          'summary',
-          'keyTopics',
-          'keyPoints',
-          'decisions',
-          'unresolvedQuestions',
-          'uncertainties',
-          'actionItems',
-          'transcript',
-          'transcriptInSubcollection',
-          'transcriptSegmentCount',
-          'sentiment',
-          'shareEnabled',
-          'shareToken',
-          'sharedAt',
-          'recordingPath',
-          'recordingMimeType',
-          'recordingSizeBytes',
-          'searchKeywords',
-          'createdAtMs',
-          'createdAt',
-          'updatedAt'
-        ])
-        && data.meetingId == meetingId
-        && data.ownerId == userId
-        && isValidId(data.meetingId)
-        && isValidId(data.ownerId)
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
-        && data.date is string && data.date.size() <= 80
-        && data.duration is string && data.duration.size() <= 32
-        && data.recordingSource in ['tab', 'microphone']
-        && (!('captureSource' in data) || data.captureSource in ['tab', 'microphone'])
-        && data.status in ['processing', 'completed', 'partial', 'failed']
-        && (!('processingError' in data) || (data.processingError is string && data.processingError.size() <= 1000))
-        && (!('speakerMappings' in data) || (data.speakerMappings is map && data.speakerMappings.size() <= 50))
-        && data.participants is list && data.participants.size() <= 50
-        && (data.participants.size() == 0 || data.participants[0] is string)
-        && data.summary is string && data.summary.size() <= 25000
-        && (!('keyTopics' in data) || (data.keyTopics is list && data.keyTopics.size() <= 40))
-        && (!('keyPoints' in data) || (data.keyPoints is list && data.keyPoints.size() <= 60))
-        && data.decisions is list && data.decisions.size() <= 60
-        && (!('unresolvedQuestions' in data) || (data.unresolvedQuestions is list && data.unresolvedQuestions.size() <= 40))
-        && (!('uncertainties' in data) || (data.uncertainties is list && data.uncertainties.size() <= 40))
-        && data.actionItems is list && data.actionItems.size() <= 100
-        && (!('transcript' in data) || (data.transcript is list && data.transcript.size() <= 150))
-        && (!('transcriptInSubcollection' in data) || data.transcriptInSubcollection is bool)
-        && (!('transcriptSegmentCount' in data) || (data.transcriptSegmentCount is number && data.transcriptSegmentCount >= 0))
-        && data.sentiment is string && data.sentiment.size() <= 64
-        && (!('shareEnabled' in data) || data.shareEnabled is bool)
-        && (!('shareToken' in data) || (data.shareToken is string && data.shareToken.size() <= 128))
-        && (!('sharedAt' in data) || (data.sharedAt is string && data.sharedAt.size() <= 80))
-        && (!('recordingPath' in data) || (data.recordingPath is string && data.recordingPath.size() <= 320))
-        && (!('recordingMimeType' in data) || (data.recordingMimeType is string && data.recordingMimeType.size() <= 120))
-        && (!('recordingSizeBytes' in data) || (data.recordingSizeBytes is number && data.recordingSizeBytes >= 0 && data.recordingSizeBytes <= 104857600))
-        && (!('searchKeywords' in data) || (data.searchKeywords is list && data.searchKeywords.size() <= 100))
-        && data.createdAtMs is number && data.createdAtMs > 0
-        && data.createdAt is timestamp
-        && data.updatedAt is timestamp;
+    function isNonEmptyStr(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
     }
 
-    function isValidTranscriptSegment(data, userId, meetingId) {
-      return data.keys().hasAll([
-          'segmentId',
-          'meetingId',
-          'ownerId',
-          'speakerId',
-          'text',
-          'timestamp',
-          'status',
-          'orderIndex',
-          'createdAt'
-        ])
-        && data.keys().hasOnly([
-          'segmentId',
-          'meetingId',
-          'ownerId',
-          'speakerId',
-          'text',
-          'timestamp',
-          'status',
-          'highlighted',
-          'orderIndex',
-          'createdAt'
-        ])
-        && data.ownerId == userId
-        && data.meetingId == meetingId
-        && isValidId(data.segmentId)
-        && isValidId(data.meetingId)
-        && isValidId(data.ownerId)
-        && data.speakerId is string && data.speakerId.size() >= 1 && data.speakerId.size() <= 100
-        && data.text is string && data.text.size() >= 1 && data.text.size() <= 8000
-        && data.timestamp is string && data.timestamp.size() <= 32
-        && data.status in ['final', 'system']
-        && (!('highlighted' in data) || data.highlighted is bool)
-        && data.orderIndex is number && data.orderIndex >= 0
-        && data.createdAt is timestamp;
+    function isListMax(val, maxLen) {
+      return val is list && val.size() <= maxLen;
     }
 
-    function isValidSharedMeeting(data, shareToken) {
-      return data.keys().hasAll([
-          'shareToken',
-          'meetingId',
-          'ownerId',
-          'shareEnabled',
-          'sharedAt',
-          'title',
-          'date',
-          'duration',
-          'participants',
-          'summary',
-          'decisions',
-          'actionItems',
-          'transcript',
-          'sentiment',
-          'createdAt'
-        ])
-        && data.keys().hasOnly([
-          'shareToken',
-          'meetingId',
-          'ownerId',
-          'shareEnabled',
-          'sharedAt',
-          'title',
-          'date',
-          'duration',
-          'recordingSource',
-          'participants',
-          'summary',
-          'keyTopics',
-          'keyPoints',
-          'decisions',
-          'unresolvedQuestions',
-          'uncertainties',
-          'actionItems',
-          'transcript',
-          'sentiment',
-          'createdAt'
-        ])
-        && data.shareToken == shareToken
-        && data.ownerId == request.auth.uid
-        && data.shareEnabled == true
-        && isValidId(data.shareToken)
-        && isValidId(data.meetingId)
-        && isValidId(data.ownerId)
-        && data.sharedAt is string && data.sharedAt.size() <= 80
-        && data.title is string && data.title.size() >= 1 && data.title.size() <= 200
-        && data.date is string && data.date.size() <= 80
-        && data.duration is string && data.duration.size() <= 32
-        && (!('recordingSource' in data) || data.recordingSource in ['tab', 'microphone'])
-        && data.participants is list && data.participants.size() <= 50
-        && data.summary is string && data.summary.size() <= 25000
-        && (!('keyTopics' in data) || (data.keyTopics is list && data.keyTopics.size() <= 40))
-        && (!('keyPoints' in data) || (data.keyPoints is list && data.keyPoints.size() <= 60))
-        && data.decisions is list && data.decisions.size() <= 60
-        && (!('unresolvedQuestions' in data) || (data.unresolvedQuestions is list && data.unresolvedQuestions.size() <= 40))
-        && (!('uncertainties' in data) || (data.uncertainties is list && data.uncertainties.size() <= 40))
-        && data.actionItems is list && data.actionItems.size() <= 100
-        && data.transcript is list && data.transcript.size() <= 500
-        && data.sentiment is string && data.sentiment.size() <= 64
-        && data.createdAt is timestamp;
+    function isOptStr(data, key, maxLen) {
+      return !(key in data) || isStr(data[key], maxLen);
     }
 
-    // Private User Profile
+    function isOptList(data, key, maxLen) {
+      return !(key in data) || isListMax(data[key], maxLen);
+    }
+
+    function isOptBool(data, key) {
+      return !(key in data) || data[key] is bool;
+    }
+
+    function isOptNumRange(data, key, minVal, maxVal) {
+      return !(key in data)
+        || (data[key] is number && data[key] >= minVal && data[key] <= maxVal);
+    }
+
+    function isCaptureSource(val) {
+      return val in ['tab', 'microphone'];
+    }
+
+    // --- User Profile, Quota & Moderation ---
     match /users/{userId} {
-      allow get: if isOwner(userId) && isValidId(userId);
-      allow list: if false;
-      allow create: if isOwner(userId)
-        && isValidId(userId)
-        && isValidUserProfile(incoming(), userId)
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
-      allow update: if isOwner(userId)
-        && isValidId(userId)
-        && isValidUserProfile(incoming(), userId)
-        && incoming().uid == existing().uid
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'username',
-          'email',
-          'autoSummarize',
-          'defaultCaptureSource',
-          'updatedAt'
-        ]);
-      allow delete: if isOwner(userId) && isValidId(userId);
+      function isProfileOwner() {
+        return isOwner(userId) && isValidId(userId);
+      }
 
-      // User-Scoped Private Meetings
-      match /meetings/{meetingId} {
-        allow get: if isOwner(userId) && isValidId(userId) && isValidId(meetingId);
-        allow list: if isOwner(userId);
-        allow create: if isOwner(userId)
-          && isValidId(userId)
-          && isValidId(meetingId)
-          && isValidMeeting(incoming(), userId, meetingId)
-          && incoming().createdAt == request.time
-          && incoming().updatedAt == request.time;
-        allow update: if isOwner(userId)
-          && isValidId(userId)
-          && isValidId(meetingId)
-          && isValidMeeting(incoming(), userId, meetingId)
-          && incoming().ownerId == existing().ownerId
-          && incoming().meetingId == existing().meetingId
+      function hasUserProfileKeys(data) {
+        return data.keys().hasAll(['uid', 'username', 'email', 'createdAt', 'updatedAt'])
+          && data.keys().hasOnly([
+            'uid',
+            'username',
+            'email',
+            'autoSummarize',
+            'defaultCaptureSource',
+            'meetingsCount',
+            'storageUsedBytes',
+            'lastLoginAt',
+            'lastLoginAtMs',
+            'isBanned',
+            'aiTokenLimitDaily',
+            'hasCustomAiLimit',
+            'aiLimitUpdatedAtMs',
+            'aiTokensUsedToday',
+            'lastTokenResetDate',
+            'createdAt',
+            'updatedAt'
+          ]);
+      }
+
+      function isValidUserProfile(data) {
+        return hasUserProfileKeys(data)
+          && data.uid == userId
+          && isNonEmptyStr(data.username, 120)
+          && isStr(data.email, 254)
+          && isOptBool(data, 'autoSummarize')
+          && (!('defaultCaptureSource' in data) || isCaptureSource(data.defaultCaptureSource))
+          && isOptNumRange(data, 'meetingsCount', 0, 1000000)
+          && isOptNumRange(data, 'storageUsedBytes', 0, 1099511627776)
+          && isOptStr(data, 'lastLoginAt', 80)
+          && isOptNumRange(data, 'lastLoginAtMs', 0, 9999999999999)
+          && isOptBool(data, 'isBanned')
+          && isOptNumRange(data, 'aiTokenLimitDaily', 0, 1000000)
+          && isOptBool(data, 'hasCustomAiLimit')
+          && isOptNumRange(data, 'aiLimitUpdatedAtMs', 0, 9999999999999)
+          && isOptNumRange(data, 'aiTokensUsedToday', 0, 1000000)
+          && isOptStr(data, 'lastTokenResetDate', 24)
+          && data.createdAt is timestamp
+          && data.updatedAt is timestamp;
+      }
+
+      function isSafeOwnerCreate(data) {
+        return (!('isBanned' in data) || data.isBanned == false)
+          && (!('hasCustomAiLimit' in data) || data.hasCustomAiLimit == false)
+          && !('aiTokenLimitDaily' in data)
+          && !('aiLimitUpdatedAtMs' in data)
+          && data.createdAt == request.time
+          && data.updatedAt == request.time;
+      }
+
+      function isAllowedOwnerProfileUpdate() {
+        return incoming().uid == existing().uid
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && (
-            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'updatedAt', 'searchKeywords']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['actionItems', 'updatedAt', 'searchKeywords']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly([
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'username',
+            'email',
+            'autoSummarize',
+            'defaultCaptureSource',
+            'meetingsCount',
+            'storageUsedBytes',
+            'lastLoginAt',
+            'lastLoginAtMs',
+            'aiTokensUsedToday',
+            'lastTokenResetDate',
+            'updatedAt'
+          ]);
+      }
+
+      function isAllowedAdminProfileUpdate() {
+        let changed = incoming().diff(existing()).affectedKeys();
+        let canBan = isSuperAdmin() || isActiveSubAdminWith('ban_users');
+        let canManageQuota = isSuperAdmin() || isActiveSubAdminWith('manage_ai_limits');
+        return (canBan || canManageQuota)
+          && incoming().uid == existing().uid
+          && incoming().email == existing().email
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && changed.hasOnly([
+            'isBanned',
+            'aiTokenLimitDaily',
+            'hasCustomAiLimit',
+            'aiLimitUpdatedAtMs',
+            'aiTokensUsedToday',
+            'lastTokenResetDate',
+            'updatedAt'
+          ])
+          && (!changed.hasAny(['isBanned']) || canBan)
+          && (!changed.hasAny([
+            'aiTokenLimitDaily',
+            'hasCustomAiLimit',
+            'aiLimitUpdatedAtMs',
+            'aiTokensUsedToday',
+            'lastTokenResetDate'
+          ]) || canManageQuota);
+      }
+
+      allow get: if isProfileOwner() || isSuperAdmin() || isActiveSubAdminWith('view_users');
+      allow list: if isSuperAdmin() || isActiveSubAdminWith('view_users');
+      allow create: if isValidId(userId)
+        && isProfileOwner()
+        && isValidUserProfile(incoming())
+        && isSafeOwnerCreate(incoming());
+      allow update: if isValidId(userId)
+        && resource != null
+        && isValidUserProfile(incoming())
+        && (
+          (isProfileOwner() && isAllowedOwnerProfileUpdate())
+          || isAllowedAdminProfileUpdate()
+        );
+      allow delete: if isValidId(userId)
+        && (isProfileOwner() || isSuperAdmin() || isActiveSubAdminWith('delete_data'));
+
+      // --- User-Scoped Private Meetings ---
+      match /meetings/{meetingId} {
+        function isMeetingOwner() {
+          return isOwner(userId) && isValidId(userId) && isValidId(meetingId);
+        }
+
+        function hasMeetingKeys(data) {
+          return data.keys().hasAll([
+              'meetingId',
+              'ownerId',
+              'title',
+              'date',
+              'duration',
+              'recordingSource',
+              'status',
+              'participants',
+              'summary',
+              'decisions',
+              'actionItems',
+              'sentiment',
+              'createdAtMs',
+              'createdAt',
+              'updatedAt'
+            ])
+            && data.keys().hasOnly([
+              'meetingId',
+              'ownerId',
+              'title',
+              'date',
+              'duration',
+              'recordingSource',
+              'captureSource',
+              'status',
+              'processingError',
+              'speakerMappings',
+              'participants',
+              'summary',
+              'keyTopics',
+              'keyPoints',
+              'decisions',
+              'unresolvedQuestions',
+              'uncertainties',
+              'actionItems',
+              'transcript',
+              'transcriptInSubcollection',
+              'transcriptSegmentCount',
+              'sentiment',
+              'shareEnabled',
+              'shareToken',
+              'sharedAt',
+              'recordingPath',
+              'recordingMimeType',
+              'recordingSizeBytes',
+              'searchKeywords',
+              'createdAtMs',
+              'createdAt',
+              'updatedAt'
+            ]);
+        }
+
+        function hasMeetingCore(data) {
+          return data.meetingId == meetingId
+            && data.ownerId == userId
+            && isNonEmptyStr(data.title, 200)
+            && isStr(data.date, 80)
+            && isStr(data.duration, 32)
+            && isCaptureSource(data.recordingSource)
+            && (!('captureSource' in data) || isCaptureSource(data.captureSource))
+            && data.status in ['processing', 'completed', 'partial', 'failed']
+            && isOptStr(data, 'processingError', 1000)
+            && isStr(data.summary, 25000)
+            && isStr(data.sentiment, 64);
+        }
+
+        function hasMeetingLists(data) {
+          return isListMax(data.participants, 50)
+            && (data.participants.size() == 0 || data.participants[0] is string)
+            && isListMax(data.decisions, 60)
+            && isListMax(data.actionItems, 100)
+            && isOptList(data, 'keyTopics', 40)
+            && isOptList(data, 'keyPoints', 60)
+            && isOptList(data, 'unresolvedQuestions', 40)
+            && isOptList(data, 'uncertainties', 40)
+            && isOptList(data, 'transcript', 150)
+            && isOptList(data, 'searchKeywords', 100)
+            && (!('speakerMappings' in data) || (data.speakerMappings is map && data.speakerMappings.size() <= 50));
+        }
+
+        function hasMeetingMetadata(data) {
+          return isOptBool(data, 'transcriptInSubcollection')
+            && (!('transcriptSegmentCount' in data) || (data.transcriptSegmentCount is number && data.transcriptSegmentCount >= 0))
+            && isOptBool(data, 'shareEnabled')
+            && isOptStr(data, 'shareToken', 128)
+            && isOptStr(data, 'sharedAt', 80)
+            && isOptStr(data, 'recordingPath', 320)
+            && isOptStr(data, 'recordingMimeType', 120)
+            && (!('recordingSizeBytes' in data) || (data.recordingSizeBytes is number && data.recordingSizeBytes >= 0 && data.recordingSizeBytes <= 104857600))
+            && data.createdAtMs is number
+            && data.createdAtMs > 0
+            && data.createdAt is timestamp
+            && data.updatedAt is timestamp;
+        }
+
+        function isValidMeeting(data) {
+          return hasMeetingKeys(data)
+            && hasMeetingCore(data)
+            && hasMeetingLists(data)
+            && hasMeetingMetadata(data);
+        }
+
+        function preservesImmutableMeetingFields() {
+          return incoming().ownerId == existing().ownerId
+            && incoming().meetingId == existing().meetingId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time;
+        }
+
+        function isAllowedLightUpdate(changed) {
+          return changed.hasOnly(['title', 'updatedAt', 'searchKeywords'])
+            || changed.hasOnly(['actionItems', 'updatedAt', 'searchKeywords'])
+            || changed.hasOnly(['shareEnabled', 'shareToken', 'sharedAt', 'updatedAt'])
+            || changed.hasOnly(['recordingPath', 'recordingMimeType', 'recordingSizeBytes', 'updatedAt']);
+        }
+
+        function isAllowedContentUpdate(changed) {
+          return changed.hasOnly([
               'transcript',
               'participants',
               'speakerMappings',
@@ -306,8 +352,8 @@ service cloud.firestore {
               'uncertainties',
               'updatedAt',
               'searchKeywords'
-            ]) ||
-            incoming().diff(existing()).affectedKeys().hasOnly([
+            ])
+            || changed.hasOnly([
               'status',
               'processingError',
               'summary',
@@ -324,66 +370,337 @@ service cloud.firestore {
               'transcriptSegmentCount',
               'updatedAt',
               'searchKeywords'
-            ]) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['shareEnabled', 'shareToken', 'sharedAt', 'updatedAt']) ||
-            incoming().diff(existing()).affectedKeys().hasOnly(['recordingPath', 'recordingMimeType', 'recordingSizeBytes', 'updatedAt'])
-          );
-        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(meetingId);
+            ]);
+        }
 
-        // Transcript Segments Subcollection (for long meetings)
+        function isValidMeetingUpdateFields() {
+          return isAllowedMeetingDiff(incoming().diff(existing()).affectedKeys());
+        }
+
+        function isAllowedMeetingDiff(changed) {
+          return isAllowedLightUpdate(changed) || isAllowedContentUpdate(changed);
+        }
+
+        allow get: if isMeetingOwner();
+        allow list: if isOwner(userId);
+        allow create: if isMeetingOwner()
+          && isValidMeeting(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time;
+        allow update: if isMeetingOwner()
+          && resource != null
+          && isValidMeeting(incoming())
+          && preservesImmutableMeetingFields()
+          && isValidMeetingUpdateFields();
+        allow delete: if isMeetingOwner();
+
+        // --- Transcript Segments Subcollection (for long meetings) ---
         match /transcriptSegments/{segmentId} {
-          allow get: if isOwner(userId) && isValidId(userId) && isValidId(meetingId) && isValidId(segmentId);
+          function isSegmentOwner() {
+            return isOwner(userId)
+              && isValidId(userId)
+              && isValidId(meetingId)
+              && isValidId(segmentId);
+          }
+
+          function parentMeetingOwnedByCaller() {
+            return get(/databases/$(database)/documents/users/$(userId)/meetings/$(meetingId)).data.ownerId == request.auth.uid;
+          }
+
+          function isValidTranscriptSegment(data) {
+            return data.keys().hasAll([
+                'segmentId',
+                'meetingId',
+                'ownerId',
+                'speakerId',
+                'text',
+                'timestamp',
+                'status',
+                'orderIndex',
+                'createdAt'
+              ])
+              && data.keys().hasOnly([
+                'segmentId',
+                'meetingId',
+                'ownerId',
+                'speakerId',
+                'text',
+                'timestamp',
+                'status',
+                'highlighted',
+                'orderIndex',
+                'createdAt'
+              ])
+              && data.segmentId == segmentId
+              && data.meetingId == meetingId
+              && data.ownerId == userId
+              && isNonEmptyStr(data.speakerId, 100)
+              && isNonEmptyStr(data.text, 8000)
+              && isStr(data.timestamp, 32)
+              && data.status in ['final', 'system']
+              && isOptBool(data, 'highlighted')
+              && data.orderIndex is number
+              && data.orderIndex >= 0
+              && data.createdAt is timestamp;
+          }
+
+          allow get: if isSegmentOwner();
           allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
-          allow create: if isOwner(userId)
-            && isValidId(userId)
-            && isValidId(meetingId)
-            && isValidId(segmentId)
-            && isValidTranscriptSegment(incoming(), userId, meetingId)
+          allow create: if isSegmentOwner()
+            && isValidTranscriptSegment(incoming())
             && incoming().createdAt == request.time
-            && get(/databases/$(database)/documents/users/$(userId)/meetings/$(meetingId)).data.ownerId == request.auth.uid;
-          allow update: if isOwner(userId)
-            && isValidId(userId)
-            && isValidId(meetingId)
-            && isValidId(segmentId)
-            && isValidTranscriptSegment(incoming(), userId, meetingId)
+            && parentMeetingOwnedByCaller();
+          allow update: if isSegmentOwner()
+            && resource != null
+            && isValidTranscriptSegment(incoming())
             && incoming().ownerId == existing().ownerId
             && incoming().meetingId == existing().meetingId
             && incoming().createdAt == existing().createdAt
             && incoming().diff(existing()).affectedKeys().hasOnly(['speakerId', 'highlighted', 'status', 'text'])
-            && get(/databases/$(database)/documents/users/$(userId)/meetings/$(meetingId)).data.ownerId == request.auth.uid;
-          allow delete: if isOwner(userId) && isValidId(userId) && isValidId(meetingId) && isValidId(segmentId);
+            && parentMeetingOwnedByCaller();
+          allow delete: if isSegmentOwner();
         }
       }
     }
 
-    // Separately Controlled Read-Only Shared Notes (single-doc token lookup only; list forbidden)
+    // --- Separately Controlled Read-Only Shared Notes (token lookup only; list forbidden) ---
     match /sharedMeetings/{shareToken} {
-      allow get: if isValidId(shareToken)
-        && shareToken.size() >= 16
+      function isValidShareToken() {
+        return isValidId(shareToken) && shareToken.size() >= 16;
+      }
+
+      function hasSharedMeetingKeys(data) {
+        return data.keys().hasAll([
+            'shareToken',
+            'meetingId',
+            'ownerId',
+            'shareEnabled',
+            'sharedAt',
+            'title',
+            'date',
+            'duration',
+            'participants',
+            'summary',
+            'decisions',
+            'actionItems',
+            'transcript',
+            'sentiment',
+            'createdAt'
+          ])
+          && data.keys().hasOnly([
+            'shareToken',
+            'meetingId',
+            'ownerId',
+            'shareEnabled',
+            'sharedAt',
+            'title',
+            'date',
+            'duration',
+            'recordingSource',
+            'participants',
+            'summary',
+            'keyTopics',
+            'keyPoints',
+            'decisions',
+            'unresolvedQuestions',
+            'uncertainties',
+            'actionItems',
+            'transcript',
+            'sentiment',
+            'createdAt'
+          ]);
+      }
+
+      function hasSharedMeetingFields(data) {
+        return data.shareToken == shareToken
+          && data.ownerId == request.auth.uid
+          && data.shareEnabled == true
+          && isValidId(data.meetingId)
+          && isValidId(data.ownerId)
+          && isStr(data.sharedAt, 80)
+          && isNonEmptyStr(data.title, 200)
+          && isStr(data.date, 80)
+          && isStr(data.duration, 32)
+          && (!('recordingSource' in data) || isCaptureSource(data.recordingSource))
+          && isListMax(data.participants, 50)
+          && isStr(data.summary, 25000)
+          && isOptList(data, 'keyTopics', 40)
+          && isOptList(data, 'keyPoints', 60)
+          && isListMax(data.decisions, 60)
+          && isOptList(data, 'unresolvedQuestions', 40)
+          && isOptList(data, 'uncertainties', 40)
+          && isListMax(data.actionItems, 100)
+          && isListMax(data.transcript, 500)
+          && isStr(data.sentiment, 64)
+          && data.createdAt is timestamp;
+      }
+
+      function isValidSharedMeeting(data) {
+        return hasSharedMeetingKeys(data) && hasSharedMeetingFields(data);
+      }
+
+      function preservesImmutableSharedFields() {
+        return existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().meetingId == existing().meetingId
+          && incoming().shareToken == existing().shareToken
+          && incoming().createdAt == existing().createdAt;
+      }
+
+      allow get: if isValidShareToken()
         && ((resource == null && isSignedIn()) || (resource != null && resource.data.shareEnabled == true));
       allow list: if false;
       allow create: if isSignedIn()
-        && isValidId(shareToken)
-        && shareToken.size() >= 16
-        && isValidSharedMeeting(incoming(), shareToken)
+        && isValidShareToken()
+        && isValidSharedMeeting(incoming())
         && incoming().createdAt == request.time;
       allow update: if isSignedIn()
-        && isValidId(shareToken)
-        && shareToken.size() >= 16
-        && isValidSharedMeeting(incoming(), shareToken)
-        && existing().ownerId == request.auth.uid
-        && incoming().ownerId == existing().ownerId
-        && incoming().meetingId == existing().meetingId
-        && incoming().shareToken == existing().shareToken
-        && incoming().createdAt == existing().createdAt;
+        && resource != null
+        && isValidShareToken()
+        && isValidSharedMeeting(incoming())
+        && preservesImmutableSharedFields();
       allow delete: if isSignedIn()
-        && isValidId(shareToken)
+        && isValidShareToken()
         && (resource == null || existing().ownerId == request.auth.uid);
     }
 
-    // Super Admin Portal Collection Rules
+    // --- System-Wide Non-PII Quota Configuration (real-time sync to all signed-in users) ---
+    match /adminPortal/systemConfig {
+      function isValidSystemConfig(data) {
+        return data.keys().hasAll([
+            'defaultUserDailyTokens',
+            'superAdminDailyTokens',
+            'tokensPerMessage',
+            'systemLimitUpdatedAtMs',
+            'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'defaultUserDailyTokens',
+            'superAdminDailyTokens',
+            'tokensPerMessage',
+            'systemLimitUpdatedAtMs',
+            'updatedBy',
+            'updatedAt'
+          ])
+          && data.defaultUserDailyTokens is number
+          && data.defaultUserDailyTokens >= 0
+          && data.defaultUserDailyTokens <= 1000000
+          && data.superAdminDailyTokens is number
+          && data.superAdminDailyTokens >= 0
+          && data.superAdminDailyTokens <= 1000000
+          && data.tokensPerMessage is number
+          && data.tokensPerMessage >= 1
+          && data.tokensPerMessage <= 1000
+          && data.systemLimitUpdatedAtMs is number
+          && data.systemLimitUpdatedAtMs >= 0
+          && isOptStr(data, 'updatedBy', 254)
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isSignedIn();
+      allow list: if isSuperAdmin();
+      allow create, update: if (isSuperAdmin() || isActiveSubAdminWith('manage_ai_limits'))
+        && isValidSystemConfig(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isSuperAdmin();
+    }
+
+    // --- Other Super Admin Portal Documents ---
     match /adminPortal/{docId} {
-      allow read, write: if isSuperAdmin();
+      allow read, write: if isSuperAdmin() && docId != 'systemConfig';
+    }
+
+    // --- Delegated Sub-Admin Directory (keyed by lowercase email) ---
+    match /subAdmins/{emailKey} {
+      function isValidEmailKey() {
+        return emailKey is string
+          && emailKey.size() >= 3
+          && emailKey.size() <= 254
+          && emailKey == emailKey.lower();
+      }
+
+      function isValidSubAdminDoc(data) {
+        return data.keys().hasAll([
+            'id',
+            'email',
+            'name',
+            'appointedBy',
+            'appointedAt',
+            'permissions',
+            'status',
+            'updatedAt'
+          ])
+          && data.keys().hasOnly([
+            'id',
+            'email',
+            'name',
+            'appointedBy',
+            'appointedAt',
+            'permissions',
+            'status',
+            'updatedAt'
+          ])
+          && isNonEmptyStr(data.id, 128)
+          && data.email == emailKey
+          && isNonEmptyStr(data.name, 120)
+          && isStr(data.appointedBy, 254)
+          && isStr(data.appointedAt, 64)
+          && data.permissions is list
+          && data.permissions.size() <= 10
+          && data.status in ['active', 'suspended']
+          && data.updatedAt is timestamp;
+      }
+
+      allow get: if isValidEmailKey()
+        && (isSuperAdmin() || (hasVerifiedEmail() && callerEmailLower() == emailKey));
+      allow list: if isSuperAdmin();
+      allow create, update: if isValidEmailKey()
+        && isSuperAdmin()
+        && isValidSubAdminDoc(incoming())
+        && incoming().updatedAt == request.time;
+      allow delete: if isValidEmailKey() && isSuperAdmin();
+    }
+
+    // --- Real-Time Administrative Audit Trail ---
+    match /adminAuditLogs/{logId} {
+      function isValidAuditLog(data) {
+        return data.keys().hasAll([
+            'id',
+            'adminEmail',
+            'action',
+            'details',
+            'timestamp',
+            'createdAtMs',
+            'createdAt'
+          ])
+          && data.keys().hasOnly([
+            'id',
+            'adminEmail',
+            'action',
+            'targetUser',
+            'details',
+            'timestamp',
+            'createdAtMs',
+            'createdAt'
+          ])
+          && data.id == logId
+          && isNonEmptyStr(data.adminEmail, 254)
+          && isNonEmptyStr(data.action, 80)
+          && isOptStr(data, 'targetUser', 254)
+          && isNonEmptyStr(data.details, 2000)
+          && isStr(data.timestamp, 64)
+          && data.createdAtMs is number
+          && data.createdAtMs > 0
+          && data.createdAt is timestamp;
+      }
+
+      allow get, list: if isSuperAdmin() || isActiveSubAdminWith('view_audit_logs');
+      allow create: if isValidId(logId)
+        && (isSuperAdmin() || isAnyActiveSubAdmin())
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSuperAdmin();
     }
   }
 }

@@ -154,6 +154,69 @@ function safeParseJsonObject(raw) {
   }
 }
 
+const EMPTY_INSIGHT_RE =
+  /^(none\.?|n\/?a\.?|null|nil|-|no\s+(confirmed\s+)?decisions?.*|no\s+action\s+items?.*|no\s+(open\s+|unresolved\s+)?questions?.*|no\s+uncertainties?.*|nothing\s+(was\s+)?(decided|uncertain|identified|mentioned)\.?|none\s+(identified|detected|recorded|found|applicable)\.?)$/i;
+
+function sanitizeList(arr) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    if (typeof item !== "string") continue;
+    const clean = item.trim();
+    if (!clean || clean.length < 2 || EMPTY_INSIGHT_RE.test(clean)) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+function sanitizeActionItems(arr) {
+  if (!Array.isArray(arr)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of arr) {
+    const task = String(item?.task || "").trim();
+    if (!task || task.length < 2 || EMPTY_INSIGHT_RE.test(task)) continue;
+    const key = task.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const assignee = String(item?.assignee || "").trim() || "Unassigned (not specified)";
+    const deadline = String(item?.deadline || "").trim() || "Not specified";
+    const assignedBy = String(item?.assignedBy || "").trim();
+    const sourceQuote = String(item?.sourceQuote || "").trim().slice(0, 220);
+    const timestamp = String(item?.timestamp || "").trim().slice(0, 32);
+    const rawPriority = String(item?.priority || "").trim().toLowerCase();
+    const priority =
+      rawPriority === "high" || rawPriority === "urgent"
+        ? "high"
+        : rawPriority === "low"
+        ? "low"
+        : /\b(urgent|asap|today|eod|immediately|critical|blocker|zaroori|abhi|aaj)\b/i.test(
+            `${task} ${deadline} ${sourceQuote}`
+          )
+        ? "high"
+        : "medium";
+    const uncertain =
+      Boolean(item?.uncertain) ||
+      /unassigned|not specified|uncertain/i.test(assignee) ||
+      /not specified|uncertain/i.test(deadline);
+    out.push({
+      task,
+      assignee,
+      deadline,
+      uncertain,
+      priority,
+      ...(assignedBy ? { assignedBy } : {}),
+      ...(sourceQuote ? { sourceQuote } : {}),
+      ...(timestamp ? { timestamp } : {}),
+    });
+  }
+  return out;
+}
+
 async function verifyFirebaseAuth(request, env) {
   const firebaseKey = String(env.FIREBASE_WEB_API_KEY || env.VITE_FIREBASE_API_KEY || "").trim();
   if (!firebaseKey) {
@@ -277,7 +340,11 @@ export default {
             apiKey
           )}`;
           const genConfig = {
-            ...(model === "gemini-4-hydrogen" ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+            ...(model === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: "LOW" } }
+              : model.startsWith("gemini-2.5-flash")
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : {}),
             ...(responseSchema
               ? { responseMimeType: "application/json", responseSchema }
               : {}),
@@ -303,7 +370,7 @@ export default {
               },
               body: JSON.stringify(payload),
               ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-                ? { signal: AbortSignal.timeout(24000) }
+                ? { signal: AbortSignal.timeout(15000) }
                 : {}),
             };
             res = await fetch(endpoint, fetchInit);
@@ -367,22 +434,30 @@ export default {
           )
           .join("\n");
 
-        const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
+        const prompt = `Analyze the finalized meeting transcript below (English, Hindi, or Hinglish) and produce a strictly grounded meeting report.
 Meeting Title: ${title || "Untitled Meeting"}
 Participants: ${(participants || []).join(", ") || "Unknown Speakers"}
 
 Transcript:
 ${transcriptText}
 
-Extract:
-1. summary: 2-5 sentence executive summary grounded strictly in the transcript.
-2. keyTopics: Array of topics discussed.
-3. keyPoints: Array of discussion points (prioritize highlighted moments).
-4. decisions: Array of confirmed decisions (empty array if none).
-5. unresolvedQuestions: Open questions.
-6. actionItems: Array of { task, assignee, deadline, uncertain }. Set assignee="Unassigned (not specified)" and deadline="Not specified" with uncertain=true if omitted.
-7. uncertainties: Explicitly note any unclear task ownership, unmentioned deadlines, or [UNCERTAIN SPEAKER] segments.
-8. sentiment: One word (Productive, Strategic, Technical, Collaborative, etc.).`;
+Strict Rules (NEVER fabricate or use filler):
+1. summary: 2-4 sentence executive summary grounded strictly in the transcript.
+2. keyTopics: Topics actually discussed ([] if none).
+3. keyPoints: Concrete discussion takeaways grounded in transcript, prioritizing [HIGHLIGHTED] turns ([] if brief/none).
+4. decisions: ONLY confirmed decisions explicitly agreed to in the transcript. Return [] if none were made.
+5. unresolvedQuestions: Genuine open questions raised. Return [] if none.
+6. actionItems: Carefully capture EVERY task, assignment, follow-up, or host/speaker directive in English, Hindi, or Hinglish (e.g., "you have to do this task", "you need to...", "please send...", "make sure to...", "I will handle...", "tume ye karna hai", "aapko ye bhejna hai"). Return [] if no tasks were spoken.
+   - task: Crisp actionable software task title.
+   - assignee: Person/speaker responsible or addressed, or "Unassigned (not specified)" with uncertain=true.
+   - assignedBy: Speaker who gave the directive or committed to it.
+   - deadline: Stated deadline/date/time, or "Not specified" with uncertain=true.
+   - priority: "high" (urgent/today/ASAP/blocker), "low", or "medium".
+   - sourceQuote: Exact short verbatim quote from transcript showing this task.
+   - timestamp: Transcript timestamp where spoken.
+   - uncertain: true if owner or deadline is ambiguous/omitted.
+7. uncertainties: ONLY genuine ambiguities (unclear owner/deadline or [UNCERTAIN SPEAKER]). Return [] if everything in the transcript is clear—NEVER write "None" or "No uncertainties".
+8. sentiment: One word (Productive, Strategic, Technical, Collaborative, Informational, Urgent).`;
 
         const schema = {
           type: "OBJECT",
@@ -399,10 +474,14 @@ Extract:
                 properties: {
                   task: { type: "STRING" },
                   assignee: { type: "STRING" },
+                  assignedBy: { type: "STRING" },
                   deadline: { type: "STRING" },
+                  priority: { type: "STRING", enum: ["high", "medium", "low"] },
+                  sourceQuote: { type: "STRING" },
+                  timestamp: { type: "STRING" },
                   uncertain: { type: "BOOLEAN" },
                 },
-                required: ["task", "assignee", "deadline", "uncertain"],
+                required: ["task", "assignee", "deadline", "priority", "uncertain"],
               },
             },
             uncertainties: { type: "ARRAY", items: { type: "STRING" } },
@@ -424,21 +503,19 @@ Extract:
           PRIMARY_REASONING_MODEL,
           FALLBACK_REASONING_MODELS,
           prompt,
-          "You are Vinxa Live, an expert meeting analyst. Never fabricate facts.",
+          "You are Vinxa Live, a fast, precise meeting intelligence engine. Never fabricate facts, decisions, or tasks.",
           schema
         );
 
         const parsed = safeParseJsonObject(rawText);
         return jsonResponse({
           summary: String(parsed.summary || "").trim() || "Summary unavailable.",
-          keyTopics: Array.isArray(parsed.keyTopics) ? parsed.keyTopics : [],
-          keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints : [],
-          decisions: Array.isArray(parsed.decisions) ? parsed.decisions : [],
-          unresolvedQuestions: Array.isArray(parsed.unresolvedQuestions)
-            ? parsed.unresolvedQuestions
-            : [],
-          actionItems: Array.isArray(parsed.actionItems) ? parsed.actionItems : [],
-          uncertainties: Array.isArray(parsed.uncertainties) ? parsed.uncertainties : [],
+          keyTopics: sanitizeList(parsed.keyTopics),
+          keyPoints: sanitizeList(parsed.keyPoints),
+          decisions: sanitizeList(parsed.decisions),
+          unresolvedQuestions: sanitizeList(parsed.unresolvedQuestions),
+          actionItems: sanitizeActionItems(parsed.actionItems),
+          uncertainties: sanitizeList(parsed.uncertainties),
           sentiment: String(parsed.sentiment || "Productive").trim(),
         });
       }
