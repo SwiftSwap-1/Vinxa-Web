@@ -40,18 +40,19 @@ import {
 } from "../types/admin";
 import {
   getPlatformUsers,
-  savePlatformUsers,
   getAuditLogs,
-  addAuditLog,
-  clearAuditLogs,
   getSubAdmins,
-  saveSubAdmins,
-  setUserBanStatus,
-  deletePlatformUser,
-  updateUserAiTokenLimit,
-  updateAllUsersAiTokenLimit,
-  resetUserAiTokensUsed,
   checkUserIsAdmin,
+  bootstrapAdminFromServer,
+  appointSubAdminApi,
+  revokeSubAdminApi,
+  setUserBanStatusApi,
+  deletePlatformUserApi,
+  updateUserAiTokenLimitApi,
+  updateAllUsersAiTokenLimitApi,
+  resetUserAiTokensUsedApi,
+  addAuditLogApi,
+  clearAuditLogsApi,
   TOKENS_PER_MESSAGE,
 } from "../services/adminStore";
 
@@ -75,19 +76,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     "overview" | "users" | "mail" | "ai_limits" | "sub_admins" | "activity"
   >("overview");
 
-  // Admin and permission evaluation
-  const adminAuth = useMemo(
-    () => checkUserIsAdmin(currentUserEmail),
-    [currentUserEmail]
-  );
-  const isSuperAdmin = adminAuth.isSuperAdmin;
-  const isSubAdmin = adminAuth.isSubAdmin;
-  const permissions = adminAuth.permissions;
-
   // Synced state
   const [users, setUsers] = useState<PlatformUserRecord[]>(() => getPlatformUsers());
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => getAuditLogs());
   const [subAdmins, setSubAdmins] = useState<SubAdminRecord[]>(() => getSubAdmins());
+
+  // Admin and permission evaluation (re-evaluates whenever subAdmins syncs)
+  const adminAuth = useMemo(
+    () => checkUserIsAdmin(currentUserEmail),
+    [currentUserEmail, subAdmins]
+  );
+  const isSuperAdmin = adminAuth.isSuperAdmin;
+  const isSubAdmin = adminAuth.isSubAdmin;
+  const permissions = adminAuth.permissions;
 
   // Search queries
   const [userSearchQuery, setUserSearchQuery] = useState("");
@@ -96,13 +97,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const [bulkAiLimitInput, setBulkAiLimitInput] = useState<number>(200);
 
-  // Live auto-refresh interval for user profiles and database responses (every 3 seconds)
+  // Live auto-refresh from server + local cache
   useEffect(() => {
+    void bootstrapAdminFromServer({
+      email: currentUserEmail,
+      displayName: currentUserName,
+    }).then(() => reloadData());
+
     const pollInterval = setInterval(() => {
-      reloadData();
-    }, 3000);
+      void bootstrapAdminFromServer({
+        email: currentUserEmail,
+        displayName: currentUserName,
+      }).then(() => reloadData());
+    }, 5000);
     return () => clearInterval(pollInterval);
-  }, []);
+  }, [currentUserEmail, currentUserName]);
 
   // Mail center state
   const [mailUserSearch, setMailUserSearch] = useState("");
@@ -166,12 +175,11 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const interval = setInterval(() => {
       const nowStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       setSessionStatus(`Auto-Checked at ${nowStr}`);
-      addAuditLog({
+      void addAuditLogApi({
         adminEmail: currentUserEmail,
         action: "SESSION_VERIFY",
         details: "Automated 5-minute administrative security session check verified.",
-      });
-      reloadData();
+      }).then(() => reloadData());
     }, 300_000);
     return () => clearInterval(interval);
   }, [currentUserEmail]);
@@ -200,7 +208,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   }, [selectedReasonId, selectedMailUser, users]);
 
   // Actions
-  const handleToggleBan = (user: PlatformUserRecord) => {
+  const handleToggleBan = async (user: PlatformUserRecord) => {
     if (!isSuperAdmin && !permissions.includes("ban_users")) {
       setActionFeedback({
         type: "error",
@@ -208,9 +216,13 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       });
       return;
     }
-    const nextBan = !user.isBanned;
-    const res = setUserBanStatus(user.uid, nextBan, currentUserEmail);
-    if (res) reloadData();
+    try {
+      const nextBan = !user.isBanned;
+      const res = await setUserBanStatusApi(user.uid, nextBan, currentUserEmail);
+      if (res) reloadData();
+    } catch (err: any) {
+      setActionFeedback({ type: "error", msg: err?.message || "Failed to update ban status." });
+    }
   };
 
   const handleDeleteUser = (user: PlatformUserRecord) => {
@@ -224,15 +236,19 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setPendingConfirm({
       message: `Permanently delete user ${user.email}? This will remove their profile and platform access immediately.`,
       confirmLabel: "Delete User",
-      onConfirm: () => {
-        deletePlatformUser(user.uid, currentUserEmail);
-        reloadData();
-        setActionFeedback({ type: "success", msg: `Deleted user ${user.email}.` });
+      onConfirm: async () => {
+        try {
+          await deletePlatformUserApi(user.uid, currentUserEmail);
+          reloadData();
+          setActionFeedback({ type: "success", msg: `Deleted user ${user.email}.` });
+        } catch (err: any) {
+          setActionFeedback({ type: "error", msg: err?.message || "Failed to delete user." });
+        }
       },
     });
   };
 
-  const handleUpdateAiLimit = (uid: string, newLimit: number) => {
+  const handleUpdateAiLimit = async (uid: string, newLimit: number) => {
     if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
       setActionFeedback({
         type: "error",
@@ -240,11 +256,15 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       });
       return;
     }
-    updateUserAiTokenLimit(uid, newLimit, currentUserEmail);
-    reloadData();
+    try {
+      await updateUserAiTokenLimitApi(uid, newLimit, currentUserEmail);
+      reloadData();
+    } catch (err: any) {
+      setActionFeedback({ type: "error", msg: err?.message || "Failed to update AI limit." });
+    }
   };
 
-  const handleResetUserTokens = (uid: string) => {
+  const handleResetUserTokens = async (uid: string) => {
     if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
       setActionFeedback({
         type: "error",
@@ -252,8 +272,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       });
       return;
     }
-    resetUserAiTokensUsed(uid, currentUserEmail);
-    reloadData();
+    try {
+      await resetUserAiTokensUsedApi(uid, currentUserEmail);
+      reloadData();
+    } catch (err: any) {
+      setActionFeedback({ type: "error", msg: err?.message || "Failed to reset user tokens." });
+    }
   };
 
   // Direct Gmail Dispatch
@@ -272,17 +296,16 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     openExternalLink(gmailUrl);
 
-    addAuditLog({
+    void addAuditLogApi({
       adminEmail: currentUserEmail,
       action: "SEND_ADMIN_MAIL",
       targetUser: selectedMailUser.email,
       details: `Dispatched direct Gmail message to ${selectedMailUser.email} regarding "${mailSubject}".`,
-    });
+    }).then(() => reloadData());
     setMailFeedback({
       type: "success",
       msg: `Gmail compose opened with auto-filled details for ${selectedMailUser.email}. Activity logged!`,
     });
-    reloadData();
     setTimeout(() => setMailFeedback(null), 5000);
   };
 
@@ -302,22 +325,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     openExternalLink(mailtoLink);
 
-    addAuditLog({
+    void addAuditLogApi({
       adminEmail: currentUserEmail,
       action: "SEND_ADMIN_MAIL",
       targetUser: selectedMailUser.email,
       details: `Triggered email client for ${selectedMailUser.email} regarding "${mailSubject}".`,
-    });
+    }).then(() => reloadData());
     setMailFeedback({
       type: "info",
       msg: `Mail client triggered for ${selectedMailUser.email}. Activity logged!`,
     });
-    reloadData();
     setTimeout(() => setMailFeedback(null), 5000);
   };
 
   // Sub-admin appoint
-  const handleBulkAiLimitUpdate = (e: React.FormEvent) => {
+  const handleBulkAiLimitUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
       setActionFeedback({
@@ -326,16 +348,20 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       });
       return;
     }
-    updateAllUsersAiTokenLimit(bulkAiLimitInput, currentUserEmail);
-    reloadData();
-    setActionFeedback({
-      type: "success",
-      msg: `Successfully updated AI token limit to ${bulkAiLimitInput} for all system users.`,
-    });
-    setTimeout(() => setActionFeedback(null), 4000);
+    try {
+      await updateAllUsersAiTokenLimitApi(bulkAiLimitInput, currentUserEmail);
+      reloadData();
+      setActionFeedback({
+        type: "success",
+        msg: `Successfully updated AI token limit to ${bulkAiLimitInput} for all system users.`,
+      });
+      setTimeout(() => setActionFeedback(null), 4000);
+    } catch (err: any) {
+      setActionFeedback({ type: "error", msg: err?.message || "Failed to update bulk AI limits." });
+    }
   };
 
-  const handleAppointSubAdmin = (e: React.FormEvent) => {
+  const handleAppointSubAdmin = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin) {
       setActionFeedback({
@@ -346,31 +372,24 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     if (!newSubEmail.trim() || !newSubName.trim()) return;
 
-    const newSub: SubAdminRecord = {
-      id: `sub-${Date.now()}`,
-      email: newSubEmail.trim().toLowerCase(),
-      name: newSubName.trim(),
-      appointedBy: currentUserEmail,
-      appointedAt: new Date().toISOString().split("T")[0],
-      permissions: newSubPerms,
-      status: "active",
-    };
-
-    const nextList = [newSub, ...subAdmins];
-    saveSubAdmins(nextList);
-
-    addAuditLog({
-      adminEmail: currentUserEmail,
-      action: "SUBADMIN_PROMOTED",
-      targetUser: newSub.email,
-      details: `Promoted ${newSub.email} (${newSub.name}) to Sub-Admin with permissions: ${newSubPerms.join(
-        ", "
-      )}.`,
-    });
-
-    setNewSubEmail("");
-    setNewSubName("");
-    reloadData();
+    try {
+      const targetEmail = newSubEmail.trim().toLowerCase();
+      await appointSubAdminApi(currentUserEmail, {
+        email: targetEmail,
+        name: newSubName.trim(),
+        permissions: newSubPerms,
+      });
+      setNewSubEmail("");
+      setNewSubName("");
+      reloadData();
+      setActionFeedback({
+        type: "success",
+        msg: `Appointed ${targetEmail} as Sub-Admin. They can now see Admin Portal after signing in.`,
+      });
+      setTimeout(() => setActionFeedback(null), 5000);
+    } catch (err: any) {
+      setActionFeedback({ type: "error", msg: err?.message || "Failed to appoint Sub-Admin." });
+    }
   };
 
   const handleRevokeSubAdmin = (sub: SubAdminRecord) => {
@@ -384,20 +403,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setPendingConfirm({
       message: `Revoke sub-admin privileges for ${sub.email}?`,
       confirmLabel: "Revoke Access",
-      onConfirm: () => {
-        const nextList = subAdmins.filter((s) => s.id !== sub.id);
-        saveSubAdmins(nextList);
-        addAuditLog({
-          adminEmail: currentUserEmail,
-          action: "SUBADMIN_REVOKED",
-          targetUser: sub.email,
-          details: `Revoked sub-admin privileges for ${sub.email} (${sub.name}).`,
-        });
-        reloadData();
-        setActionFeedback({
-          type: "success",
-          msg: `Revoked sub-admin privileges for ${sub.email}.`,
-        });
+      onConfirm: async () => {
+        try {
+          await revokeSubAdminApi(currentUserEmail, sub);
+          reloadData();
+          setActionFeedback({
+            type: "success",
+            msg: `Revoked sub-admin privileges for ${sub.email}.`,
+          });
+        } catch (err: any) {
+          setActionFeedback({ type: "error", msg: err?.message || "Failed to revoke Sub-Admin." });
+        }
       },
     });
   };
@@ -493,10 +509,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     setPendingConfirm({
       message: "Are you sure you want to clear the entire administrative activity audit trail?",
       confirmLabel: "Clear Logs",
-      onConfirm: () => {
-        clearAuditLogs();
-        reloadData();
-        setActionFeedback({ type: "success", msg: "Cleared administrative activity audit trail." });
+      onConfirm: async () => {
+        try {
+          await clearAuditLogsApi();
+          reloadData();
+          setActionFeedback({ type: "success", msg: "Cleared administrative activity audit trail." });
+        } catch (err: any) {
+          setActionFeedback({ type: "error", msg: err?.message || "Failed to clear logs." });
+        }
       },
     });
   };

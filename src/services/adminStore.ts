@@ -5,11 +5,12 @@ import {
   type SubAdminPermission,
   SUPER_ADMIN_EMAILS,
 } from "../types/admin";
+import { auth } from "../lib/firebase";
+import { isStaticBackendHost, isStaticHostResponse, markStaticBackendHost } from "../utils/httpUtils";
 
 const USERS_STORAGE_KEY = "vinxa_platform_users";
 const AUDIT_LOGS_STORAGE_KEY = "vinxa_admin_audit_logs";
 const SUBADMINS_STORAGE_KEY = "vinxa_admin_subadmins";
-const GLOBAL_AI_SETTINGS_KEY = "vinxa_global_ai_settings";
 
 export const TOKENS_PER_MESSAGE = 10;
 
@@ -27,6 +28,14 @@ function emitAdminStorageEvent(key: string) {
   if (typeof window !== "undefined") {
     window.dispatchEvent(new CustomEvent("vinxa_admin_sync", { detail: { key } }));
   }
+}
+
+function saveAuditLogsCache(logs: AuditLogEntry[]): void {
+  if (typeof window === "undefined") return;
+  try {
+    localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(logs));
+    emitAdminStorageEvent(AUDIT_LOGS_STORAGE_KEY);
+  } catch {}
 }
 
 export function getPlatformUsers(): PlatformUserRecord[] {
@@ -59,12 +68,13 @@ export function savePlatformUsers(users: PlatformUserRecord[]): void {
 }
 
 export function syncCurrentSignedInUser(
-  currentUser: { email?: string | null; displayName?: string | null; uid?: string | null },
+  currentUser: { email?: string | null; displayName?: string | null; username?: string | null; uid?: string | null },
   meetingsCount = 0
 ): PlatformUserRecord {
   const email = (currentUser.email || "user@vinxa.ai").toLowerCase().trim();
   const uid = currentUser.uid || `user-${email}`;
-  const username = currentUser.displayName || email.split("@")[0] || "User";
+  const username =
+    currentUser.displayName || currentUser.username || email.split("@")[0] || "User";
 
   const all = getPlatformUsers();
   const existingIdx = all.findIndex(
@@ -135,19 +145,12 @@ export function addAuditLog(
   };
   const current = getAuditLogs();
   const updated = [newLog, ...current].slice(0, 300); // Keep last 300 logs
-  if (typeof window !== "undefined") {
-    try {
-      localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify(updated));
-      emitAdminStorageEvent(AUDIT_LOGS_STORAGE_KEY);
-    } catch {}
-  }
+  saveAuditLogsCache(updated);
   return newLog;
 }
 
 export function clearAuditLogs(): void {
-  if (typeof window === "undefined") return;
-  localStorage.setItem(AUDIT_LOGS_STORAGE_KEY, JSON.stringify([]));
-  emitAdminStorageEvent(AUDIT_LOGS_STORAGE_KEY);
+  saveAuditLogsCache([]);
 }
 
 export function getSubAdmins(): SubAdminRecord[] {
@@ -442,3 +445,313 @@ export function updateAllUsersAiTokenLimit(
 
   return updated;
 }
+
+// --- Server-Synced Admin Store Helpers (Cross-Session Sub-Admin & Moderation Sync) ---
+
+async function callAdminApi<T>(
+  path: string,
+  method: "GET" | "POST" | "DELETE",
+  body?: unknown
+): Promise<T | null> {
+  if (!auth?.currentUser || isStaticBackendHost()) return null;
+  try {
+    const token = await auth.currentUser.getIdToken();
+    const res = await fetch(path, {
+      method,
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${token}`,
+      },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+    const raw = await res.text();
+    if (res.status === 405 || isStaticHostResponse(res.status, raw)) {
+      markStaticBackendHost();
+      return null;
+    }
+    if (!res.ok) {
+      let msg = `Admin request failed (${res.status})`;
+      try {
+        const parsed = JSON.parse(raw);
+        if (parsed?.error) msg = parsed.error;
+      } catch {}
+      throw new Error(msg);
+    }
+    return raw ? (JSON.parse(raw) as T) : null;
+  } catch (err) {
+    if (err instanceof TypeError || /failed to fetch/i.test(String((err as any)?.message || ""))) {
+      return null;
+    }
+    throw err;
+  }
+}
+
+export interface ServerAdminBootstrapResponse {
+  self: PlatformUserRecord;
+  isAdmin: boolean;
+  isSuperAdmin: boolean;
+  isSubAdmin: boolean;
+  subAdminRecord?: SubAdminRecord;
+  permissions: SubAdminPermission[];
+  users?: PlatformUserRecord[];
+  subAdmins?: SubAdminRecord[];
+  auditLogs?: AuditLogEntry[];
+}
+
+export async function bootstrapAdminFromServer(
+  currentUser: {
+    email?: string | null;
+    displayName?: string | null;
+    username?: string | null;
+    uid?: string | null;
+  },
+  meetingsCount = 0
+): Promise<ServerAdminBootstrapResponse | null> {
+  const emailLower = String(currentUser.email || "").toLowerCase().trim();
+  if (!emailLower) return null;
+
+  const username =
+    currentUser.displayName || currentUser.username || emailLower.split("@")[0] || "User";
+
+  try {
+    const data = await callAdminApi<ServerAdminBootstrapResponse>(
+      "/api/admin/bootstrap",
+      "POST",
+      { username, meetingsCount }
+    );
+    if (!data) return null;
+
+    if (data.isAdmin) {
+      if (Array.isArray(data.subAdmins)) {
+        saveSubAdmins(data.subAdmins);
+      }
+      if (Array.isArray(data.users)) {
+        savePlatformUsers(data.users);
+      }
+      if (Array.isArray(data.auditLogs)) {
+        saveAuditLogsCache(data.auditLogs);
+      }
+    } else {
+      // Ensure revoked sub-admin status is reflected cleanly and sync self record
+      const existingSubs = getSubAdmins().filter(
+        (s) => s.email.toLowerCase().trim() !== emailLower
+      );
+      if (existingSubs.length !== getSubAdmins().length) {
+        saveSubAdmins(existingSubs);
+      }
+      if (data.self) {
+        const currentUsers = getPlatformUsers();
+        const others = currentUsers.filter(
+          (u) => u.email.toLowerCase() !== emailLower && u.uid !== data.self.uid
+        );
+        savePlatformUsers([data.self, ...others]);
+      }
+    }
+
+    if (data.isSubAdmin && data.subAdminRecord) {
+      const currentSubs = getSubAdmins();
+      if (!currentSubs.some((s) => s.email.toLowerCase().trim() === emailLower)) {
+        saveSubAdmins([data.subAdminRecord, ...currentSubs]);
+      }
+    }
+
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+export async function appointSubAdminApi(
+  adminEmail: string,
+  payload: { email: string; name: string; permissions: SubAdminPermission[] }
+): Promise<SubAdminRecord[]> {
+  const remote = await callAdminApi<{
+    subAdmins?: SubAdminRecord[];
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>("/api/admin/subadmins", "POST", payload);
+
+  if (remote?.subAdmins) {
+    saveSubAdmins(remote.subAdmins);
+    if (Array.isArray(remote.users)) savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.subAdmins;
+  }
+
+  const cleanEmail = payload.email.trim().toLowerCase();
+  const current = getSubAdmins();
+  const existingIdx = current.findIndex(
+    (s) => s.email.toLowerCase().trim() === cleanEmail
+  );
+  const newSub: SubAdminRecord = {
+    id: existingIdx >= 0 ? current[existingIdx].id : `sub-${Date.now()}`,
+    email: cleanEmail,
+    name: payload.name.trim(),
+    appointedBy: adminEmail,
+    appointedAt: new Date().toISOString().split("T")[0],
+    permissions: payload.permissions,
+    status: "active",
+  };
+  const nextList =
+    existingIdx >= 0
+      ? current.map((s, i) => (i === existingIdx ? newSub : s))
+      : [newSub, ...current];
+  saveSubAdmins(nextList);
+  addAuditLog({
+    adminEmail,
+    action: "SUBADMIN_PROMOTED",
+    targetUser: newSub.email,
+    details: `Promoted ${newSub.email} (${newSub.name}) to Sub-Admin with permissions: ${payload.permissions.join(
+      ", "
+    )}.`,
+  });
+  return nextList;
+}
+
+export async function revokeSubAdminApi(
+  adminEmail: string,
+  sub: SubAdminRecord
+): Promise<SubAdminRecord[]> {
+  const remote = await callAdminApi<{
+    subAdmins?: SubAdminRecord[];
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>(`/api/admin/subadmins/${encodeURIComponent(sub.id)}`, "DELETE");
+
+  if (remote?.subAdmins) {
+    saveSubAdmins(remote.subAdmins);
+    if (Array.isArray(remote.users)) savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.subAdmins;
+  }
+
+  const nextList = getSubAdmins().filter((s) => s.id !== sub.id);
+  saveSubAdmins(nextList);
+  addAuditLog({
+    adminEmail,
+    action: "SUBADMIN_REVOKED",
+    targetUser: sub.email,
+    details: `Revoked sub-admin privileges for ${sub.email} (${sub.name}).`,
+  });
+  return nextList;
+}
+
+export async function setUserBanStatusApi(
+  uid: string,
+  isBanned: boolean,
+  adminEmail: string
+): Promise<PlatformUserRecord | null> {
+  const remote = await callAdminApi<{
+    user?: PlatformUserRecord;
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>(`/api/admin/users/${encodeURIComponent(uid)}/ban`, "POST", { isBanned });
+
+  if (remote?.users) {
+    savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.user || null;
+  }
+  return setUserBanStatus(uid, isBanned, adminEmail);
+}
+
+export async function deletePlatformUserApi(
+  uid: string,
+  adminEmail: string
+): Promise<{ success: boolean; deletedEmail?: string }> {
+  const remote = await callAdminApi<{
+    success?: boolean;
+    deletedEmail?: string;
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>(`/api/admin/users/${encodeURIComponent(uid)}`, "DELETE");
+
+  if (remote?.users) {
+    savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return { success: Boolean(remote.success), deletedEmail: remote.deletedEmail };
+  }
+  return deletePlatformUser(uid, adminEmail);
+}
+
+export async function updateUserAiTokenLimitApi(
+  uid: string,
+  newLimit: number,
+  adminEmail: string
+): Promise<PlatformUserRecord | null> {
+  const remote = await callAdminApi<{
+    user?: PlatformUserRecord;
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>(`/api/admin/users/${encodeURIComponent(uid)}/ai-limit`, "POST", { newLimit });
+
+  if (remote?.users) {
+    savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.user || null;
+  }
+  return updateUserAiTokenLimit(uid, newLimit, adminEmail);
+}
+
+export async function resetUserAiTokensUsedApi(
+  uid: string,
+  adminEmail: string
+): Promise<PlatformUserRecord | null> {
+  const remote = await callAdminApi<{
+    user?: PlatformUserRecord;
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>(`/api/admin/users/${encodeURIComponent(uid)}/reset-tokens`, "POST");
+
+  if (remote?.users) {
+    savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.user || null;
+  }
+  return resetUserAiTokensUsed(uid, adminEmail);
+}
+
+export async function updateAllUsersAiTokenLimitApi(
+  newLimit: number,
+  adminEmail: string
+): Promise<PlatformUserRecord[]> {
+  const remote = await callAdminApi<{
+    users?: PlatformUserRecord[];
+    auditLogs?: AuditLogEntry[];
+  }>("/api/admin/ai-limits/bulk", "POST", { newLimit });
+
+  if (remote?.users) {
+    savePlatformUsers(remote.users);
+    if (Array.isArray(remote.auditLogs)) saveAuditLogsCache(remote.auditLogs);
+    return remote.users;
+  }
+  return updateAllUsersAiTokenLimit(newLimit, adminEmail);
+}
+
+export async function addAuditLogApi(
+  entry: Omit<AuditLogEntry, "id" | "timestamp">
+): Promise<AuditLogEntry> {
+  const remote = await callAdminApi<{
+    log?: AuditLogEntry;
+    auditLogs?: AuditLogEntry[];
+  }>("/api/admin/audit-logs", "POST", entry);
+
+  if (remote?.auditLogs) {
+    saveAuditLogsCache(remote.auditLogs);
+    if (remote.log) return remote.log;
+  }
+  return addAuditLog(entry);
+}
+
+export async function clearAuditLogsApi(): Promise<void> {
+  const remote = await callAdminApi<{ auditLogs?: AuditLogEntry[] }>(
+    "/api/admin/audit-logs",
+    "DELETE"
+  );
+  if (remote) {
+    saveAuditLogsCache(remote.auditLogs || []);
+    return;
+  }
+  clearAuditLogs();
+}
+

@@ -1847,7 +1847,7 @@ export class AudioCapturePipeline {
           } else {
             resolve(null);
           }
-        }, 1400);
+        }, 750);
         rec.onstop = () => {
           clearTimeout(timer);
           if (this.recordedChunks.length > 0) {
@@ -1873,6 +1873,24 @@ export class AudioCapturePipeline {
     }
     this.mediaRecorder = null;
     this.recordedChunks = [];
+
+    // Immediately stop all active capture tracks so browser mic/tab sharing ends right away
+    if (this.tabAcquired) {
+      stopStreamTracks(this.tabAcquired.fullStream);
+      stopStreamTracks(this.tabAcquired.audioStream);
+      this.tabAcquired = null;
+    }
+    if (this.micAcquired) {
+      stopStreamTracks(this.micAcquired.fullStream);
+      stopStreamTracks(this.micAcquired.audioStream);
+      this.micAcquired = null;
+    }
+    this.connectedTrackIds.clear();
+    if (this.mixDestinationNode?.stream) {
+      stopStreamTracks(this.mixDestinationNode.stream);
+    }
+    this.mixDestinationNode = null;
+    stopAllActiveCaptureStreams();
 
     // WAV fallback if MediaRecorder wasn't supported or produced 0 bytes
     if (!recordedResult && this.fallbackPcmArchiveSamples > 0) {
@@ -1958,29 +1976,14 @@ export class AudioCapturePipeline {
     this.micGainNode = null;
     this.silenceGain = null;
 
-    if (this.mixDestinationNode?.stream) {
-      stopStreamTracks(this.mixDestinationNode.stream);
-    }
-    this.mixDestinationNode = null;
-
     if (this.audioCtx && this.audioCtx.state !== "closed") {
       this.audioCtx.onstatechange = null;
-      await this.audioCtx.close().catch(() => {});
+      await Promise.race([
+        this.audioCtx.close().catch(() => {}),
+        new Promise<void>((resolve) => setTimeout(resolve, 400)),
+      ]);
       this.audioCtx = null;
     }
-
-    if (this.tabAcquired) {
-      stopStreamTracks(this.tabAcquired.fullStream);
-      stopStreamTracks(this.tabAcquired.audioStream);
-      this.tabAcquired = null;
-    }
-    if (this.micAcquired) {
-      stopStreamTracks(this.micAcquired.fullStream);
-      stopStreamTracks(this.micAcquired.audioStream);
-      this.micAcquired = null;
-    }
-    this.connectedTrackIds.clear();
-    stopAllActiveCaptureStreams();
 
     this.tabStatus = {
       ...this.tabStatus,

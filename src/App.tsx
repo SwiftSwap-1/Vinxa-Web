@@ -86,7 +86,12 @@ import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
 import { SUPER_ADMIN_EMAILS } from "./types/admin";
-import { checkUserBanned, checkUserIsAdmin, syncCurrentSignedInUser } from "./services/adminStore";
+import {
+  bootstrapAdminFromServer,
+  checkUserBanned,
+  checkUserIsAdmin,
+  syncCurrentSignedInUser,
+} from "./services/adminStore";
 import {
   StartMeetingModal,
   type PendingTabCaptureStep,
@@ -659,23 +664,43 @@ function VinxaApp() {
   const [meetings, setMeetings] = useState<MeetingRecord[]>([]);
   const [meetingsLoading, setMeetingsLoading] = useState(false);
 
+  const [adminSyncTick, setAdminSyncTick] = useState(0);
+  const [adminBootstrapDone, setAdminBootstrapDone] = useState(false);
+
   useEffect(() => {
     if (!currentUser?.email) {
       setIsAccountBanned(false);
+      setAdminBootstrapDone(false);
       return;
     }
     syncCurrentSignedInUser(currentUser, meetings.length);
-    const checkBan = () => {
+    const refreshFromCache = () => {
       setIsAccountBanned(checkUserBanned(currentUser.email));
+      setAdminSyncTick((t) => t + 1);
     };
-    checkBan();
-    window.addEventListener("vinxa_admin_sync", checkBan);
-    window.addEventListener("storage", checkBan);
+    refreshFromCache();
+
+    let active = true;
+    const syncRemote = () => {
+      void bootstrapAdminFromServer(currentUser, meetings.length).finally(() => {
+        if (active) {
+          setAdminBootstrapDone(true);
+          refreshFromCache();
+        }
+      });
+    };
+    syncRemote();
+    const poll = setInterval(syncRemote, 15000);
+
+    window.addEventListener("vinxa_admin_sync", refreshFromCache);
+    window.addEventListener("storage", refreshFromCache);
     return () => {
-      window.removeEventListener("vinxa_admin_sync", checkBan);
-      window.removeEventListener("storage", checkBan);
+      active = false;
+      clearInterval(poll);
+      window.removeEventListener("vinxa_admin_sync", refreshFromCache);
+      window.removeEventListener("storage", refreshFromCache);
     };
-  }, [currentUser?.email, meetings.length]);
+  }, [currentUser?.email, currentUser?.uid, meetings.length]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [retryingReport, setRetryingReport] = useState(false);
@@ -811,7 +836,7 @@ function VinxaApp() {
   const autoResumedRoomsRef = useRef<Set<string>>(new Set());
   const manualPausedRoomRef = useRef<boolean>(Boolean(initialActiveRoom?.manualPause));
   const finalizeResolverRef = useRef<
-    ((msg: Extract<ServerWsMessage, { type: "session:finalized" }>) => void) | null
+    ((msg: Extract<ServerWsMessage, { type: "session:finalized" }> | null) => void) | null
   >(null);
 
   const meetingTitleRef = useRef(meetingTitle);
@@ -979,6 +1004,11 @@ function VinxaApp() {
       onStateChange: (nextWs, attempt = 0) => {
         setWsState(nextWs);
         setWsReconnectAttempt(attempt);
+        if ((nextWs === "closed" || nextWs === "failed") && finalizeResolverRef.current) {
+          const resolve = finalizeResolverRef.current;
+          finalizeResolverRef.current = null;
+          resolve(null);
+        }
       },
       onReconnectExhausted: (reason) => {
         setWsState("failed");
@@ -2322,6 +2352,14 @@ function VinxaApp() {
     }
     if (msg.type === "error") {
       setStudioError(msg.message);
+      if (
+        finalizeResolverRef.current &&
+        (!msg.recoverable || msg.code === "SESSION_NOT_FOUND")
+      ) {
+        const resolve = finalizeResolverRef.current;
+        finalizeResolverRef.current = null;
+        resolve(null);
+      }
       if (!msg.recoverable && msg.code === "MISSING_API_KEY") {
         setRecordingState("error");
       }
@@ -2594,6 +2632,11 @@ function VinxaApp() {
       onStateChange: (nextWs, attempt = 0) => {
         setWsState(nextWs);
         setWsReconnectAttempt(attempt);
+        if ((nextWs === "closed" || nextWs === "failed") && finalizeResolverRef.current) {
+          const resolve = finalizeResolverRef.current;
+          finalizeResolverRef.current = null;
+          resolve(null);
+        }
         const cur = recordingStateRef.current;
         if (
           cur === "stopping" ||
@@ -2614,6 +2657,11 @@ function VinxaApp() {
       },
       onReconnectExhausted: () => {
         setWsState("failed");
+        if (finalizeResolverRef.current) {
+          const resolve = finalizeResolverRef.current;
+          finalizeResolverRef.current = null;
+          resolve(null);
+        }
       },
     });
     socketRef.current = socket;
@@ -3614,24 +3662,46 @@ function VinxaApp() {
   };
 
   const handleStopLiveMeeting = async () => {
-    if (recordingState === "stopping" || recordingState === "processing") return;
+    const curState = recordingStateRef.current;
+    if (curState === "stopping" || curState === "processing") return;
+
+    recordingStateRef.current = "stopping";
     setRecordingState("stopping");
     setLiveAlert(null);
     setInterimTranscript(null);
+    manualPausedRoomRef.current = false;
+
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
 
     const activeRoomId = sessionIdRef.current;
+    const activeSocket = socketRef.current;
+    const isSocketOpen = Boolean(activeSocket && activeSocket.isOpen());
+
     clearPendingTabCapture(true);
     setPendingTabStep(null);
-    const recordedAudio: RecordedAudioResult | null =
-      (await pipelineRef.current?.stop().catch(() => null)) || null;
+
+    const activePipeline = pipelineRef.current;
     pipelineRef.current = null;
+    const recordedAudio: RecordedAudioResult | null = activePipeline
+      ? await Promise.race([
+          activePipeline.stop().catch(() => null),
+          new Promise<null>((resolve) => setTimeout(() => resolve(null), 2000)),
+        ])
+      : null;
+
+    sessionIdRef.current = "";
     stopAllActiveCaptureStreams();
     setHasActiveAudio(false);
     setCaptureSources(createEmptySourcesSnapshot(captureSourceRef.current));
     setSpectrumBins(EMPTY_SPECTRUM_BINS);
     setLiveRmsLevel(0);
     setInterruptionReason("");
+    setStreamEndedReason("");
 
+    recordingStateRef.current = "processing";
     setRecordingState("processing");
     const finalDuration = formatTime(recordingSeconds);
     const activeSource = captureSourceRef.current;
@@ -3646,7 +3716,7 @@ function VinxaApp() {
       speakersRef.current
     );
 
-    // Clear active room recovery snapshot now that we are finalizing into a saved meeting
+    // Clear active room recovery snapshot immediately so reload or autosave cannot revive it
     clearSavedActiveRoom(activeRoomId || undefined);
     setPendingRoomId(null);
 
@@ -3703,188 +3773,222 @@ function VinxaApp() {
     navigateToView("review", { meetingId, replace: true });
     syncMeetingsToServer([draftRecord]);
 
-    if (currentUser && db) {
-      await saveMeetingToFirestore(currentUser.uid, draftRecord).catch(() => {});
-      if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
-        const uploadedMeta = await uploadMeetingRecordingToStorage(
-          currentUser.uid,
-          meetingId,
-          recordedAudio.blob,
-          recordedAudio.mimeType
-        ).catch(() => null);
-        if (uploadedMeta) {
-          draftRecord = { ...draftRecord, ...uploadedMeta };
-          upsertLocalPendingMeeting(draftRecord);
-          setSelectedMeeting((prev) =>
-            prev && prev.id === meetingId ? draftRecord : prev
-          );
-        }
-      }
-    }
+    // Persist draft + audio upload concurrently in background so they never block summary generation
+    let uploadedAudioMeta: Partial<MeetingRecord> | null = null;
+    const backgroundSavePromise =
+      currentUser && db
+        ? saveMeetingToFirestore(currentUser.uid, draftRecord)
+            .catch(() => {})
+            .then(async () => {
+              if (recordedAudio && recordedAudio.blob && recordedAudio.blob.size > 0) {
+                const meta = await uploadMeetingRecordingToStorage(
+                  currentUser.uid,
+                  meetingId,
+                  recordedAudio.blob,
+                  recordedAudio.mimeType
+                ).catch(() => null);
+                if (meta) {
+                  uploadedAudioMeta = meta;
+                  setSelectedMeeting((prev) =>
+                    prev && prev.id === meetingId ? { ...prev, ...meta } : prev
+                  );
+                  setMeetings((prev) =>
+                    prev.map((m) => (m.id === meetingId ? { ...m, ...meta } : m))
+                  );
+                }
+              }
+            })
+        : Promise.resolve();
 
     let finalTranscript = [...transcriptRef.current];
     let finalSpeakers = [...speakersRef.current];
     let finalReport: MeetingSummaryReport | null = null;
     let reportError = "";
+    let wsReturnedReport = false;
 
-    if (socketRef.current && (socketRef.current.isOpen() || wsState === "connected")) {
-      const wsResult = await new Promise<
-        Extract<ServerWsMessage, { type: "session:finalized" }> | null
-      >((resolve) => {
-        const timeout = setTimeout(() => {
-          finalizeResolverRef.current = null;
-          resolve(null);
-        }, 28000);
+    try {
+      if (isSocketOpen && activeSocket && activeRoomId) {
+        const wsResult = await new Promise<
+          Extract<ServerWsMessage, { type: "session:finalized" }> | null
+        >((resolve) => {
+          const timeout = setTimeout(() => {
+            finalizeResolverRef.current = null;
+            resolve(null);
+          }, 16000);
 
-        finalizeResolverRef.current = (msg) => {
-          clearTimeout(timeout);
-          resolve(msg);
-        };
+          finalizeResolverRef.current = (msg) => {
+            clearTimeout(timeout);
+            resolve(msg);
+          };
 
-        socketRef.current?.send({
-          type: "session:stop",
-          sessionId: activeRoomId,
-          autoSummarize,
+          activeSocket.send({
+            type: "session:stop",
+            sessionId: activeRoomId,
+            autoSummarize,
+          });
         });
-      });
 
-      if (wsResult) {
-        finalTranscript = wsResult.transcript;
-        finalSpeakers = wsResult.speakers;
-        finalReport = wsResult.report;
-        if (wsResult.reportError) {
-          reportError = wsResult.reportError;
+        if (wsResult) {
+          wsReturnedReport = true;
+          finalTranscript = wsResult.transcript;
+          finalSpeakers = wsResult.speakers;
+          finalReport = wsResult.report;
+          if (wsResult.reportError) {
+            reportError = wsResult.reportError;
+          }
         }
       }
-    }
 
-    socketRef.current?.close();
-    socketRef.current = null;
-    sessionIdRef.current = "";
-    setWsState("idle");
-    setInFlightChunks(0);
+      activeSocket?.close();
+      if (socketRef.current === activeSocket) {
+        socketRef.current = null;
+      }
+      setWsState("idle");
+      setInFlightChunks(0);
 
-    const hasSpoken = finalTranscript.some((t) => !t.isSystemNote && t.text.trim());
+      const hasSpoken = finalTranscript.some((t) => !t.isSystemNote && t.text.trim());
+      const isMissingKeyErr = /GEMINI_API_KEY|API key is not configured/i.test(reportError);
 
-    if ((!finalReport || reportError) && autoSummarize && hasSpoken) {
-      try {
-        reportError = "";
-        const authHeaders = await getFirebaseAuthHeaders();
-        finalReport = await postGeminiApi<MeetingSummaryReport>(
-          "/api/gemini/summarize",
-          { "Content-Type": "application/json", ...authHeaders },
-          {
-            title: activeTitle,
-            transcript: finalTranscript,
-            participants: finalSpeakers,
-            meetingEndedAtIso: new Date().toISOString(),
-            timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          },
-          "AI summary generation failed."
-        );
-      } catch (err: any) {
-        reportError = err?.message || "Network error reaching AI summary service.";
+      // Only invoke HTTP summarize if WS didn't return a report (avoid slow duplicate AI call)
+      if (!wsReturnedReport && autoSummarize && hasSpoken && !isMissingKeyErr) {
+        try {
+          reportError = "";
+          const authHeaders = await getFirebaseAuthHeaders();
+          finalReport = await postGeminiApi<MeetingSummaryReport>(
+            "/api/gemini/summarize",
+            { "Content-Type": "application/json", ...authHeaders },
+            {
+              title: activeTitle,
+              transcript: finalTranscript,
+              participants: finalSpeakers,
+              meetingEndedAtIso: new Date().toISOString(),
+              timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+            },
+            "AI summary generation failed."
+          );
+        } catch (err: any) {
+          reportError = err?.message || "Network error reaching AI summary service.";
+          finalReport = {
+            summary: `AI summary generation failed: ${reportError}`,
+            keyTopics: capturedIntelligence.topics,
+            keyPoints: capturedIntelligence.keyPoints,
+            decisions: capturedIntelligence.decisions,
+            unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
+            actionItems: capturedIntelligence.emergingActionItems,
+            uncertainties: [reportError],
+            sentiment: "Informational",
+          };
+        }
+      }
+
+      if (!finalReport) {
         finalReport = {
-          summary: `AI summary generation failed: ${reportError}`,
+          summary: hasSpoken
+            ? "Session captured. Auto-summarization was disabled."
+            : "No spoken audio was detected during this recording session.",
           keyTopics: capturedIntelligence.topics,
           keyPoints: capturedIntelligence.keyPoints,
           decisions: capturedIntelligence.decisions,
           unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
           actionItems: capturedIntelligence.emergingActionItems,
-          uncertainties: [reportError],
+          uncertainties: hasSpoken
+            ? []
+            : ["No spoken audio captured; decisions and action items could not be extracted."],
           sentiment: "Informational",
         };
       }
-    }
 
-    if (!finalReport) {
-      finalReport = {
-        summary: hasSpoken
-          ? "Session captured. Auto-summarization was disabled."
-          : "No spoken audio was detected during this recording session.",
-        keyTopics: capturedIntelligence.topics,
-        keyPoints: capturedIntelligence.keyPoints,
-        decisions: capturedIntelligence.decisions,
-        unresolvedQuestions: capturedIntelligence.unresolvedQuestions,
-        actionItems: capturedIntelligence.emergingActionItems,
-        uncertainties: hasSpoken
-          ? []
-          : ["No spoken audio captured; decisions and action items could not be extracted."],
-        sentiment: "Informational",
-      };
-    }
-
-    const derivedSpeakers = deriveParticipantsFromTranscript(
-      finalTranscript,
-      finalSpeakers
-    );
-    const finalStatus: MeetingRecord["status"] = reportError
-      ? "failed"
-      : streamEndedReason
-      ? "partial"
-      : "completed";
-
-    const finalizedRecord = buildReportMeetingFields(
-      {
-        ...draftRecord,
-        participants: derivedSpeakers,
-        transcript: finalTranscript,
-      },
-      finalReport,
-      finalStatus,
-      reportError || undefined
-    );
-
-    setRecordingState("completed");
-    setIsSummarizing(false);
-    setSelectedMeeting((prev) =>
-      prev && prev.id === meetingId ? finalizedRecord : prev
-    );
-    setMeetings((prev) => [
-      finalizedRecord,
-      ...prev.filter((m) => m.id !== meetingId && m.id !== activeRoomId),
-    ]);
-    if (finalizedRecord.actionItems.length > 0) {
-      dispatchDualRemindersForItems(
-        finalizedRecord.actionItems,
-        finalizedRecord.id,
-        finalizedRecord.title,
-        "assigned"
+      const derivedSpeakers = deriveParticipantsFromTranscript(
+        finalTranscript,
+        finalSpeakers
       );
-    }
-    syncMeetingsToServer([finalizedRecord]);
+      const finalStatus: MeetingRecord["status"] = reportError
+        ? "failed"
+        : streamEndedReason
+        ? "partial"
+        : "completed";
 
-    if (finalStatus === "failed") {
-      upsertLocalPendingMeeting(finalizedRecord);
-    } else {
-      removeLocalPendingMeeting(meetingId);
-    }
+      const finalizedRecord = buildReportMeetingFields(
+        {
+          ...draftRecord,
+          ...(uploadedAudioMeta || {}),
+          participants: derivedSpeakers,
+          transcript: finalTranscript,
+        },
+        finalReport,
+        finalStatus,
+        reportError || undefined
+      );
 
-    if (activeRoomId && activeRoomId !== meetingId) {
-      removeLocalPendingMeeting(activeRoomId);
-      finalizeRoomServerApi(activeRoomId, finalizedRecord).catch(() => {});
-    }
-
-    if (currentUser && db) {
-      try {
-        await updateMeetingReportInFirestore(currentUser.uid, finalizedRecord);
-        if (activeRoomId && activeRoomId !== meetingId) {
-          await deleteMeetingFromFirestore(currentUser.uid, { id: activeRoomId }).catch(
-            () => {}
-          );
-        }
-        const analytics = getFirebaseAnalytics();
-        if (analytics) {
-          logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
-        }
-      } catch {
-        setSyncNotice(
-          "Meeting saved locally. Cloud sync requires Firestore write permissions."
+      recordingStateRef.current = "completed";
+      setRecordingState("completed");
+      setIsSummarizing(false);
+      setSelectedMeeting((prev) =>
+        prev && prev.id === meetingId ? finalizedRecord : prev
+      );
+      setMeetings((prev) => [
+        finalizedRecord,
+        ...prev.filter((m) => m.id !== meetingId && m.id !== activeRoomId),
+      ]);
+      if (finalizedRecord.actionItems.length > 0) {
+        dispatchDualRemindersForItems(
+          finalizedRecord.actionItems,
+          finalizedRecord.id,
+          finalizedRecord.title,
+          "assigned"
         );
       }
-    }
+      syncMeetingsToServer([finalizedRecord]);
 
-    setRecordingState("idle");
+      if (finalStatus === "failed") {
+        upsertLocalPendingMeeting(finalizedRecord);
+      } else {
+        removeLocalPendingMeeting(meetingId);
+      }
+
+      if (activeRoomId && activeRoomId !== meetingId) {
+        removeLocalPendingMeeting(activeRoomId);
+        finalizeRoomServerApi(activeRoomId, finalizedRecord).catch(() => {});
+      }
+
+      if (currentUser && db) {
+        void backgroundSavePromise.then(async () => {
+          const latestRecord = uploadedAudioMeta
+            ? { ...finalizedRecord, ...uploadedAudioMeta }
+            : finalizedRecord;
+          try {
+            await updateMeetingReportInFirestore(currentUser.uid, latestRecord);
+            if (activeRoomId && activeRoomId !== meetingId) {
+              await deleteMeetingFromFirestore(currentUser.uid, { id: activeRoomId }).catch(
+                () => {}
+              );
+            }
+            const analytics = getFirebaseAnalytics();
+            if (analytics) {
+              logEvent(analytics, "meeting_saved", { duration_seconds: recordingSeconds });
+            }
+          } catch {
+            setSyncNotice(
+              "Meeting saved locally. Cloud sync requires Firestore write permissions."
+            );
+          }
+        });
+      }
+    } finally {
+      finalizeResolverRef.current = null;
+      activeSocket?.close();
+      if (socketRef.current === activeSocket) {
+        socketRef.current = null;
+      }
+      sessionIdRef.current = "";
+      stopAllActiveCaptureStreams();
+      setHasActiveAudio(false);
+      setWsState("idle");
+      setInFlightChunks(0);
+      setIsSummarizing(false);
+      recordingStateRef.current = "idle";
+      setRecordingState("idle");
+    }
   };
 
   const toggleActionItem = async (meetingId: string, actionId: string) => {
@@ -4800,7 +4904,9 @@ ${
     );
   }
 
-  const adminAuth = currentUser ? checkUserIsAdmin(currentUser.email) : { isAdmin: false };
+  const adminAuth = currentUser
+    ? checkUserIsAdmin(currentUser.email)
+    : { isAdmin: false, isSuperAdmin: false, isSubAdmin: false, permissions: [] };
   const canAccessAdminPortal = adminAuth.isAdmin;
 
   const navItems: Array<{
@@ -4852,6 +4958,18 @@ ${
 
   // Standalone Dedicated Admin Portal View
   if (currentView === "admin" && currentUser) {
+    if (!canAccessAdminPortal && !adminBootstrapDone) {
+      return (
+        <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 flex items-center justify-center p-6">
+          <div className="flex flex-col items-center space-y-3">
+            <Shield className="w-8 h-8 text-indigo-500 animate-pulse" />
+            <p className="text-xs font-mono text-zinc-500 dark:text-zinc-400">
+              Verifying administrative access...
+            </p>
+          </div>
+        </div>
+      );
+    }
     if (!canAccessAdminPortal) {
       return (
         <div className="min-h-screen bg-zinc-50 dark:bg-zinc-950 text-zinc-900 dark:text-zinc-100 flex items-center justify-center p-6 selection:bg-indigo-500 selection:text-white">
@@ -5058,6 +5176,20 @@ ${
                 <MessageSquare className="w-3.5 h-3.5" />
                 <span>Vinxa AI</span>
               </button>
+              {canAccessAdminPortal && (
+                <button
+                  type="button"
+                  onClick={() => navigateToView("admin")}
+                  className={`px-2.5 py-1.5 rounded-md transition-colors flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                    currentView === "admin"
+                      ? "text-indigo-600 dark:text-indigo-400 bg-indigo-500/10"
+                      : "text-zinc-500 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                  }`}
+                >
+                  <Shield className="w-3.5 h-3.5" />
+                  <span>Admin Portal</span>
+                </button>
+              )}
             </nav>
           </div>
 
@@ -5121,6 +5253,9 @@ ${
             { id: "tasks" as WorkspaceView, label: "Tasks", icon: ListChecks, onClick: () => navigateToView("tasks") },
             { id: "ask", label: "Vinxa AI", icon: MessageSquare, onClick: () => setShowAskMeetingsDrawer(true) },
             { id: "settings" as WorkspaceView, label: "Settings", icon: Settings, onClick: () => navigateToView("settings") },
+            ...(canAccessAdminPortal
+              ? [{ id: "admin" as WorkspaceView, label: "Admin", icon: Shield, onClick: () => navigateToView("admin") }]
+              : []),
           ].map((tab) => {
             const IconComp = tab.icon;
             const active = 'id' in tab && tab.id && currentView === tab.id;

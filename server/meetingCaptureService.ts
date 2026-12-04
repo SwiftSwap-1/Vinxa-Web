@@ -59,6 +59,8 @@ const httpDiarizationSessions = new Map<
 >();
 
 const STT_CHUNK_TIMEOUT_MS = 18000;
+const REASONING_TIMEOUT_MS = 12000;
+const STOP_QUEUE_FLUSH_TIMEOUT_MS = 3000;
 const PRIMARY_TRANSCRIBE_MODEL = "gemini-3.5-transcribe";
 const PRIMARY_REASONING_MODEL = "gemini-2.5-flash";
 const FALLBACK_REASONING_MODEL = [
@@ -66,6 +68,30 @@ const FALLBACK_REASONING_MODEL = [
   "gemini-3.1-flash-lite",
   "gemini-4-hydrogen",
 ];
+
+function buildThinkingConfig(model: string): Record<string, any> | undefined {
+  if (model.startsWith("gemini-2.5-flash")) {
+    return { thinkingBudget: 0 };
+  }
+  if (model === "gemini-4-hydrogen") {
+    return { thinkingLevel: "LOW" };
+  }
+  return undefined;
+}
+
+function withReasoningTimeout<T>(promise: Promise<T>, ms = REASONING_TIMEOUT_MS): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      const err = new Error("AI reasoning request timed out.") as Error & { status?: number };
+      err.status = 504;
+      reject(err);
+    }, ms);
+  });
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
 
 function createEmptyIntelligence(): LiveIntelligence {
   return {
@@ -829,49 +855,57 @@ Strict Grounding Rules:
 - For emergingActionItems: extract any assigned roles, works, or jobs. If no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no role is stated, set role to "Not specified". If no assigner is clear, set assignedBy to "Meeting Host". If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
 
   const response = await withGeminiRetry(
-    (model) =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, roles, deadlines, or decisions not grounded in the transcript.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-              topics: { type: Type.ARRAY, items: { type: Type.STRING } },
-              decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              emergingActionItems: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    task: { type: Type.STRING },
-                    role: { type: Type.STRING },
-                    assignee: { type: Type.STRING },
-                    assignedBy: { type: Type.STRING },
-                    deadline: { type: Type.STRING },
-                    uncertain: { type: Type.BOOLEAN },
+    (model) => {
+      const thinkingConfig = buildThinkingConfig(model);
+      return withReasoningTimeout(
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, roles, deadlines, or decisions not grounded in the transcript.",
+            maxOutputTokens: 1024,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                topics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                emergingActionItems: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      task: { type: Type.STRING },
+                      role: { type: Type.STRING },
+                      assignee: { type: Type.STRING },
+                      assignedBy: { type: Type.STRING },
+                      deadline: { type: Type.STRING },
+                      uncertain: { type: Type.BOOLEAN },
+                    },
+                    required: ["task", "role", "assignee", "assignedBy", "deadline", "uncertain"],
                   },
-                  required: ["task", "role", "assignee", "assignedBy", "deadline", "uncertain"],
                 },
               },
+              required: [
+                "keyPoints",
+                "topics",
+                "decisions",
+                "unresolvedQuestions",
+                "emergingActionItems",
+              ],
             },
-            required: [
-              "keyPoints",
-              "topics",
-              "decisions",
-              "unresolvedQuestions",
-              "emergingActionItems",
-            ],
           },
-        },
-      }),
+        }),
+        10000
+      );
+    },
     PRIMARY_REASONING_MODEL,
-    FALLBACK_REASONING_MODEL
+    FALLBACK_REASONING_MODEL,
+    1
   );
 
   const parsed = parseJsonObject(response.text || "{}");
@@ -936,7 +970,16 @@ export async function generateFinalMeetingReport(params: {
   }
 
   const ai = getServerGenAIClient();
-  const transcriptText = spoken
+  const compactSpoken =
+    spoken.length > 260
+      ? [
+          ...spoken.slice(0, 40),
+          ...spoken.slice(40, -220).filter((item) => item.highlighted),
+          ...spoken.slice(-220),
+        ]
+      : spoken;
+
+  const transcriptText = compactSpoken
     .map(
       (item) =>
         `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
@@ -972,64 +1015,71 @@ Strict Grounding Rules:
 7. Sentiment: One word such as Productive, Strategic, Technical, Collaborative, Exploratory, or Urgent.`;
 
   const response = await withGeminiRetry(
-    (model) =>
-      ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          systemInstruction:
-            "You are an expert meeting analyst. Never invent decisions, task owners, roles, or deadlines that are not supported by the transcript. Mark uncertain information explicitly.",
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              summary: { type: Type.STRING },
-              keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
-              keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
-              decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
-              actionItems: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    task: { type: Type.STRING },
-                    role: { type: Type.STRING },
-                    assignee: { type: Type.STRING },
-                    assignedBy: { type: Type.STRING },
-                    deadline: { type: Type.STRING },
-                    deadlineAt: { type: Type.STRING },
-                    uncertain: { type: Type.BOOLEAN },
+    (model) => {
+      const thinkingConfig = buildThinkingConfig(model);
+      return withReasoningTimeout(
+        ai.models.generateContent({
+          model,
+          contents: prompt,
+          config: {
+            systemInstruction:
+              "You are an expert meeting analyst. Never invent decisions, task owners, roles, or deadlines that are not supported by the transcript. Mark uncertain information explicitly.",
+            maxOutputTokens: 2048,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                summary: { type: Type.STRING },
+                keyTopics: { type: Type.ARRAY, items: { type: Type.STRING } },
+                keyPoints: { type: Type.ARRAY, items: { type: Type.STRING } },
+                decisions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                unresolvedQuestions: { type: Type.ARRAY, items: { type: Type.STRING } },
+                actionItems: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      task: { type: Type.STRING },
+                      role: { type: Type.STRING },
+                      assignee: { type: Type.STRING },
+                      assignedBy: { type: Type.STRING },
+                      deadline: { type: Type.STRING },
+                      deadlineAt: { type: Type.STRING },
+                      uncertain: { type: Type.BOOLEAN },
+                    },
+                    required: [
+                      "task",
+                      "role",
+                      "assignee",
+                      "assignedBy",
+                      "deadline",
+                      "deadlineAt",
+                      "uncertain",
+                    ],
                   },
-                  required: [
-                    "task",
-                    "role",
-                    "assignee",
-                    "assignedBy",
-                    "deadline",
-                    "deadlineAt",
-                    "uncertain",
-                  ],
                 },
+                uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
+                sentiment: { type: Type.STRING },
               },
-              uncertainties: { type: Type.ARRAY, items: { type: Type.STRING } },
-              sentiment: { type: Type.STRING },
+              required: [
+                "summary",
+                "keyTopics",
+                "keyPoints",
+                "decisions",
+                "unresolvedQuestions",
+                "actionItems",
+                "uncertainties",
+                "sentiment",
+              ],
             },
-            required: [
-              "summary",
-              "keyTopics",
-              "keyPoints",
-              "decisions",
-              "unresolvedQuestions",
-              "actionItems",
-              "uncertainties",
-              "sentiment",
-            ],
           },
-        },
-      }),
+        })
+      );
+    },
     PRIMARY_REASONING_MODEL,
-    FALLBACK_REASONING_MODEL
+    FALLBACK_REASONING_MODEL,
+    1
   );
 
   const parsed = parseJsonObject(response.text || "{}");
@@ -1138,7 +1188,12 @@ function maybeTriggerIntelligence(session: CaptureSessionState, ws: WebSocket) {
     });
 }
 
-export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
+export function attachMeetingCaptureWebSocket(
+  wss: WebSocketServer,
+  verifyToken: (
+    authHeader: string | undefined
+  ) => Promise<{ uid: string; email: string } | null> = verifyFirebaseBearerToken
+) {
   wss.on("connection", (ws, req) => {
     let authenticatedUid: string | null = null;
     const authRequired = Boolean(getFirebaseAuthApiKey());
@@ -1148,7 +1203,7 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         const reqUrl = new URL(req.url || "/", "http://localhost");
         const queryToken = reqUrl.searchParams.get("token");
         if (queryToken) {
-          const identity = await verifyFirebaseBearerToken(`Bearer ${queryToken}`);
+          const identity = await verifyToken(`Bearer ${queryToken}`);
           if (identity) {
             authenticatedUid = identity.uid;
           }
@@ -1164,7 +1219,7 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
     ): Promise<boolean> => {
       await initialAuthPromise;
       if (!authenticatedUid && authToken) {
-        const identity = await verifyFirebaseBearerToken(`Bearer ${authToken}`);
+        const identity = await verifyToken(`Bearer ${authToken}`);
         if (identity) {
           authenticatedUid = identity.uid;
         }
@@ -1390,6 +1445,10 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
         });
 
         session.queue = session.queue.then(async () => {
+          if (session.stopped) {
+            session.inFlightChunks = Math.max(0, session.inFlightChunks - 1);
+            return;
+          }
           try {
             const utterances = await transcribeAudioChunkStreaming(
               session,
@@ -1409,7 +1468,9 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
                 utterances,
                 speakers: [...session.speakers],
               });
-              maybeTriggerIntelligence(session, ws);
+              if (!session.stopped) {
+                maybeTriggerIntelligence(session, ws);
+              }
             }
           } catch (err) {
             const info = extractGeminiErrorMessage(err);
@@ -1444,7 +1505,12 @@ export function attachMeetingCaptureWebSocket(wss: WebSocketServer) {
           return;
         }
         session.stopped = true;
-        await session.queue;
+        await Promise.race([
+          session.queue,
+          new Promise<void>((resolve) =>
+            setTimeout(resolve, STOP_QUEUE_FLUSH_TIMEOUT_MS)
+          ),
+        ]);
 
         let report: MeetingSummaryReport;
         let reportError: string | undefined;

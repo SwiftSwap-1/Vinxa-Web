@@ -262,7 +262,8 @@ export default {
         fallbackModel,
         contents,
         systemInstruction,
-        responseSchema
+        responseSchema,
+        maxOutputTokens
       ) => {
         const rawChain = Array.isArray(modelChainInput)
           ? modelChainInput
@@ -276,8 +277,15 @@ export default {
           const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(
             apiKey
           )}`;
+          const thinkingCfg =
+            model === "gemini-4-hydrogen"
+              ? { thinkingConfig: { thinkingLevel: "LOW" } }
+              : model.startsWith("gemini-2.5-flash")
+              ? { thinkingConfig: { thinkingBudget: 0 } }
+              : {};
           const genConfig = {
-            ...(model === "gemini-4-hydrogen" ? { thinkingConfig: { thinkingLevel: "LOW" } } : {}),
+            ...thinkingCfg,
+            ...(typeof maxOutputTokens === "number" ? { maxOutputTokens } : {}),
             ...(responseSchema
               ? { responseMimeType: "application/json", responseSchema }
               : {}),
@@ -362,8 +370,12 @@ export default {
             ? new Date(meetingEndedAtIso).toISOString()
             : new Date().toISOString();
 
-        const transcriptText = transcript
-          .filter((item) => !item?.isSystemNote && item?.text)
+        const cleanUtterances = transcript.filter((item) => !item?.isSystemNote && item?.text);
+        const condensedUtterances =
+          cleanUtterances.length > 260
+            ? [...cleanUtterances.slice(0, 100), ...cleanUtterances.slice(-160)]
+            : cleanUtterances;
+        const transcriptText = condensedUtterances
           .map(
             (item) =>
               `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
@@ -442,7 +454,8 @@ Extract:
           FALLBACK_REASONING_MODELS,
           prompt,
           "You are Vinxa Live, an expert meeting analyst. Never fabricate facts.",
-          schema
+          schema,
+          2048
         );
 
         const parsed = safeParseJsonObject(rawText);

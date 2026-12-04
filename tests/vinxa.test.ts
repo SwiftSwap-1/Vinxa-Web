@@ -40,6 +40,10 @@ import {
   getPlatformUsers,
   getSubAdmins,
 } from "../src/services/adminStore";
+import {
+  resetAdminStoreMemoryForTests,
+  setAdminPersistenceEnabledForTests,
+} from "../server/adminPersistence";
 
 function makeSineWave(freqHz: number, sampleRate: number, durationSec: number, amp = 0.25): Float32Array {
   const len = Math.floor(sampleRate * durationSec);
@@ -1470,6 +1474,169 @@ test("Action Items: resolves deadlines, evaluates post-deadline completed/overdu
   assert.deepEqual(getPlatformUsers(), []);
   assert.deepEqual(getAuditLogs(), []);
   assert.deepEqual(getSubAdmins(), []);
+});
+
+test("Admin RBAC & Sub-Admin server sync: appointed Sub-Admin receives admin portal access on bootstrap across sessions and regular users get 403", async () => {
+  setAdminPersistenceEnabledForTests(false);
+  resetAdminStoreMemoryForTests();
+
+  const tokenUsers: Record<string, { uid: string; email: string }> = {
+    "tok-super": { uid: "uid-super", email: "ayushgupt640@gmail.com" },
+    "tok-sub": { uid: "uid-sub", email: "subadmin.qa@vinxa.app" },
+    "tok-regular": { uid: "uid-reg", email: "member@vinxa.app" },
+  };
+
+  const { httpServer, wss } = await createAppServer({
+    disableVite: true,
+    verifyToken: async (authHeader) => {
+      const tok = String(authHeader || "").replace(/^Bearer\s+/i, "").trim();
+      return tokenUsers[tok] || null;
+    },
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const port = (httpServer.address() as AddressInfo).port;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Regular user bootstraps -> isAdmin false, empty admin lists
+    const regBoot = await fetch(`${baseUrl}/api/admin/bootstrap`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-regular",
+      },
+      body: JSON.stringify({ username: "Regular Member" }),
+    });
+    assert.equal(regBoot.status, 200);
+    const regJson = (await regBoot.json()) as any;
+    assert.equal(regJson.isAdmin, false);
+    assert.equal(regJson.isSubAdmin, false);
+    assert.deepEqual(regJson.subAdmins, []);
+    assert.deepEqual(regJson.users, []);
+
+    // 2. Non-super-admin cannot appoint a Sub-Admin
+    const deniedAppoint = await fetch(`${baseUrl}/api/admin/subadmins`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-regular",
+      },
+      body: JSON.stringify({
+        email: "subadmin.qa@vinxa.app",
+        name: "QA SubAdmin",
+        permissions: ["view_users"],
+      }),
+    });
+    assert.equal(deniedAppoint.status, 403);
+
+    // 3. Super Admin appoints subadmin.qa@vinxa.app
+    const appointRes = await fetch(`${baseUrl}/api/admin/subadmins`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-super",
+      },
+      body: JSON.stringify({
+        email: "SubAdmin.QA@vinxa.app",
+        name: "QA SubAdmin",
+        permissions: ["view_users", "send_mails"],
+      }),
+    });
+    assert.equal(appointRes.status, 200);
+    const appointJson = (await appointRes.json()) as any;
+    assert.equal(appointJson.subAdmin.email, "subadmin.qa@vinxa.app");
+
+    // 4. Appointed Sub-Admin signs in on any device/session and bootstraps -> sees Admin Portal + users
+    const subBoot = await fetch(`${baseUrl}/api/admin/bootstrap`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: "Bearer tok-sub",
+      },
+      body: JSON.stringify({ username: "QA SubAdmin" }),
+    });
+    assert.equal(subBoot.status, 200);
+    const subJson = (await subBoot.json()) as any;
+    assert.equal(subJson.isAdmin, true);
+    assert.equal(subJson.isSuperAdmin, false);
+    assert.equal(subJson.isSubAdmin, true);
+    assert.deepEqual(subJson.permissions, ["view_users", "send_mails"]);
+    assert.ok(subJson.users.some((u: any) => u.email === "member@vinxa.app"));
+    assert.ok(subJson.subAdmins.some((s: any) => s.email === "subadmin.qa@vinxa.app"));
+
+    // 5. Super Admin revokes Sub-Admin -> Sub-Admin immediately loses access on next bootstrap
+    const revokeRes = await fetch(
+      `${baseUrl}/api/admin/subadmins/${encodeURIComponent(appointJson.subAdmin.id)}`,
+      {
+        method: "DELETE",
+        headers: { Authorization: "Bearer tok-super" },
+      }
+    );
+    assert.equal(revokeRes.status, 200);
+
+    const subAfterRevoke = await fetch(`${baseUrl}/api/admin/bootstrap`, {
+      headers: { Authorization: "Bearer tok-sub" },
+    });
+    const afterRevokeJson = (await subAfterRevoke.json()) as any;
+    assert.equal(afterRevokeJson.isAdmin, false);
+    assert.equal(afterRevokeJson.isSubAdmin, false);
+  } finally {
+    resetAdminStoreMemoryForTests();
+    setAdminPersistenceEnabledForTests(true);
+    wss.clients.forEach((c) => c.terminate());
+    wss.close();
+    httpServer.closeAllConnections?.();
+    httpServer.close();
+  }
+});
+
+test("WebSocket session:stop returns immediate SESSION_NOT_FOUND error when session expired so stopping never hangs", async () => {
+  const { httpServer, wss } = await createAppServer({
+    disableVite: true,
+    verifyToken: async (authHeader) => {
+      const tok = String(authHeader || "").replace(/^Bearer\s+/i, "").trim();
+      return tok === "ws-fast-stop" ? { uid: "u-fast", email: "fast@vinxa.app" } : null;
+    },
+  });
+  await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+  const port = (httpServer.address() as AddressInfo).port;
+
+  try {
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/ws/meeting-capture?token=ws-fast-stop`);
+    await new Promise<void>((resolve, reject) => {
+      ws.on("open", () => resolve());
+      ws.on("error", reject);
+    });
+
+    const msgPromise = new Promise<any>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("Timed out waiting for SESSION_NOT_FOUND")), 1500);
+      ws.on("message", (buf) => {
+        const parsed = JSON.parse(buf.toString());
+        if (parsed.type === "error") {
+          clearTimeout(timer);
+          resolve(parsed);
+        }
+      });
+    });
+
+    ws.send(
+      JSON.stringify({
+        type: "session:stop",
+        sessionId: "non-existent-room-1",
+        autoSummarize: true,
+      })
+    );
+
+    const errMsg = await msgPromise;
+    assert.equal(errMsg.code, "SESSION_NOT_FOUND");
+    assert.equal(errMsg.recoverable, false);
+    ws.close();
+  } finally {
+    wss.clients.forEach((c) => c.terminate());
+    wss.close();
+    httpServer.closeAllConnections?.();
+    httpServer.close();
+  }
 });
 
 

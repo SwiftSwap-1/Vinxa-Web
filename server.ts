@@ -7,6 +7,7 @@ import { fileURLToPath } from "url";
 import dotenv from "dotenv";
 import { WebSocketServer } from "ws";
 import type { MeetingRecord } from "./src/types/meeting";
+import type { SubAdminPermission } from "./src/types/admin";
 import {
   askAcrossMeetings,
   mergeMeetingArchives,
@@ -19,6 +20,22 @@ import {
   getServerGenAIClient,
   transcribeDiarizedHttpSegment,
 } from "./server/meetingCaptureService";
+import {
+  appendAuditLogServer,
+  appointSubAdminServer,
+  bootstrapAdminStateServer,
+  checkAdminAuthorizationServer,
+  clearAuditLogsServer,
+  deletePlatformUserServer,
+  listAdminUsersServer,
+  listAuditLogsServer,
+  listSubAdminsServer,
+  resetUserTokensUsedServer,
+  revokeSubAdminServer,
+  setUserBanStatusServer,
+  updateAllUsersAiLimitServer,
+  updateUserAiLimitServer,
+} from "./server/adminPersistence";
 import {
   deleteAllMeetingsForUser,
   deleteMeetingPermanently,
@@ -42,17 +59,19 @@ interface AuthenticatedRequest extends Request {
   authUser?: { uid: string; email: string };
 }
 
-async function requireAuth(
-  req: AuthenticatedRequest,
-  res: Response,
-  next: NextFunction
-) {
-  const identity = await verifyFirebaseBearerToken(req.headers.authorization);
-  if (!identity) {
-    return res.status(401).json({ error: "Authentication required." });
-  }
-  req.authUser = identity;
-  return next();
+type TokenVerifier = (
+  authHeader: string | undefined
+) => Promise<{ uid: string; email: string } | null>;
+
+function createRequireAuth(verifier: TokenVerifier = verifyFirebaseBearerToken) {
+  return async (req: AuthenticatedRequest, res: Response, next: NextFunction) => {
+    const identity = await verifier(req.headers.authorization);
+    if (!identity) {
+      return res.status(401).json({ error: "Authentication required." });
+    }
+    req.authUser = identity;
+    return next();
+  };
 }
 
 interface RateBucket {
@@ -207,7 +226,9 @@ function injectSeoMeta(
 
 export async function createAppServer(options?: {
   disableVite?: boolean;
+  verifyToken?: TokenVerifier;
 }) {
+  const requireAuth = createRequireAuth(options?.verifyToken || verifyFirebaseBearerToken);
   const app = express();
   app.set("trust proxy", 1);
   const httpServer = http.createServer(app);
@@ -215,7 +236,7 @@ export async function createAppServer(options?: {
     server: httpServer,
     path: "/ws/meeting-capture",
   });
-  attachMeetingCaptureWebSocket(wss);
+  attachMeetingCaptureWebSocket(wss, options?.verifyToken);
 
   app.use((_req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -413,12 +434,18 @@ User Question: ${question.trim()}`;
       let response: any;
       for (let i = 0; i < qaModels.length; i++) {
         try {
+          const model = qaModels[i];
           response = await ai.models.generateContent({
-            model: qaModels[i],
+            model,
             contents: prompt,
             config: {
               systemInstruction:
                 "You are a grounded meeting analyst. Never invent facts, owners, deadlines, or decisions unsupported by the provided transcript and summary.",
+              ...(model.startsWith("gemini-2.5-flash")
+                ? { thinkingConfig: { thinkingBudget: 0 } }
+                : model === "gemini-4-hydrogen"
+                ? { thinkingConfig: { thinkingLevel: "LOW" as any } }
+                : {}),
             },
           });
           break;
@@ -537,6 +564,223 @@ User Question: ${question.trim()}`;
       }
     }
   );
+
+  // --- Authenticated Admin & Sub-Admin Role, Moderation & Audit Endpoints ---
+
+  const handleBootstrapAdmin = (req: AuthenticatedRequest, res: Response) => {
+    const authUser = req.authUser!;
+    const body = req.body && typeof req.body === "object" ? req.body : {};
+    const state = bootstrapAdminStateServer({
+      uid: authUser.uid,
+      email: authUser.email,
+      username: typeof body.username === "string" ? body.username : undefined,
+      meetingsCount:
+        typeof body.meetingsCount === "number" ? body.meetingsCount : undefined,
+      storageUsedBytes:
+        typeof body.storageUsedBytes === "number" ? body.storageUsedBytes : undefined,
+    });
+    return res.json(state);
+  };
+
+  app.get("/api/admin/bootstrap", requireAuth, handleBootstrapAdmin);
+  app.post("/api/admin/bootstrap", requireAuth, handleBootstrapAdmin);
+
+  app.post("/api/admin/subadmins", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isSuperAdmin) {
+      return res
+        .status(403)
+        .json({ error: "Only Super Administrators can appoint Sub-Admins." });
+    }
+    const { email, name, permissions } = req.body || {};
+    if (!email || typeof email !== "string" || !email.trim()) {
+      return res.status(400).json({ error: "Sub-Admin email is required." });
+    }
+    const record = appointSubAdminServer(caller.email, {
+      email,
+      name: typeof name === "string" ? name : "",
+      permissions: Array.isArray(permissions)
+        ? (permissions as SubAdminPermission[])
+        : [],
+    });
+    return res.json({
+      subAdmin: record,
+      subAdmins: listSubAdminsServer(),
+      users: listAdminUsersServer(),
+      auditLogs: listAuditLogsServer(),
+    });
+  });
+
+  app.delete("/api/admin/subadmins/:id", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isSuperAdmin) {
+      return res
+        .status(403)
+        .json({ error: "Only Super Administrators can revoke Sub-Admins." });
+    }
+    const revoked = revokeSubAdminServer(caller.email, req.params.id);
+    if (!revoked) {
+      return res.status(404).json({ error: "Sub-Admin record not found." });
+    }
+    return res.json({
+      revoked,
+      subAdmins: listSubAdminsServer(),
+      users: listAdminUsersServer(),
+      auditLogs: listAuditLogsServer(),
+    });
+  });
+
+  app.post("/api/admin/users/:uid/ban", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isSuperAdmin && !callerAuth.permissions.includes("ban_users")) {
+      return res
+        .status(403)
+        .json({ error: "Permission denied: 'ban_users' permission required." });
+    }
+    const updated = setUserBanStatusServer(
+      caller.email,
+      req.params.uid,
+      Boolean(req.body?.isBanned)
+    );
+    if (!updated) {
+      return res.status(404).json({ error: "User record not found." });
+    }
+    return res.json({
+      user: updated,
+      users: listAdminUsersServer(),
+      auditLogs: listAuditLogsServer(),
+    });
+  });
+
+  app.delete("/api/admin/users/:uid", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isSuperAdmin && !callerAuth.permissions.includes("delete_data")) {
+      return res
+        .status(403)
+        .json({ error: "Permission denied: 'delete_data' permission required." });
+    }
+    const result = deletePlatformUserServer(caller.email, req.params.uid);
+    if (!result.success) {
+      return res.status(404).json({ error: "User record not found." });
+    }
+    return res.json({
+      ...result,
+      users: listAdminUsersServer(),
+      auditLogs: listAuditLogsServer(),
+    });
+  });
+
+  app.post(
+    "/api/admin/users/:uid/ai-limit",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const caller = req.authUser!;
+      const callerAuth = checkAdminAuthorizationServer(caller.email);
+      if (
+        !callerAuth.isSuperAdmin &&
+        !callerAuth.permissions.includes("manage_ai_limits")
+      ) {
+        return res.status(403).json({
+          error: "Permission denied: 'manage_ai_limits' permission required.",
+        });
+      }
+      const updated = updateUserAiLimitServer(
+        caller.email,
+        req.params.uid,
+        Number(req.body?.newLimit)
+      );
+      if (!updated) {
+        return res.status(404).json({ error: "User record not found." });
+      }
+      return res.json({
+        user: updated,
+        users: listAdminUsersServer(),
+        auditLogs: listAuditLogsServer(),
+      });
+    }
+  );
+
+  app.post(
+    "/api/admin/users/:uid/reset-tokens",
+    requireAuth,
+    (req: AuthenticatedRequest, res) => {
+      const caller = req.authUser!;
+      const callerAuth = checkAdminAuthorizationServer(caller.email);
+      if (
+        !callerAuth.isSuperAdmin &&
+        !callerAuth.permissions.includes("manage_ai_limits")
+      ) {
+        return res.status(403).json({
+          error: "Permission denied: 'manage_ai_limits' permission required.",
+        });
+      }
+      const updated = resetUserTokensUsedServer(caller.email, req.params.uid);
+      if (!updated) {
+        return res.status(404).json({ error: "User record not found." });
+      }
+      return res.json({
+        user: updated,
+        users: listAdminUsersServer(),
+        auditLogs: listAuditLogsServer(),
+      });
+    }
+  );
+
+  app.post("/api/admin/ai-limits/bulk", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (
+      !callerAuth.isSuperAdmin &&
+      !callerAuth.permissions.includes("manage_ai_limits")
+    ) {
+      return res.status(403).json({
+        error: "Permission denied: 'manage_ai_limits' permission required.",
+      });
+    }
+    const users = updateAllUsersAiLimitServer(
+      caller.email,
+      Number(req.body?.newLimit)
+    );
+    return res.json({
+      users,
+      auditLogs: listAuditLogsServer(),
+    });
+  });
+
+  app.post("/api/admin/audit-logs", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isAdmin) {
+      return res.status(403).json({ error: "Administrative access required." });
+    }
+    const { action, targetUser, details } = req.body || {};
+    if (!action || !details) {
+      return res.status(400).json({ error: "Action and details are required." });
+    }
+    const log = appendAuditLogServer({
+      adminEmail: caller.email,
+      action: String(action).slice(0, 64),
+      targetUser: typeof targetUser === "string" ? targetUser.slice(0, 254) : undefined,
+      details: String(details).slice(0, 1000),
+    });
+    return res.json({ log, auditLogs: listAuditLogsServer() });
+  });
+
+  app.delete("/api/admin/audit-logs", requireAuth, (req: AuthenticatedRequest, res) => {
+    const caller = req.authUser!;
+    const callerAuth = checkAdminAuthorizationServer(caller.email);
+    if (!callerAuth.isSuperAdmin) {
+      return res
+        .status(403)
+        .json({ error: "Only Super Administrators can clear audit logs." });
+    }
+    clearAuditLogsServer();
+    return res.json({ ok: true, auditLogs: [] });
+  });
 
   app.get("/api/health", (_req, res) => {
     const apiConfigured = Boolean(
