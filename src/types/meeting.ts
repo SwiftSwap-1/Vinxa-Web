@@ -86,6 +86,10 @@ export interface InterimTranscriptState {
   uncertainSpeaker?: boolean;
 }
 
+export type TaskPriority = "high" | "medium" | "low";
+
+export type TaskWorkflowStatus = "todo" | "in_progress" | "done";
+
 export interface ActionItem {
   id: string;
   task: string;
@@ -102,6 +106,10 @@ export interface ActionItem {
   reminderSentToAssigner?: boolean;
   reminderSentAt?: string;
   uncertain?: boolean;
+  priority?: TaskPriority;
+  status?: TaskWorkflowStatus;
+  sourceQuote?: string;
+  timestamp?: string;
 }
 
 export interface EmergingActionItem {
@@ -138,6 +146,9 @@ export interface MeetingSummaryReport {
     deadline: string;
     deadlineAt?: string;
     uncertain: boolean;
+    priority?: TaskPriority;
+    sourceQuote?: string;
+    timestamp?: string;
   }>;
   uncertainties: string[];
   sentiment: string;

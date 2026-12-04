@@ -30,6 +30,7 @@ import type {
   MeetingRecord,
   TranscriptItem,
 } from "../types/meeting";
+import { SUPER_ADMIN_EMAILS } from "../types/admin";
 
 const INLINE_TRANSCRIPT_LIMIT = 80;
 
@@ -124,53 +125,134 @@ export function buildSearchKeywords(meeting: {
   return Array.from(new Set(words)).slice(0, 100);
 }
 
+const userProfileSyncLocks = new Map<string, Promise<void>>();
+
+function isPermissionDeniedError(err: unknown): boolean {
+  const code = String((err as any)?.code || "");
+  const message = String((err as any)?.message || err || "");
+  return (
+    code === "permission-denied" ||
+    /permission-denied|Missing or insufficient permissions/i.test(message)
+  );
+}
+
 export async function syncUserProfileToFirestore(
   fbUser: FirebaseUser,
   prefs?: {
     username?: string;
     autoSummarize?: boolean;
     defaultCaptureSource?: CaptureSource;
+    meetingsCount?: number;
+    storageUsedBytes?: number;
+    markLogin?: boolean;
   }
 ): Promise<void> {
-  const db = requireFirestoreInstance();
-  const userRef = doc(db, "users", fbUser.uid);
-  const path = `users/${fbUser.uid}`;
-  const username = (
-    prefs?.username ||
-    fbUser.displayName ||
-    fbUser.email?.split("@")[0] ||
-    "User"
-  )
-    .trim()
-    .slice(0, 120);
+  const prior = userProfileSyncLocks.get(fbUser.uid) || Promise.resolve();
+  const run = prior
+    .catch(() => {})
+    .then(async () => {
+      const db = requireFirestoreInstance();
+      const userRef = doc(db, "users", fbUser.uid);
+      const path = `users/${fbUser.uid}`;
+      const rawEmail = (fbUser.email || "").trim().slice(0, 254);
+      const emailLower = rawEmail.toLowerCase();
+      const username = (
+        prefs?.username ||
+        fbUser.displayName ||
+        rawEmail.split("@")[0] ||
+        "User"
+      )
+        .trim()
+        .slice(0, 120) || "User";
+      const isSuper = SUPER_ADMIN_EMAILS.includes(emailLower);
+      const todayKey = new Date().toISOString().slice(0, 10);
 
+      try {
+        const existingSnap = await getDoc(userRef);
+        if (!existingSnap.exists()) {
+          const baseProfile = {
+            uid: fbUser.uid,
+            username,
+            email: rawEmail,
+            autoSummarize: prefs?.autoSummarize ?? true,
+            defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          };
+          const extendedProfile = {
+            ...baseProfile,
+            lastLoginAt: new Date().toISOString(),
+            lastLoginAtMs: Date.now(),
+            meetingsCount: Math.max(0, Math.round(prefs?.meetingsCount ?? 0)),
+            storageUsedBytes: Math.max(0, Math.round(prefs?.storageUsedBytes ?? 0)),
+            isBanned: false,
+            aiTokenLimitDaily: isSuper ? 100000 : 200,
+            aiTokensUsedToday: 0,
+            lastTokenResetDate: todayKey,
+            hasCustomAiLimit: false,
+          };
+
+          try {
+            await setDoc(userRef, extendedProfile);
+          } catch (createErr) {
+            if (isPermissionDeniedError(createErr)) {
+              await setDoc(userRef, baseProfile);
+            } else {
+              throw createErr;
+            }
+          }
+        } else {
+          const corePatch: Record<string, unknown> = {
+            username,
+            email: rawEmail,
+            ...(typeof prefs?.autoSummarize === "boolean"
+              ? { autoSummarize: prefs.autoSummarize }
+              : {}),
+            ...(prefs?.defaultCaptureSource
+              ? { defaultCaptureSource: prefs.defaultCaptureSource }
+              : {}),
+            updatedAt: serverTimestamp(),
+          };
+          const extendedPatch: Record<string, unknown> = {
+            ...corePatch,
+            ...(prefs?.markLogin !== false
+              ? {
+                  lastLoginAt: new Date().toISOString(),
+                  lastLoginAtMs: Date.now(),
+                }
+              : {}),
+            ...(typeof prefs?.meetingsCount === "number" &&
+            Number.isFinite(prefs.meetingsCount)
+              ? { meetingsCount: Math.max(0, Math.round(prefs.meetingsCount)) }
+              : {}),
+            ...(typeof prefs?.storageUsedBytes === "number" &&
+            Number.isFinite(prefs.storageUsedBytes)
+              ? { storageUsedBytes: Math.max(0, Math.round(prefs.storageUsedBytes)) }
+              : {}),
+          };
+
+          try {
+            await updateDoc(userRef, extendedPatch);
+          } catch (updateErr) {
+            if (isPermissionDeniedError(updateErr)) {
+              await updateDoc(userRef, corePatch);
+            } else {
+              throw updateErr;
+            }
+          }
+        }
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, path);
+      }
+    });
+
+  userProfileSyncLocks.set(fbUser.uid, run);
   try {
-    const existingSnap = await getDoc(userRef);
-    if (!existingSnap.exists()) {
-      await setDoc(userRef, {
-        uid: fbUser.uid,
-        username,
-        email: (fbUser.email || "").slice(0, 254),
-        autoSummarize: prefs?.autoSummarize ?? true,
-        defaultCaptureSource: prefs?.defaultCaptureSource ?? "microphone",
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    } else {
-      await updateDoc(userRef, {
-        username,
-        email: (fbUser.email || "").slice(0, 254),
-        ...(typeof prefs?.autoSummarize === "boolean"
-          ? { autoSummarize: prefs.autoSummarize }
-          : {}),
-        ...(prefs?.defaultCaptureSource
-          ? { defaultCaptureSource: prefs.defaultCaptureSource }
-          : {}),
-        updatedAt: serverTimestamp(),
-      });
+    await run;
+  } finally {
+    if (userProfileSyncLocks.get(fbUser.uid) === run) {
+      userProfileSyncLocks.delete(fbUser.uid);
     }
-  } catch (err) {
-    handleFirestoreError(err, OperationType.WRITE, path);
   }
 }
 

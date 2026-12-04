@@ -42,23 +42,29 @@ import {
   getPlatformUsers,
   getAuditLogs,
   getSubAdmins,
+  getSystemAiConfig,
   checkUserIsAdmin,
-  bootstrapAdminFromServer,
-  appointSubAdminApi,
-  revokeSubAdminApi,
-  setUserBanStatusApi,
-  deletePlatformUserApi,
-  updateUserAiTokenLimitApi,
-  updateAllUsersAiTokenLimitApi,
-  resetUserAiTokensUsedApi,
-  addAuditLogApi,
-  clearAuditLogsApi,
+  subscribeAllPlatformUsersFirestore,
+  subscribeAuditLogsFirestore,
+  subscribeSubAdminsFirestore,
+  subscribeOwnSubAdminDocFirestore,
+  refreshAdminSnapshotOnceFirestore,
+  appointSubAdminFirestore,
+  revokeSubAdminFirestore,
+  setUserBanStatusFirestore,
+  deletePlatformUserFirestore,
+  updateUserAiTokenLimitFirestore,
+  updateAllUsersAiTokenLimitFirestore,
+  resetUserAiTokensUsedFirestore,
+  addAuditLogFirestore,
+  clearAuditLogsFirestore,
   TOKENS_PER_MESSAGE,
 } from "../services/adminStore";
 
 interface AdminPanelProps {
   currentUserEmail: string;
   currentUserName: string;
+  subAdminRecord?: SubAdminRecord | null;
   darkMode?: boolean;
   onToggleDarkMode?: () => void;
   onBackToApp?: () => void;
@@ -68,6 +74,7 @@ interface AdminPanelProps {
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   currentUserEmail,
   currentUserName,
+  subAdminRecord,
   darkMode = true,
   onToggleDarkMode,
   onBackToApp,
@@ -80,38 +87,82 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [users, setUsers] = useState<PlatformUserRecord[]>(() => getPlatformUsers());
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() => getAuditLogs());
   const [subAdmins, setSubAdmins] = useState<SubAdminRecord[]>(() => getSubAdmins());
+  const [liveOwnSubAdmin, setLiveOwnSubAdmin] = useState<SubAdminRecord | null>(
+    subAdminRecord ?? null
+  );
+  const [syncBusy, setSyncBusy] = useState(false);
+  const [syncError, setSyncError] = useState<string>("");
+  const [limitDrafts, setLimitDrafts] = useState<Record<string, string>>({});
 
-  // Admin and permission evaluation (re-evaluates whenever subAdmins syncs)
+  useEffect(() => {
+    setLiveOwnSubAdmin(subAdminRecord ?? null);
+  }, [subAdminRecord]);
+
+  // Admin and permission evaluation (re-evaluates whenever subAdmins or liveOwnSubAdmin syncs)
   const adminAuth = useMemo(
-    () => checkUserIsAdmin(currentUserEmail),
-    [currentUserEmail, subAdmins]
+    () => checkUserIsAdmin(currentUserEmail, liveOwnSubAdmin),
+    [currentUserEmail, liveOwnSubAdmin, subAdmins]
   );
   const isSuperAdmin = adminAuth.isSuperAdmin;
   const isSubAdmin = adminAuth.isSubAdmin;
   const permissions = adminAuth.permissions;
+  const canReadUsers = isSuperAdmin || permissions.includes("view_users");
+  const canReadAuditLogs = isSuperAdmin || permissions.includes("view_audit_logs");
 
   // Search queries
   const [userSearchQuery, setUserSearchQuery] = useState("");
   const [activitySearchQuery, setActivitySearchQuery] = useState("");
   const [activityFilter, setActivityFilter] = useState<string>("ALL");
 
-  const [bulkAiLimitInput, setBulkAiLimitInput] = useState<number>(200);
+  const [bulkAiLimitInput, setBulkAiLimitInput] = useState<number>(() => {
+    const sysCfg = getSystemAiConfig();
+    return sysCfg.bulkOverrideLimit ?? sysCfg.defaultDailyLimit ?? 200;
+  });
 
-  // Live auto-refresh from server + local cache
+  // Live real-time Firestore streams scoped by admin role & permissions
   useEffect(() => {
-    void bootstrapAdminFromServer({
-      email: currentUserEmail,
-      displayName: currentUserName,
-    }).then(() => reloadData());
+    const unsubs: Array<() => void> = [];
+    setSyncError("");
 
-    const pollInterval = setInterval(() => {
-      void bootstrapAdminFromServer({
-        email: currentUserEmail,
-        displayName: currentUserName,
-      }).then(() => reloadData());
-    }, 5000);
-    return () => clearInterval(pollInterval);
-  }, [currentUserEmail, currentUserName]);
+    if (isSuperAdmin) {
+      unsubs.push(
+        subscribeSubAdminsFirestore(
+          (list) => setSubAdmins(list),
+          (err) => setSyncError(err)
+        )
+      );
+    } else {
+      unsubs.push(
+        subscribeOwnSubAdminDocFirestore(
+          currentUserEmail,
+          (own) => setLiveOwnSubAdmin(own),
+          (err) => setSyncError(err)
+        )
+      );
+    }
+
+    if (canReadUsers) {
+      unsubs.push(
+        subscribeAllPlatformUsersFirestore(
+          (list) => setUsers(list),
+          (err) => setSyncError(err)
+        )
+      );
+    }
+
+    if (canReadAuditLogs) {
+      unsubs.push(
+        subscribeAuditLogsFirestore(
+          (logs) => setAuditLogs(logs),
+          (err) => setSyncError(err)
+        )
+      );
+    }
+
+    return () => {
+      unsubs.forEach((fn) => fn());
+    };
+  }, [currentUserEmail, isSuperAdmin, canReadUsers, canReadAuditLogs]);
 
   // Mail center state
   const [mailUserSearch, setMailUserSearch] = useState("");
@@ -151,13 +202,45 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   ]);
 
   // Session verification timer (checks every 5 mins)
-  const [sessionStatus, setSessionStatus] = useState("Active & Verified");
+  const [sessionStatus, setSessionStatus] = useState("Live Firestore Stream");
 
-  // Reload data helper
+  // Reload cache helper + manual Firestore refresh
   const reloadData = () => {
     setUsers(getPlatformUsers());
     setAuditLogs(getAuditLogs());
     setSubAdmins(getSubAdmins());
+  };
+
+  const handleManualSync = async () => {
+    setSyncBusy(true);
+    setSyncError("");
+    try {
+      const snap = await refreshAdminSnapshotOnceFirestore(
+        currentUserEmail,
+        permissions,
+        isSuperAdmin
+      );
+      if (snap.users) setUsers(snap.users);
+      if (snap.auditLogs) setAuditLogs(snap.auditLogs);
+      if (snap.subAdmins) setSubAdmins(snap.subAdmins);
+      if (snap.systemConfig) {
+        setBulkAiLimitInput(
+          snap.systemConfig.bulkOverrideLimit ??
+            snap.systemConfig.defaultDailyLimit ??
+            200
+        );
+      }
+      setSessionStatus(
+        `Synced ${new Date().toLocaleTimeString([], {
+          hour: "2-digit",
+          minute: "2-digit",
+        })}`
+      );
+    } catch (err: any) {
+      setSyncError(err?.message || "Failed to refresh Firestore data.");
+    } finally {
+      setSyncBusy(false);
+    }
   };
 
   useEffect(() => {
@@ -175,7 +258,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     const interval = setInterval(() => {
       const nowStr = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
       setSessionStatus(`Auto-Checked at ${nowStr}`);
-      void addAuditLogApi({
+      void addAuditLogFirestore({
         adminEmail: currentUserEmail,
         action: "SESSION_VERIFY",
         details: "Automated 5-minute administrative security session check verified.",
@@ -218,7 +301,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }
     try {
       const nextBan = !user.isBanned;
-      const res = await setUserBanStatusApi(user.uid, nextBan, currentUserEmail);
+      const res = await setUserBanStatusFirestore(user.uid, nextBan, currentUserEmail);
       if (res) reloadData();
     } catch (err: any) {
       setActionFeedback({ type: "error", msg: err?.message || "Failed to update ban status." });
@@ -238,7 +321,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       confirmLabel: "Delete User",
       onConfirm: async () => {
         try {
-          await deletePlatformUserApi(user.uid, currentUserEmail);
+          await deletePlatformUserFirestore(user.uid, currentUserEmail);
           reloadData();
           setActionFeedback({ type: "success", msg: `Deleted user ${user.email}.` });
         } catch (err: any) {
@@ -257,8 +340,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
     try {
-      await updateUserAiTokenLimitApi(uid, newLimit, currentUserEmail);
+      await updateUserAiTokenLimitFirestore(uid, newLimit, currentUserEmail);
+      setLimitDrafts((prev) => {
+        const next = { ...prev };
+        delete next[uid];
+        return next;
+      });
       reloadData();
+      setActionFeedback({
+        type: "success",
+        msg: `Updated daily AI token limit to ${newLimit} tokens.`,
+      });
     } catch (err: any) {
       setActionFeedback({ type: "error", msg: err?.message || "Failed to update AI limit." });
     }
@@ -273,8 +365,12 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
     try {
-      await resetUserAiTokensUsedApi(uid, currentUserEmail);
+      await resetUserAiTokensUsedFirestore(uid, currentUserEmail);
       reloadData();
+      setActionFeedback({
+        type: "success",
+        msg: "Reset user's daily AI tokens used to 0.",
+      });
     } catch (err: any) {
       setActionFeedback({ type: "error", msg: err?.message || "Failed to reset user tokens." });
     }
@@ -296,7 +392,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     openExternalLink(gmailUrl);
 
-    void addAuditLogApi({
+    void addAuditLogFirestore({
       adminEmail: currentUserEmail,
       action: "SEND_ADMIN_MAIL",
       targetUser: selectedMailUser.email,
@@ -325,7 +421,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     openExternalLink(mailtoLink);
 
-    void addAuditLogApi({
+    void addAuditLogFirestore({
       adminEmail: currentUserEmail,
       action: "SEND_ADMIN_MAIL",
       targetUser: selectedMailUser.email,
@@ -349,7 +445,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       return;
     }
     try {
-      await updateAllUsersAiTokenLimitApi(bulkAiLimitInput, currentUserEmail);
+      await updateAllUsersAiTokenLimitFirestore(bulkAiLimitInput, currentUserEmail);
       reloadData();
       setActionFeedback({
         type: "success",
@@ -374,17 +470,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
     try {
       const targetEmail = newSubEmail.trim().toLowerCase();
-      await appointSubAdminApi(currentUserEmail, {
+      const matchedUser = users.find(
+        (u) => u.email.toLowerCase().trim() === targetEmail
+      );
+      await appointSubAdminFirestore(currentUserEmail, {
         email: targetEmail,
         name: newSubName.trim(),
         permissions: newSubPerms,
+        targetUid: matchedUser?.uid,
       });
       setNewSubEmail("");
       setNewSubName("");
       reloadData();
       setActionFeedback({
         type: "success",
-        msg: `Appointed ${targetEmail} as Sub-Admin. They can now see Admin Portal after signing in.`,
+        msg: `Appointed ${targetEmail} as Sub-Admin. Their Admin Portal sidebar updates in real time.`,
       });
       setTimeout(() => setActionFeedback(null), 5000);
     } catch (err: any) {
@@ -405,7 +505,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       confirmLabel: "Revoke Access",
       onConfirm: async () => {
         try {
-          await revokeSubAdminApi(currentUserEmail, sub);
+          await revokeSubAdminFirestore(currentUserEmail, sub);
           reloadData();
           setActionFeedback({
             type: "success",
@@ -511,7 +611,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       confirmLabel: "Clear Logs",
       onConfirm: async () => {
         try {
-          await clearAuditLogsApi();
+          await clearAuditLogsFirestore();
           reloadData();
           setActionFeedback({ type: "success", msg: "Cleared administrative activity audit trail." });
         } catch (err: any) {
@@ -669,9 +769,18 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
           </div>
 
           <div className="flex items-center gap-3 text-xs">
+            <button
+              type="button"
+              onClick={handleManualSync}
+              disabled={syncBusy}
+              className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-200/70 dark:hover:bg-zinc-700 transition-colors disabled:opacity-50"
+              title="Refresh real-time Firestore records"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-indigo-500 ${syncBusy ? "animate-spin" : ""}`} />
+              <span>{syncBusy ? "Syncing..." : "Sync Firestore"}</span>
+            </button>
             <div className="hidden sm:flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-zinc-100 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 text-zinc-600 dark:text-zinc-300">
-              <RefreshCw className="w-3.5 h-3.5 text-indigo-500 animate-spin" />
-              <span>Session: <strong className="text-emerald-600 dark:text-emerald-400">{sessionStatus}</strong></span>
+              <span>Status: <strong className="text-emerald-600 dark:text-emerald-400">{sessionStatus}</strong></span>
             </div>
             <span className="px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-500/10 border border-indigo-200 dark:border-indigo-500/30 text-indigo-600 dark:text-indigo-400 font-medium">
               10 Tokens / Msg Enforced
@@ -681,6 +790,25 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
         {/* Viewport Content */}
         <div className="p-6 lg:p-8 space-y-6 max-w-7xl w-full mx-auto">
+          {syncError && (
+            <div
+              role="alert"
+              className="p-3.5 rounded-xl border border-amber-500/35 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-500" />
+                <span>{syncError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={handleManualSync}
+                className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-500 text-white font-medium shrink-0"
+              >
+                Retry Sync
+              </button>
+            </div>
+          )}
+
           {actionFeedback && (
             <div
               role="alert"
@@ -909,19 +1037,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                           )}
                         </td>
                         <td className="p-4">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-1.5">
                             <input
                               type="number"
                               min="0"
                               step="10"
                               disabled={!isSuperAdmin && !permissions.includes("manage_ai_limits")}
-                              value={u.aiTokenLimitDaily}
+                              value={limitDrafts[u.uid] ?? String(u.aiTokenLimitDaily)}
                               onChange={(e) =>
-                                handleUpdateAiLimit(u.uid, Math.max(0, Number(e.target.value)))
+                                setLimitDrafts((prev) => ({
+                                  ...prev,
+                                  [u.uid]: e.target.value,
+                                }))
                               }
-                              className="w-24 px-2 py-1 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-lg text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-indigo-500 font-mono disabled:opacity-50"
+                              className="w-20 px-2 py-1 bg-zinc-50 dark:bg-zinc-800 border border-zinc-200 dark:border-zinc-700 rounded-lg text-xs text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-indigo-500 font-mono disabled:opacity-50"
                             />
-                            <span className="text-zinc-500 text-[10px]">toks</span>
+                            <button
+                              type="button"
+                              disabled={!isSuperAdmin && !permissions.includes("manage_ai_limits")}
+                              onClick={() => {
+                                const parsed = Number(limitDrafts[u.uid] ?? u.aiTokenLimitDaily);
+                                const safeVal = Number.isFinite(parsed) ? Math.max(0, Math.round(parsed)) : u.aiTokenLimitDaily;
+                                void handleUpdateAiLimit(u.uid, safeVal);
+                              }}
+                              className="px-2 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-500 disabled:opacity-40 text-white text-[11px] font-medium"
+                            >
+                              Apply
+                            </button>
                           </div>
                         </td>
                         <td className="p-4">

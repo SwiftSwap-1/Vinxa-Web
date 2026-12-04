@@ -10,6 +10,7 @@ export interface SubAdminRecord {
   id: string;
   email: string;
   name: string;
+  targetUid?: string;
   appointedBy: string;
   appointedAt: string;
   permissions: SubAdminPermission[];
@@ -22,12 +23,33 @@ export interface PlatformUserRecord {
   username: string;
   createdAt: string;
   lastLoginAt: string;
+  lastLoginAtMs?: number;
   meetingsCount: number;
   storageUsedBytes: number;
   isBanned: boolean;
   aiTokenLimitDaily: number;
   aiTokensUsedToday: number;
+  lastTokenResetDate?: string;
+  hasCustomAiLimit?: boolean;
+  aiLimitUpdatedAtMs?: number;
   isSubAdmin?: boolean;
+}
+
+export interface SystemAiConfig {
+  defaultDailyLimit: number;
+  bulkOverrideLimit?: number | null;
+  bulkOverrideUpdatedAtMs?: number;
+  updatedAt?: string;
+  updatedBy?: string;
+}
+
+export interface UserLiveQuotaState {
+  used: number;
+  limit: number;
+  isBanned: boolean;
+  username: string;
+  source: "custom" | "system_bulk" | "default";
+  lastTokenResetDate: string;
 }
 
 export interface AuditLogEntry {
@@ -37,6 +59,7 @@ export interface AuditLogEntry {
   targetUser?: string;
   details: string;
   timestamp: string;
+  createdAtMs?: number;
 }
 
 export interface MailReasonTemplate {

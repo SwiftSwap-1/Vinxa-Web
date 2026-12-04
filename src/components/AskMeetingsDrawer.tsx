@@ -26,10 +26,11 @@ import {
   type SavedMeeting,
 } from "../services/askMeetingsService";
 import {
-  consumeUserTokens,
+  consumeUserTokensFirestore,
   getUserAiUsage,
   TOKENS_PER_MESSAGE,
 } from "../services/adminStore";
+import type { UserLiveQuotaState } from "../types/admin";
 
 export interface MeetingHighlightFocus {
   timestamp?: string;
@@ -51,7 +52,9 @@ interface AskMeetingsDrawerProps {
   isOpen: boolean;
   onClose: () => void;
   meetings: SavedMeeting[];
+  userUid?: string;
   userEmail?: string;
+  quotaState?: UserLiveQuotaState | null;
   onPrepareMeetings?: (targetMeetings: SavedMeeting[]) => Promise<SavedMeeting[]>;
   onOpenMeeting: (meetingId: string, focus?: MeetingHighlightFocus) => void;
   onStartMeeting: () => void;
@@ -134,7 +137,9 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   isOpen,
   onClose,
   meetings,
+  userUid,
   userEmail,
+  quotaState,
   onPrepareMeetings,
   onOpenMeeting,
   onStartMeeting,
@@ -147,10 +152,28 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
   const endRef = useRef<HTMLDivElement>(null);
 
   // Live Token usage state
-  const [tokenUsage, setTokenUsage] = useState(() => getUserAiUsage(userEmail));
+  const [tokenUsage, setTokenUsage] = useState(() =>
+    quotaState
+      ? {
+          used: quotaState.used,
+          limit: quotaState.limit,
+          isBanned: quotaState.isBanned,
+          username: quotaState.username,
+        }
+      : getUserAiUsage(userEmail || userUid)
+  );
 
   useEffect(() => {
-    const refreshUsage = () => setTokenUsage(getUserAiUsage(userEmail));
+    if (quotaState) {
+      setTokenUsage({
+        used: quotaState.used,
+        limit: quotaState.limit,
+        isBanned: quotaState.isBanned,
+        username: quotaState.username,
+      });
+      return;
+    }
+    const refreshUsage = () => setTokenUsage(getUserAiUsage(userEmail || userUid));
     refreshUsage();
     window.addEventListener("vinxa_admin_sync", refreshUsage);
     window.addEventListener("storage", refreshUsage);
@@ -158,7 +181,7 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
       window.removeEventListener("vinxa_admin_sync", refreshUsage);
       window.removeEventListener("storage", refreshUsage);
     };
-  }, [userEmail, isOpen]);
+  }, [userUid, userEmail, quotaState, isOpen]);
 
   useEffect(() => {
     if (isOpen) {
@@ -313,8 +336,12 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
     const trimmed = rawQuestion.trim();
     if (!trimmed || loading) return;
 
-    // Check token quota & deduct 10 tokens per message
-    const tokenResult = consumeUserTokens(userEmail, TOKENS_PER_MESSAGE);
+    // Check token quota & deduct 10 tokens per message via Firestore transaction
+    const tokenResult = await consumeUserTokensFirestore(
+      userUid,
+      userEmail,
+      TOKENS_PER_MESSAGE
+    );
     if (!tokenResult.allowed) {
       setErrorMsg(
         tokenResult.error ||
@@ -322,7 +349,11 @@ export const AskMeetingsDrawer: React.FC<AskMeetingsDrawerProps> = ({
       );
       return;
     }
-    setTokenUsage(getUserAiUsage(userEmail));
+    setTokenUsage((prev) => ({
+      ...prev,
+      used: tokenResult.used,
+      limit: tokenResult.limit,
+    }));
 
     const targetPool = scopedMeetings.length > 0 ? scopedMeetings : meetings;
 

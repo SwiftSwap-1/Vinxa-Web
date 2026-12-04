@@ -10,10 +10,65 @@
         "email": { "type": "string", "maxLength": 254 },
         "autoSummarize": { "type": "boolean" },
         "defaultCaptureSource": { "type": "string", "enum": ["tab", "microphone"] },
+        "lastLoginAt": { "type": "string", "maxLength": 80 },
+        "lastLoginAtMs": { "type": "number" },
+        "meetingsCount": { "type": "number" },
+        "storageUsedBytes": { "type": "number" },
+        "isBanned": { "type": "boolean" },
+        "aiTokenLimitDaily": { "type": "number" },
+        "aiTokensUsedToday": { "type": "number" },
+        "lastTokenResetDate": { "type": "string", "maxLength": 32 },
+        "hasCustomAiLimit": { "type": "boolean" },
+        "aiLimitUpdatedAtMs": { "type": "number" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["uid", "username", "email", "createdAt", "updatedAt"]
+    },
+    "SystemAiConfig": {
+      "title": "SystemAiConfig",
+      "description": "Global system-wide AI quota configuration.",
+      "type": "object",
+      "properties": {
+        "defaultDailyLimit": { "type": "number" },
+        "bulkOverrideLimit": { "type": "number" },
+        "bulkOverrideUpdatedAtMs": { "type": "number" },
+        "updatedAt": { "type": "string", "maxLength": 80 },
+        "updatedBy": { "type": "string", "maxLength": 254 }
+      },
+      "required": ["defaultDailyLimit"]
+    },
+    "SubAdmin": {
+      "title": "SubAdmin",
+      "description": "Delegated sub-administrator role and permission record keyed by lowercase email.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 254 },
+        "email": { "type": "string", "maxLength": 254 },
+        "name": { "type": "string", "maxLength": 120 },
+        "targetUid": { "type": "string", "maxLength": 128 },
+        "appointedBy": { "type": "string", "maxLength": 254 },
+        "appointedAt": { "type": "string", "maxLength": 80 },
+        "permissions": { "type": "array" },
+        "status": { "type": "string", "enum": ["active", "suspended"] }
+      },
+      "required": ["id", "email", "name", "appointedBy", "appointedAt", "permissions", "status"]
+    },
+    "AdminAuditLog": {
+      "title": "AdminAuditLog",
+      "description": "Immutable administrative audit trail entry.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "adminEmail": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 80 },
+        "targetUser": { "type": "string", "maxLength": 254 },
+        "details": { "type": "string", "maxLength": 1000 },
+        "timestamp": { "type": "string", "maxLength": 80 },
+        "createdAtMs": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "adminEmail", "action", "details", "timestamp", "createdAtMs"]
     },
     "Meeting": {
       "title": "Meeting",
@@ -193,6 +248,18 @@
     "/sharedMeetings/{shareToken}": {
       "schema": { "$ref": "#/entities/SharedMeeting" },
       "description": "Separately controlled read-only snapshot accessible strictly by exact unguessable share token."
+    },
+    "/adminPortal/{docId}": {
+      "schema": { "$ref": "#/entities/SystemAiConfig" },
+      "description": "Admin portal global configuration (systemConfig readable by signed-in users for quota enforcement)."
+    },
+    "/subAdmins/{emailKey}": {
+      "schema": { "$ref": "#/entities/SubAdmin" },
+      "description": "Delegated sub-administrator role records keyed by lowercase email."
+    },
+    "/adminAuditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AdminAuditLog" },
+      "description": "Append-only administrative audit logs."
     }
   }
 }

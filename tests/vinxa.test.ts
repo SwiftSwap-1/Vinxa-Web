@@ -36,9 +36,14 @@ import {
   resolveDeadlineIsoFromText,
 } from "../src/utils/actionItemUtils";
 import {
+  checkUserIsAdmin,
+  computeEffectiveDailyLimit,
+  computeEffectiveTokensUsedToday,
   getAuditLogs,
   getPlatformUsers,
   getSubAdmins,
+  getTodayDateKey,
+  mapFirestoreDocToPlatformUser,
 } from "../src/services/adminStore";
 import {
   resetAdminStoreMemoryForTests,
@@ -1780,6 +1785,94 @@ test("Cloudflare worker.js & PDF export handle multilingual transcripts with sim
     globalThis.fetch = realFetch;
   }
 });
+
+test("Firestore Admin Store: resolves system bulk vs custom AI limits, UTC day token reset, user doc mapping, and Sub-Admin delegation override", () => {
+  const today = getTodayDateKey();
+  const sysBulk = {
+    defaultDailyLimit: 200,
+    bulkOverrideLimit: 500,
+    bulkOverrideUpdatedAtMs: 2000,
+  };
+
+  assert.deepEqual(
+    computeEffectiveDailyLimit("member@vinxa.app", { aiTokenLimitDaily: 200, hasCustomAiLimit: false, aiLimitUpdatedAtMs: 1000 }, sysBulk),
+    { limit: 500, source: "system_bulk" }
+  );
+
+  assert.deepEqual(
+    computeEffectiveDailyLimit("member@vinxa.app", { aiTokenLimitDaily: 800, hasCustomAiLimit: true, aiLimitUpdatedAtMs: 3000 }, sysBulk),
+    { limit: 800, source: "custom" }
+  );
+
+  assert.deepEqual(
+    computeEffectiveDailyLimit("member@vinxa.app", { aiTokenLimitDaily: 800, hasCustomAiLimit: true, aiLimitUpdatedAtMs: 1500 }, sysBulk),
+    { limit: 500, source: "system_bulk" }
+  );
+
+  assert.equal(
+    computeEffectiveDailyLimit("ayushgupt640@gmail.com", { aiTokenLimitDaily: 300 }, sysBulk).limit,
+    100000
+  );
+
+  assert.equal(
+    computeEffectiveTokensUsedToday({ aiTokensUsedToday: 120, lastTokenResetDate: "2020-01-01" }, today),
+    0
+  );
+  assert.equal(
+    computeEffectiveTokensUsedToday({ aiTokensUsedToday: 120, lastTokenResetDate: today }, today),
+    120
+  );
+
+  const activeSub = {
+    id: "sub@vinxa.app",
+    email: "sub@vinxa.app",
+    name: "Sub Mod",
+    targetUid: "uid-sub-1",
+    appointedBy: "ayushgupt640@gmail.com",
+    appointedAt: today,
+    permissions: ["view_users", "manage_ai_limits"] as const,
+    status: "active" as const,
+  };
+  const mapped = mapFirestoreDocToPlatformUser(
+    "uid-sub-1",
+    {
+      uid: "uid-sub-1",
+      email: "Sub@Vinxa.app",
+      username: "Sub Mod",
+      meetingsCount: 4,
+      storageUsedBytes: 2048,
+      isBanned: false,
+      aiTokensUsedToday: 40,
+      lastTokenResetDate: today,
+      lastLoginAtMs: 123456,
+    },
+    sysBulk,
+    [{ ...activeSub, permissions: [...activeSub.permissions] }]
+  );
+  assert.equal(mapped.email, "sub@vinxa.app");
+  assert.equal(mapped.aiTokenLimitDaily, 500);
+  assert.equal(mapped.aiTokensUsedToday, 40);
+  assert.equal(mapped.meetingsCount, 4);
+  assert.equal(mapped.isSubAdmin, true);
+
+  const subAuth = checkUserIsAdmin("sub@vinxa.app", {
+    ...activeSub,
+    permissions: [...activeSub.permissions],
+  });
+  assert.equal(subAuth.isAdmin, true);
+  assert.equal(subAuth.isSubAdmin, true);
+  assert.equal(subAuth.isSuperAdmin, false);
+  assert.deepEqual(subAuth.permissions, ["view_users", "manage_ai_limits"]);
+
+  const suspendedAuth = checkUserIsAdmin("sub@vinxa.app", {
+    ...activeSub,
+    permissions: [...activeSub.permissions],
+    status: "suspended",
+  });
+  assert.equal(suspendedAuth.isAdmin, false);
+  assert.equal(suspendedAuth.isSubAdmin, false);
+});
+
 
 
 

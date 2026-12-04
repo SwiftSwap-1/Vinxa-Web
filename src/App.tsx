@@ -86,11 +86,16 @@ import {
 import type { SavedMeeting } from "./services/askMeetingsService";
 import { LandingPage } from "./components/LandingPage";
 import { AdminPanel } from "./components/AdminPanel";
-import { SUPER_ADMIN_EMAILS } from "./types/admin";
 import {
-  bootstrapAdminFromServer,
+  SUPER_ADMIN_EMAILS,
+  type SubAdminRecord,
+  type UserLiveQuotaState,
+} from "./types/admin";
+import {
   checkUserBanned,
   checkUserIsAdmin,
+  subscribeOwnSubAdminDocFirestore,
+  subscribeUserAccountQuotaState,
   syncCurrentSignedInUser,
 } from "./services/adminStore";
 import {
@@ -668,11 +673,15 @@ function VinxaApp() {
 
   const [adminSyncTick, setAdminSyncTick] = useState(0);
   const [adminBootstrapDone, setAdminBootstrapDone] = useState(false);
+  const [ownSubAdminRecord, setOwnSubAdminRecord] = useState<SubAdminRecord | null>(null);
+  const [userQuotaState, setUserQuotaState] = useState<UserLiveQuotaState | null>(null);
 
   useEffect(() => {
     if (!currentUser?.email) {
       setIsAccountBanned(false);
       setAdminBootstrapDone(false);
+      setOwnSubAdminRecord(null);
+      setUserQuotaState(null);
       return;
     }
     syncCurrentSignedInUser(currentUser, meetings.length);
@@ -682,27 +691,52 @@ function VinxaApp() {
     };
     refreshFromCache();
 
-    let active = true;
-    const syncRemote = () => {
-      void bootstrapAdminFromServer(currentUser, meetings.length).finally(() => {
-        if (active) {
-          setAdminBootstrapDone(true);
-          refreshFromCache();
-        }
-      });
-    };
-    syncRemote();
-    const poll = setInterval(syncRemote, 15000);
+    const unsubSubAdmin = subscribeOwnSubAdminDocFirestore(
+      currentUser.email,
+      (subDoc) => {
+        setOwnSubAdminRecord(subDoc);
+        setAdminBootstrapDone(true);
+        setAdminSyncTick((t) => t + 1);
+      },
+      () => {
+        setAdminBootstrapDone(true);
+      }
+    );
+
+    const unsubQuota = subscribeUserAccountQuotaState(
+      currentUser.uid,
+      currentUser.email,
+      (quota) => {
+        setUserQuotaState(quota);
+        setIsAccountBanned(quota.isBanned);
+        setAdminSyncTick((t) => t + 1);
+      }
+    );
 
     window.addEventListener("vinxa_admin_sync", refreshFromCache);
     window.addEventListener("storage", refreshFromCache);
     return () => {
-      active = false;
-      clearInterval(poll);
+      unsubSubAdmin();
+      unsubQuota();
       window.removeEventListener("vinxa_admin_sync", refreshFromCache);
       window.removeEventListener("storage", refreshFromCache);
     };
-  }, [currentUser?.email, currentUser?.uid, meetings.length]);
+  }, [currentUser?.email, currentUser?.uid]);
+
+  useEffect(() => {
+    if (!auth?.currentUser || !db || !currentUser) return;
+    syncCurrentSignedInUser(currentUser, meetings.length);
+    const totalStorageBytes = meetings.reduce(
+      (sum, m) => sum + (typeof m.recordingSizeBytes === "number" ? m.recordingSizeBytes : 0),
+      0
+    );
+    syncUserProfileToFirestore(auth.currentUser, {
+      username: currentUser.username,
+      meetingsCount: meetings.length,
+      storageUsedBytes: totalStorageBytes,
+      markLogin: false,
+    }).catch(() => {});
+  }, [currentUser?.uid, meetings.length]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingRecord | null>(null);
   const [isSummarizing, setIsSummarizing] = useState(false);
   const [retryingReport, setRetryingReport] = useState(false);
@@ -2046,6 +2080,12 @@ function VinxaApp() {
         signupPassword
       );
       await updateProfile(cred.user, { displayName: signupUsername.trim() });
+      syncUserProfileToFirestore(cred.user, {
+        username: signupUsername.trim(),
+        autoSummarize,
+        defaultCaptureSource,
+        markLogin: true,
+      }).catch(() => {});
       const analytics = getFirebaseAnalytics();
       if (analytics) {
         logEvent(analytics, "sign_up", { method: "email" });
@@ -4959,8 +4999,9 @@ ${
     );
   }
 
+  void adminSyncTick;
   const adminAuth = currentUser
-    ? checkUserIsAdmin(currentUser.email)
+    ? checkUserIsAdmin(currentUser.email, ownSubAdminRecord)
     : { isAdmin: false, isSuperAdmin: false, isSubAdmin: false, permissions: [] };
   const canAccessAdminPortal = adminAuth.isAdmin;
 
@@ -5051,6 +5092,7 @@ ${
       <AdminPanel
         currentUserEmail={currentUser.email}
         currentUserName={currentUser.username}
+        subAdminRecord={ownSubAdminRecord}
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode(!darkMode)}
         onBackToApp={() => navigateToView("dashboard")}
@@ -5137,6 +5179,37 @@ ${
         </nav>
 
         <div className="p-3 shrink-0 border-t border-zinc-200 dark:border-zinc-800/80 space-y-2">
+          {userQuotaState && (
+            <button
+              type="button"
+              onClick={() => setShowAskMeetingsDrawer(true)}
+              className="w-full text-left px-2.5 py-2 rounded-lg border border-zinc-200/80 dark:border-zinc-800/80 bg-zinc-50/70 dark:bg-zinc-900/50 hover:bg-zinc-100 dark:hover:bg-zinc-800/60 transition-colors space-y-1"
+              title="Open Vinxa AI & view remaining daily quota"
+            >
+              <div className="flex items-center justify-between text-[10px]">
+                <span className="font-medium text-zinc-600 dark:text-zinc-300">Daily AI Quota</span>
+                <span className="font-mono tabular-nums text-indigo-600 dark:text-indigo-400">
+                  {Math.max(0, userQuotaState.limit - userQuotaState.used)} / {userQuotaState.limit}
+                </span>
+              </div>
+              <div className="w-full h-1 rounded-full bg-zinc-200 dark:bg-zinc-800 overflow-hidden">
+                <div
+                  className={`h-full transition-all ${
+                    userQuotaState.used >= userQuotaState.limit
+                      ? "bg-rose-500"
+                      : "bg-indigo-600 dark:bg-indigo-500"
+                  }`}
+                  style={{
+                    width: `${Math.min(
+                      100,
+                      (userQuotaState.used / Math.max(1, userQuotaState.limit)) * 100
+                    )}%`,
+                  }}
+                />
+              </div>
+            </button>
+          )}
+
           <div className="px-2 py-1.5">
             <p className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
               {currentUser.username}
@@ -7864,6 +7937,22 @@ ${
                   </span>
                 </div>
 
+                {userQuotaState && (
+                  <div className="p-3 rounded-lg border border-indigo-500/20 bg-indigo-500/[0.05] flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div>
+                      <p className="font-medium text-zinc-900 dark:text-zinc-100">
+                        Daily AI Token Quota ({userQuotaState.source === "custom" ? "Custom Limit" : userQuotaState.source === "system_bulk" ? "System Policy" : "Standard Plan"})
+                      </p>
+                      <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                        {userQuotaState.used} used today · {Math.max(0, userQuotaState.limit - userQuotaState.used)} remaining (resets at 00:00 UTC)
+                      </p>
+                    </div>
+                    <span className="font-mono text-xs font-semibold text-indigo-600 dark:text-indigo-400">
+                      {userQuotaState.used} / {userQuotaState.limit} tokens
+                    </span>
+                  </div>
+                )}
+
                 <form onSubmit={handleUpdateAccount} className="space-y-3">
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                     <div className="space-y-1">
@@ -7994,7 +8083,9 @@ ${
         isOpen={showAskMeetingsDrawer}
         onClose={() => setShowAskMeetingsDrawer(false)}
         meetings={askMeetingsArchive}
+        userUid={currentUser?.uid}
         userEmail={currentUser?.email}
+        quotaState={userQuotaState}
         onPrepareMeetings={prepareAskMeetingsArchive}
         onOpenMeeting={async (meetingId, focus) => {
           const foundInMem = meetings.find((m) => m.id === meetingId);
