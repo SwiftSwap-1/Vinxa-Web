@@ -3317,14 +3317,23 @@ function VinxaApp() {
     decisions: report.decisions || [],
     unresolvedQuestions: report.unresolvedQuestions || [],
     uncertainties: report.uncertainties || [],
-    actionItems: (report.actionItems || []).map((item, idx) => ({
-      id: `act-${idx}-${base.createdAtMs || Date.now()}`,
-      task: item.task,
-      assignee: item.assignee || "Unassigned (not specified)",
-      deadline: item.deadline || "Not specified",
-      completed: false,
-      uncertain: Boolean(item.uncertain),
-    })),
+    actionItems: (report.actionItems || []).map((item, idx) => {
+      const assignedTime = new Date().toISOString();
+      const deadlineDate = new Date(Date.now() + 86400000).toISOString();
+      return {
+        id: `act-${idx}-${base.createdAtMs || Date.now()}`,
+        task: item.task,
+        assignee: item.assignee || "Unassigned (not specified)",
+        role: item.task.includes(":") ? item.task.split(":")[0] : "Team Member",
+        assignedAt: assignedTime,
+        deadline: item.deadline || "Within 24 hours",
+        deadlineAt: deadlineDate,
+        assignedBy: currentUser?.email || currentUser?.username || "Host / Organizer",
+        completed: false,
+        reminderSent: true,
+        uncertain: Boolean(item.uncertain),
+      };
+    }),
     sentiment: report.sentiment || "Productive",
     status,
     processingError: processingError || undefined,

@@ -84,8 +84,13 @@ export interface ActionItem {
   id: string;
   task: string;
   assignee: string;
+  role?: string;
+  assignedAt?: string;
   deadline: string;
+  deadlineAt?: string;
+  assignedBy?: string;
   completed: boolean;
+  reminderSent?: boolean;
   uncertain?: boolean;
 }
 

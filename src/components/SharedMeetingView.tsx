@@ -398,9 +398,20 @@ ${m.transcript
                         >
                           [{act.completed ? "Done" : "Open"}] {act.task}
                         </p>
-                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
-                          @{act.assignee} ·{" "}
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 flex flex-wrap items-center gap-1.5">
+                          <span>@{act.assignee} {act.role ? `(${act.role})` : ""}</span>
+                          <span aria-hidden="true">·</span>
                           <span className="font-mono tabular-nums">{act.deadline}</span>
+                          {act.deadlineAt && new Date().getTime() > new Date(act.deadlineAt).getTime() && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              {act.completed ? (
+                                <span className="text-emerald-600 dark:text-emerald-400 font-medium">✅ Completed</span>
+                              ) : (
+                                <span className="text-rose-600 dark:text-rose-400 font-medium">❌ Overdue</span>
+                              )}
+                            </>
+                          )}
                         </p>
                       </li>
                     ))}
