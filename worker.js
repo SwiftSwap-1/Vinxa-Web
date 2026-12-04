@@ -87,8 +87,9 @@ function parseDiarizedLines(rawText, speakerAliases) {
     .map((l) => l.trim())
     .filter(Boolean);
 
-  for (const line of lines) {
-    if (isSilenceMarker(line)) continue;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, "").trim();
+    if (!line || isSilenceMarker(line)) continue;
     const match = line.match(
       /^(\[?Uncertain(?:\s+Speaker)?\]?|\[?Overlapping(?:\s+Speech)?\]?|Speaker\s+\d+|Speaker\s+\?|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/i
     );
@@ -302,7 +303,7 @@ export default {
               },
               body: JSON.stringify(payload),
               ...(typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-                ? { signal: AbortSignal.timeout(12000) }
+                ? { signal: AbortSignal.timeout(24000) }
                 : {}),
             };
             res = await fetch(endpoint, fetchInit);

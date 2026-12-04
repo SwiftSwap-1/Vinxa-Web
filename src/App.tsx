@@ -2196,7 +2196,7 @@ function VinxaApp() {
 
   const openStartMeetingPopup = (presetTitle?: string) => {
     if (isAccountBanned) {
-      alert("Your account has been suspended by an administrator. Recording sessions are locked.");
+      setSyncNotice("Your account has been suspended by an administrator. Recording sessions are locked.");
       return;
     }
     if (isLiveRecordingSessionActive() && sessionIdRef.current) {
@@ -2434,8 +2434,13 @@ function VinxaApp() {
               speakersRef.current = mergedSpeakers;
             }
           }
+          setStudioError((prev) =>
+            prev.startsWith("Transcription error:") ? "" : prev
+          );
         } catch (err: any) {
-          console.warn("HTTP transcription fallback error:", err?.message || err);
+          const msg = err?.message || "Transcription service failed for an audio chunk.";
+          console.warn("HTTP transcription fallback error:", msg);
+          setStudioError(`Transcription error: ${msg}`);
         } finally {
           setInFlightChunks((c) => Math.max(0, c - 1));
         }
@@ -2571,9 +2576,8 @@ function VinxaApp() {
           }
         }
       },
-      onReconnectExhausted: (reason) => {
+      onReconnectExhausted: () => {
         setWsState("failed");
-        setStudioError(reason);
       },
     });
     socketRef.current = socket;

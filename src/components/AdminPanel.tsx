@@ -115,6 +115,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [mailSubject, setMailSubject] = useState(MAIL_REASON_TEMPLATES[0].subject);
   const [mailBody, setMailBody] = useState("");
   const [mailFeedback, setMailFeedback] = useState<{ type: "success" | "info"; msg: string } | null>(null);
+  const [actionFeedback, setActionFeedback] = useState<{ type: "error" | "success"; msg: string } | null>(null);
+  const [pendingConfirm, setPendingConfirm] = useState<{
+    message: string;
+    confirmLabel: string;
+    onConfirm: () => void;
+  } | null>(null);
+
+  const openExternalLink = (url: string) => {
+    const a = document.createElement("a");
+    a.href = url;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  };
 
   // Sub-admin form state
   const [newSubEmail, setNewSubEmail] = useState("");
@@ -178,7 +194,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Actions
   const handleToggleBan = (user: PlatformUserRecord) => {
     if (!isSuperAdmin && !permissions.includes("ban_users")) {
-      alert("Permission denied: You do not have the 'ban_users' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'ban_users' permission.",
+      });
       return;
     }
     const nextBan = !user.isBanned;
@@ -188,22 +207,29 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleDeleteUser = (user: PlatformUserRecord) => {
     if (!isSuperAdmin && !permissions.includes("delete_data")) {
-      alert("Permission denied: You do not have the 'delete_data' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'delete_data' permission.",
+      });
       return;
     }
-    if (
-      window.confirm(
-        `Are you sure you want to permanently delete user ${user.email}?\n\nThis will remove their profile and platform access immediately.`
-      )
-    ) {
-      deletePlatformUser(user.uid, currentUserEmail);
-      reloadData();
-    }
+    setPendingConfirm({
+      message: `Permanently delete user ${user.email}? This will remove their profile and platform access immediately.`,
+      confirmLabel: "Delete User",
+      onConfirm: () => {
+        deletePlatformUser(user.uid, currentUserEmail);
+        reloadData();
+        setActionFeedback({ type: "success", msg: `Deleted user ${user.email}.` });
+      },
+    });
   };
 
   const handleUpdateAiLimit = (uid: string, newLimit: number) => {
     if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
-      alert("Permission denied: You do not have the 'manage_ai_limits' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'manage_ai_limits' permission.",
+      });
       return;
     }
     updateUserAiTokenLimit(uid, newLimit, currentUserEmail);
@@ -212,7 +238,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleResetUserTokens = (uid: string) => {
     if (!isSuperAdmin && !permissions.includes("manage_ai_limits")) {
-      alert("Permission denied: You do not have the 'manage_ai_limits' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'manage_ai_limits' permission.",
+      });
       return;
     }
     resetUserAiTokensUsed(uid, currentUserEmail);
@@ -222,14 +251,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Direct Gmail Dispatch
   const handleSendViaGmail = () => {
     if (!isSuperAdmin && !permissions.includes("send_mails")) {
-      alert("Permission denied: You do not have the 'send_mails' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'send_mails' permission.",
+      });
       return;
     }
     const gmailUrl = `https://mail.google.com/mail/?view=cm&fs=1&to=${encodeURIComponent(
       selectedMailUser.email
     )}&su=${encodeURIComponent(mailSubject)}&body=${encodeURIComponent(mailBody)}`;
 
-    window.open(gmailUrl, "_blank");
+    openExternalLink(gmailUrl);
 
     addAuditLog({
       adminEmail: currentUserEmail,
@@ -248,14 +280,17 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   // Default Mailto fallback
   const handleSendViaMailto = () => {
     if (!isSuperAdmin && !permissions.includes("send_mails")) {
-      alert("Permission denied: You do not have the 'send_mails' permission.");
+      setActionFeedback({
+        type: "error",
+        msg: "Permission denied: You do not have the 'send_mails' permission.",
+      });
       return;
     }
     const mailtoLink = `mailto:${encodeURIComponent(selectedMailUser.email)}?subject=${encodeURIComponent(
       mailSubject
     )}&body=${encodeURIComponent(mailBody)}`;
 
-    window.open(mailtoLink, "_blank");
+    openExternalLink(mailtoLink);
 
     addAuditLog({
       adminEmail: currentUserEmail,
@@ -275,7 +310,10 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const handleAppointSubAdmin = (e: React.FormEvent) => {
     e.preventDefault();
     if (!isSuperAdmin) {
-      alert("Only Super Administrators can appoint or promote Sub-Admins.");
+      setActionFeedback({
+        type: "error",
+        msg: "Only Super Administrators can appoint or promote Sub-Admins.",
+      });
       return;
     }
     if (!newSubEmail.trim() || !newSubName.trim()) return;
@@ -309,20 +347,31 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleRevokeSubAdmin = (sub: SubAdminRecord) => {
     if (!isSuperAdmin) {
-      alert("Only Super Administrators can revoke Sub-Admin access.");
+      setActionFeedback({
+        type: "error",
+        msg: "Only Super Administrators can revoke Sub-Admin access.",
+      });
       return;
     }
-    if (window.confirm(`Revoke sub-admin privileges for ${sub.email}?`)) {
-      const nextList = subAdmins.filter((s) => s.id !== sub.id);
-      saveSubAdmins(nextList);
-      addAuditLog({
-        adminEmail: currentUserEmail,
-        action: "SUBADMIN_REVOKED",
-        targetUser: sub.email,
-        details: `Revoked sub-admin privileges for ${sub.email} (${sub.name}).`,
-      });
-      reloadData();
-    }
+    setPendingConfirm({
+      message: `Revoke sub-admin privileges for ${sub.email}?`,
+      confirmLabel: "Revoke Access",
+      onConfirm: () => {
+        const nextList = subAdmins.filter((s) => s.id !== sub.id);
+        saveSubAdmins(nextList);
+        addAuditLog({
+          adminEmail: currentUserEmail,
+          action: "SUBADMIN_REVOKED",
+          targetUser: sub.email,
+          details: `Revoked sub-admin privileges for ${sub.email} (${sub.name}).`,
+        });
+        reloadData();
+        setActionFeedback({
+          type: "success",
+          msg: `Revoked sub-admin privileges for ${sub.email}.`,
+        });
+      },
+    });
   };
 
   const handleToggleSubPerm = (perm: SubAdminPermission) => {
@@ -407,17 +456,21 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
   const handleClearLogs = () => {
     if (!isSuperAdmin) {
-      alert("Only Super Administrators can clear the activity audit trail.");
+      setActionFeedback({
+        type: "error",
+        msg: "Only Super Administrators can clear the activity audit trail.",
+      });
       return;
     }
-    if (
-      window.confirm(
-        "Are you sure you want to clear the entire administrative activity audit trail?"
-      )
-    ) {
-      clearAuditLogs();
-      reloadData();
-    }
+    setPendingConfirm({
+      message: "Are you sure you want to clear the entire administrative activity audit trail?",
+      confirmLabel: "Clear Logs",
+      onConfirm: () => {
+        clearAuditLogs();
+        reloadData();
+        setActionFeedback({ type: "success", msg: "Cleared administrative activity audit trail." });
+      },
+    });
   };
 
   const adminNavSections = [
@@ -580,6 +633,65 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
         {/* Viewport Content */}
         <div className="p-6 lg:p-8 space-y-6 max-w-7xl w-full mx-auto">
+          {actionFeedback && (
+            <div
+              role="alert"
+              className={`p-3.5 rounded-xl border text-xs flex items-center justify-between gap-3 ${
+                actionFeedback.type === "error"
+                  ? "border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300"
+                  : "border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
+              }`}
+            >
+              <div className="flex items-center gap-2">
+                {actionFeedback.type === "error" ? (
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                ) : (
+                  <CheckCircle2 className="w-4 h-4 shrink-0" />
+                )}
+                <span>{actionFeedback.msg}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActionFeedback(null)}
+                className="text-xs font-medium underline opacity-80 hover:opacity-100"
+              >
+                Dismiss
+              </button>
+            </div>
+          )}
+
+          {pendingConfirm && (
+            <div
+              role="alertdialog"
+              className="p-3.5 rounded-xl border border-amber-500/40 bg-amber-500/10 text-amber-900 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3"
+            >
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0 text-amber-600 dark:text-amber-400" />
+                <span className="font-medium">{pendingConfirm.message}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setPendingConfirm(null)}
+                  className="px-3 py-1.5 rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 font-medium"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const run = pendingConfirm.onConfirm;
+                    setPendingConfirm(null);
+                    run();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-medium"
+                >
+                  {pendingConfirm.confirmLabel}
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* TAB 1: OVERVIEW */}
           {activeTab === "overview" && (
             <div className="space-y-6">

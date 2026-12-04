@@ -155,6 +155,21 @@ test("diarization parser: distinguishes multiple speakers, filters silence, flag
   );
   assert.equal(jsonParsed.length, 2);
   assert.equal(jsonParsed[1].speaker, "Speaker 2");
+
+  // Also test leading [MM:SS] and [H:MM:SS] timestamps before Speaker labels
+  const tsParsed = parseDiarizedTranscriptionOutput(
+    [
+      "[00:12] Speaker 1: Opening remarks.",
+      "[01:02:05] Speaker 2: Following up on Q4.",
+    ].join("\n"),
+    { "Speaker 1": "Ayush" }
+  );
+  assert.equal(tsParsed.length, 2);
+  assert.equal(tsParsed[0].speaker, "Ayush");
+  assert.equal(tsParsed[0].speakerId, "Speaker 1");
+  assert.equal(tsParsed[0].text, "Opening remarks.");
+  assert.equal(tsParsed[1].speaker, "Speaker 2");
+  assert.equal(tsParsed[1].text, "Following up on Q4.");
 });
 
 test("speakerUtils: propagates speaker renames across transcript, action items, summary, decisions without partial match bugs", () => {
@@ -258,7 +273,14 @@ test("Express & WebSocket E2E: enforces auth/validation, shares links safely, an
   };
 
   try {
-    // 0. Unauthenticated requests are rejected with 401
+    // 0a. Health endpoint returns 200 JSON without HTML fallback
+    const healthRes = await realFetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = (await healthRes.json()) as { status: string; service: string };
+    assert.equal(healthJson.status, "ok");
+    assert.equal(healthJson.service, "Vinxa Live Server");
+
+    // 0b. Unauthenticated requests are rejected with 401
     const unauthRes = await realFetch(`${baseUrl}/api/gemini/transcribe`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -582,7 +604,7 @@ test("Cloudflare worker.js E2E: enforces auth, uses current Gemini models, diari
                 content: {
                   parts: [
                     {
-                      text: "Speaker 1: Let us ship the update.\nSpeaker 2: Agreed, tests pass.",
+                      text: "[00:04] Speaker 1: Let us ship the update.\n[00:09] Speaker 2: Agreed, tests pass.",
                     },
                   ],
                 },

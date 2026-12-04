@@ -2035,6 +2035,8 @@ export class MeetingCaptureSocket {
   private onReconnectExhausted?: (reason: string) => void;
   private hasStartedOnce = false;
   private hasOpenedOnce = false;
+  private hasNotifiedFallback = false;
+  private backgroundRetryUsed = false;
 
   constructor(options: {
     sessionId: string;
@@ -2071,6 +2073,8 @@ export class MeetingCaptureSocket {
   connect() {
     this.closedByClient = false;
     this.reconnectAttempt = 0;
+    this.hasNotifiedFallback = false;
+    this.backgroundRetryUsed = false;
     this.openSocket();
   }
 
@@ -2081,6 +2085,8 @@ export class MeetingCaptureSocket {
       this.reconnectTimer = null;
     }
     this.reconnectAttempt = 0;
+    this.hasNotifiedFallback = false;
+    this.backgroundRetryUsed = false;
     this.openSocket();
   }
 
@@ -2247,20 +2253,28 @@ export class MeetingCaptureSocket {
         return;
       }
 
-      const maxAttempts = this.hasOpenedOnce ? MAX_RECONNECT_ATTEMPTS : 3;
+      const maxAttempts = this.hasOpenedOnce ? MAX_RECONNECT_ATTEMPTS : 2;
       if (this.reconnectAttempt >= maxAttempts) {
         this.outboundQueue = [];
         this.setState("failed", this.reconnectAttempt);
-        this.onReconnectExhausted?.(
-          "Live WebSocket stream disconnected; switched to HTTP chunked transcription fallback. Auto-retrying connection in background..."
-        );
-        // Continuous background auto-retry every 10 seconds so it auto-reconnects smoothly
-        this.reconnectTimer = setTimeout(() => {
-          if (!this.closedByClient) {
-            this.reconnectAttempt = 0;
-            this.openSocket();
-          }
-        }, 10000);
+        if (!this.hasNotifiedFallback) {
+          this.hasNotifiedFallback = true;
+          this.onReconnectExhausted?.(
+            this.hasOpenedOnce
+              ? "Live WebSocket stream disconnected; switched to HTTP chunked transcription fallback."
+              : "WebSocket stream unavailable on this host; using HTTP chunked transcription mode."
+          );
+        }
+        // Only schedule one background recovery retry if a previously open WS dropped mid-meeting.
+        if (this.hasOpenedOnce && !this.backgroundRetryUsed) {
+          this.backgroundRetryUsed = true;
+          this.reconnectTimer = setTimeout(() => {
+            if (!this.closedByClient) {
+              this.reconnectAttempt = 0;
+              this.openSocket();
+            }
+          }, 20000);
+        }
         return;
       }
 

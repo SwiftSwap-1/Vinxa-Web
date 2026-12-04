@@ -290,7 +290,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         };
       case "reconnecting":
         return {
-          label: `Reconnecting (${wsReconnectAttempt}/8)`,
+          label: `Reconnecting (${wsReconnectAttempt})...`,
           classes: "border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300",
           dot: "bg-amber-500",
         };
@@ -413,10 +413,8 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             className={`inline-flex items-center gap-1 text-[11px] font-medium whitespace-nowrap ${
               wsState === "connected"
                 ? "text-emerald-600 dark:text-emerald-400"
-                : wsState === "reconnecting" || wsState === "connecting"
+                : wsState === "reconnecting" || wsState === "connecting" || wsState === "failed"
                 ? "text-amber-600 dark:text-amber-400"
-                : wsState === "failed"
-                ? "text-rose-600 dark:text-rose-400"
                 : "text-zinc-500 dark:text-zinc-400"
             }`}
           >
@@ -429,7 +427,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               {wsState === "connected"
                 ? "Near-Real-Time Stream"
                 : wsState === "reconnecting"
-                ? `Reconnecting (${wsReconnectAttempt}/8) · HTTP Fallback`
+                ? `Reconnecting (${wsReconnectAttempt}) · HTTP Fallback`
                 : wsState === "connecting"
                 ? "Connecting Stream..."
                 : wsState === "failed"
@@ -614,17 +612,14 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
         </div>
       )}
 
-      {(studioError || wsState === "failed") && (
+      {studioError ? (
         <div
           role="alert"
           className="p-3.5 rounded-xl border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 text-xs flex flex-wrap items-center justify-between gap-3"
         >
           <div className="flex items-center gap-2.5">
             <AlertCircle className="w-4 h-4 shrink-0" />
-            <span>
-              {studioError ||
-                "WebSocket stream unavailable — using HTTP chunked transcription fallback. Reconnect Stream to restore streaming interim captions."}
-            </span>
+            <span>{studioError}</span>
           </div>
           {wsState === "failed" && !isFinalizing && (
             <button
@@ -633,11 +628,33 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               className="px-3 py-1.5 rounded-md bg-rose-600 hover:bg-rose-500 text-white font-medium flex items-center gap-1.5 whitespace-nowrap"
             >
               <RefreshCw className="w-3.5 h-3.5" />
-              <span>Reconnect Stream</span>
+              <span>Retry Live Stream</span>
             </button>
           )}
         </div>
-      )}
+      ) : wsState === "failed" ? (
+        <div
+          role="status"
+          className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10 text-amber-800 dark:text-amber-200 text-xs flex flex-wrap items-center justify-between gap-3"
+        >
+          <div className="flex items-center gap-2.5">
+            <AlertCircle className="w-4 h-4 shrink-0" />
+            <span>
+              Near-real-time HTTP chunked transcription is active (WebSocket stream unavailable).
+            </span>
+          </div>
+          {!isFinalizing && (
+            <button
+              type="button"
+              onClick={onRetryWs}
+              className="px-3 py-1.5 rounded-md border border-amber-600/30 bg-amber-600 hover:bg-amber-500 text-white font-medium flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>Retry Live Stream</span>
+            </button>
+          )}
+        </div>
+      ) : null}
 
       {/* Mobile Panel Switcher */}
       <div className="lg:hidden grid grid-cols-3 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-[#111114]">

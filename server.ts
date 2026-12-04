@@ -536,6 +536,26 @@ User Question: ${question.trim()}`;
     }
   );
 
+  app.get("/api/health", (_req, res) => {
+    const apiConfigured = Boolean(
+      (process.env.API_KEY || process.env.GEMINI_API_KEY || "").trim()
+    );
+    return res.json({
+      status: "ok",
+      service: "Vinxa Live Server",
+      apiConfigured,
+      models: {
+        transcribe: ["gemini-3.5-transcribe", "gemini-2.5-flash"],
+        reasoning: [
+          "gemini-2.5-flash",
+          "gemini-2.5-flash-lite",
+          "gemini-3.1-flash-lite",
+          "gemini-4-hydrogen",
+        ],
+      },
+    });
+  });
+
   app.all("/api/*", (_req, res) => {
     return res.status(404).json({ error: "API endpoint not found." });
   });

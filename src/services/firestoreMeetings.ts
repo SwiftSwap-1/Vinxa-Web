@@ -322,7 +322,11 @@ export async function updateMeetingReportInFirestore(
       searchKeywords: buildSearchKeywords(meeting),
       updatedAt: serverTimestamp(),
     });
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === "not-found") {
+      await saveMeetingToFirestore(uid, meeting);
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }
@@ -511,7 +515,15 @@ export async function updateMeetingTranscriptAndSpeakersInFirestore(
         }
       }
     }
-  } catch (err) {
+  } catch (err: any) {
+    if (err?.code === "not-found") {
+      await saveMeetingToFirestore(uid, {
+        ...meeting,
+        transcript,
+        participants,
+      });
+      return;
+    }
     handleFirestoreError(err, OperationType.UPDATE, path);
   }
 }

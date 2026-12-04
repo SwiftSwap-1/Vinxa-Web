@@ -356,8 +356,9 @@ export function parseDiarizedTranscriptionOutput(
     .map((l) => l.trim())
     .filter(Boolean);
 
-  for (const line of lines) {
-    if (isSilenceMarker(line)) continue;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, "").trim();
+    if (!line || isSilenceMarker(line)) continue;
 
     // Match formats: "Speaker 1: text", "[Uncertain Speaker]: text", "Speaker ? (overlapping): text", "Ayush: text"
     const match = line.match(
