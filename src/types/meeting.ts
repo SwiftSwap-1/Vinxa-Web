@@ -56,12 +56,45 @@ export interface AcousticFeatures {
   estimatedPitchHz?: number;
   spectralCentroidHz?: number;
   durationMs: number;
+  channelSource?: "mic" | "tab" | "mixed";
+  micRmsAvg?: number;
+  tabRmsAvg?: number;
+}
+
+export type SpeakerIdentificationSource =
+  | "mic"
+  | "tab_visual"
+  | "self_intro"
+  | "voice_match"
+  | "manual"
+  | "detected";
+
+export interface DetectedParticipant {
+  name: string;
+  speakerId?: string;
+  source: SpeakerIdentificationSource;
+  isLocalUser?: boolean;
+  isActiveSpeaker?: boolean;
+  estimatedPitchHz?: number;
+  spectralCentroidHz?: number;
+  lastSpokeAt?: number;
+}
+
+export interface TabVisualParticipantSnapshot {
+  platform: "Google Meet" | "Zoom" | "Microsoft Teams" | "Other";
+  participantCount: number;
+  participants: string[];
+  activeSpeaker?: string;
+  selfName?: string;
+  capturedAt: number;
 }
 
 export interface TranscriptItem {
   id: string;
   speaker: string;
   speakerId?: string;
+  identificationSource?: SpeakerIdentificationSource;
+  channelSource?: "mic" | "tab" | "mixed";
   text: string;
   originalText?: string;
   englishText?: string;
@@ -246,6 +279,15 @@ export type ServerWsMessage =
       transcript: TranscriptItem[];
     }
   | {
+      type: "participants:roster";
+      roster: DetectedParticipant[];
+      participantCount?: number;
+      platform?: string;
+      activeVisualSpeaker?: string;
+      speakers?: string[];
+      transcript?: TranscriptItem[];
+    }
+  | {
       type: "intelligence:update";
       intelligence: LiveIntelligence;
     }
@@ -272,6 +314,8 @@ export type ClientWsMessage =
       source: CaptureSource;
       authToken?: string;
       speakerAliases?: Record<string, string>;
+      localSpeakerName?: string;
+      participantRoster?: string[];
     }
   | {
       type: "session:ping";
@@ -288,6 +332,18 @@ export type ClientWsMessage =
       lastSeq: number;
       authToken?: string;
       speakerAliases?: Record<string, string>;
+      localSpeakerName?: string;
+      participantRoster?: string[];
+    }
+  | {
+      type: "session:visual_context";
+      sessionId: string;
+      platform?: string;
+      participantCount?: number;
+      participants?: string[];
+      activeSpeaker?: string;
+      selfName?: string;
+      localSpeakerName?: string;
     }
   | {
       type: "audio:chunk";

@@ -17,7 +17,9 @@ import {
   attachMeetingCaptureWebSocket,
   extractGeminiErrorMessage,
   generateFinalMeetingReport,
+  generateLiveIntelligenceForTranscript,
   getServerGenAIClient,
+  identifyTabParticipantsFromImage,
   transcribeDiarizedHttpSegment,
 } from "./server/meetingCaptureService";
 import {
@@ -258,7 +260,7 @@ export async function createAppServer(options?: {
 
   const aiRateLimit = createRateLimiter({
     windowMs: 60_000,
-    max: 30,
+    max: 90,
     message: "AI request rate limit reached. Please wait a minute before trying again.",
   });
 
@@ -499,6 +501,9 @@ User Question: ${question.trim()}`;
         speakerAliases,
         recentTranscript,
         acousticFeatures,
+        localSpeakerName,
+        participantRoster,
+        activeVisualSpeaker,
       } = req.body || {};
 
       if (!audioBase64 || typeof audioBase64 !== "string") {
@@ -522,6 +527,13 @@ User Question: ${question.trim()}`;
           acousticFeatures && typeof acousticFeatures === "object"
             ? acousticFeatures
             : undefined,
+        localSpeakerName:
+          typeof localSpeakerName === "string" ? localSpeakerName : undefined,
+        participantRoster: Array.isArray(participantRoster)
+          ? participantRoster
+          : undefined,
+        activeVisualSpeaker:
+          typeof activeVisualSpeaker === "string" ? activeVisualSpeaker : undefined,
       });
 
       return res.json(result);
@@ -535,6 +547,61 @@ User Question: ${question.trim()}`;
       return res.status(info.status).json({ error: info.message });
     }
   });
+
+  app.post(
+    "/api/gemini/identify-tab-participants",
+    requireAuth,
+    aiRateLimit,
+    async (req, res) => {
+      try {
+        const { imageBase64, mimeType } = req.body || {};
+        if (!imageBase64 || typeof imageBase64 !== "string") {
+          return res.status(400).json({ error: "Tab frame imageBase64 is required." });
+        }
+        const snapshot = await identifyTabParticipantsFromImage({
+          imageBase64,
+          mimeType: typeof mimeType === "string" ? mimeType : "image/jpeg",
+        });
+        return res.json(snapshot);
+      } catch (error: any) {
+        const info = extractGeminiErrorMessage(error);
+        if (info.status === 503) {
+          console.warn("Gemini tab participant identification unavailable:", info.message);
+        } else {
+          console.error("Gemini tab participant identification error:", info.message);
+        }
+        return res.status(info.status).json({ error: info.message });
+      }
+    }
+  );
+
+  app.post(
+    "/api/gemini/live-intelligence",
+    requireAuth,
+    aiRateLimit,
+    async (req, res) => {
+      try {
+        const { title, transcript, speakers } = req.body || {};
+        if (!Array.isArray(transcript) || transcript.length === 0) {
+          return res.status(400).json({ error: "Transcript is required for live intelligence." });
+        }
+        const intel = await generateLiveIntelligenceForTranscript({
+          title: typeof title === "string" ? title : "Live Meeting",
+          transcript,
+          speakers: Array.isArray(speakers) ? speakers : [],
+        });
+        return res.json(intel);
+      } catch (error: any) {
+        const info = extractGeminiErrorMessage(error);
+        if (info.status === 503) {
+          console.warn("Gemini live intelligence unavailable:", info.message);
+        } else {
+          console.error("Gemini live intelligence error:", info.message);
+        }
+        return res.status(info.status).json({ error: info.message });
+      }
+    }
+  );
 
   app.post(
     "/api/gemini/ask-meetings",

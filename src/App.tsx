@@ -167,6 +167,7 @@ import {
 import type {
   CaptureSource,
   CaptureSourcesSnapshot,
+  DetectedParticipant,
   InterimTranscriptState,
   LiveIntelligence,
   MeetingRecord,
@@ -175,6 +176,7 @@ import type {
   RecordingLifecycleState,
   SearchResultItem,
   ServerWsMessage,
+  TabVisualParticipantSnapshot,
   TranscriptItem,
 } from "./types/meeting";
 import {
@@ -187,6 +189,11 @@ import {
   applySpeakerRenameToMeeting,
   deriveParticipantsFromTranscript,
 } from "./utils/speakerUtils";
+import {
+  SpeakerIdentityTracker,
+  isGenericSpeakerLabel,
+  sanitizeDetectedParticipantName,
+} from "./utils/speakerIdentity";
 import {
   buildDualReminderNotice,
   formatActionDateTime,
@@ -831,6 +838,11 @@ function VinxaApp() {
       updatedAt: "",
     }
   );
+  const [detectedRoster, setDetectedRoster] = useState<DetectedParticipant[]>([]);
+  const [meetingPlatform, setMeetingPlatform] = useState<string>("");
+  const [detectedParticipantCount, setDetectedParticipantCount] = useState<number>(0);
+  const [activeVisualSpeaker, setActiveVisualSpeaker] = useState<string>("");
+  const [liveIntelligenceLoading, setLiveIntelligenceLoading] = useState<boolean>(false);
 
   // Review Report View State
   const [reviewTranscriptView, setReviewTranscriptView] = useState<
@@ -887,6 +899,51 @@ function VinxaApp() {
   );
   const liveIntelligenceRef = useRef(liveIntelligence);
   const recordingStateRef = useRef<RecordingLifecycleState>(recordingState);
+  const identityTrackerRef = useRef<SpeakerIdentityTracker>(new SpeakerIdentityTracker());
+  const detectedRosterRef = useRef<DetectedParticipant[]>([]);
+  const activeVisualSpeakerRef = useRef<string>("");
+  const tabIdentifyInFlightRef = useRef<boolean>(false);
+  const httpIntelTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const httpIntelInFlightRef = useRef<boolean>(false);
+  const lastHttpIntelCountRef = useRef<number>(0);
+  const lastHttpIntelAtRef = useRef<number>(0);
+
+  const getLocalParticipantName = (): string => {
+    const rawName = currentUser?.username?.trim() || "";
+    if (!rawName || rawName.includes("@")) return "";
+    return sanitizeDetectedParticipantName(rawName);
+  };
+
+  useEffect(() => {
+    identityTrackerRef.current.setLocalSpeakerName(getLocalParticipantName());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [currentUser?.username]);
+
+  // Trigger instant participant scan when switching to/from a shared Google Meet or Zoom tab
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    if (
+      currentView !== "live" ||
+      captureSource !== "tab" ||
+      (recordingState !== "recording" && recordingState !== "connecting")
+    ) {
+      return;
+    }
+    let switchTimer: ReturnType<typeof setTimeout> | null = null;
+    const handleVisibility = () => {
+      if (!pipelineRef.current) return;
+      if (switchTimer) clearTimeout(switchTimer);
+      const delayMs = document.visibilityState === "hidden" ? 1400 : 450;
+      switchTimer = setTimeout(() => {
+        void pipelineRef.current?.captureTabVideoFrameNow("manual");
+      }, delayMs);
+    };
+    document.addEventListener("visibilitychange", handleVisibility);
+    return () => {
+      if (switchTimer) clearTimeout(switchTimer);
+      document.removeEventListener("visibilitychange", handleVisibility);
+    };
+  }, [currentView, captureSource, recordingState]);
 
   useEffect(() => {
     meetingTitleRef.current = meetingTitle;
@@ -1038,6 +1095,8 @@ function VinxaApp() {
         speakers: speakersRef.current,
         speakerAliases: speakerAliasesRef.current,
         lastSeq: lastChunkSeqRef.current,
+        localSpeakerName: getLocalParticipantName() || undefined,
+        participantRoster: detectedRosterRef.current.map((p) => p.name),
       }),
       onMessage: handleServerWsMessage,
       onStateChange: (nextWs, attempt = 0) => {
@@ -2269,6 +2328,18 @@ function VinxaApp() {
     stopAllActiveCaptureStreams();
     clearSavedActiveRoom(sessionIdRef.current || undefined);
     sessionIdRef.current = "";
+    if (httpIntelTimerRef.current) {
+      clearTimeout(httpIntelTimerRef.current);
+      httpIntelTimerRef.current = null;
+    }
+    identityTrackerRef.current = new SpeakerIdentityTracker();
+    detectedRosterRef.current = [];
+    setDetectedRoster([]);
+    setMeetingPlatform("");
+    setDetectedParticipantCount(0);
+    activeVisualSpeakerRef.current = "";
+    setActiveVisualSpeaker("");
+    setLiveIntelligenceLoading(false);
     try {
       sessionStorage.removeItem(LAST_WORKSPACE_ROUTE_KEY);
       localStorage.removeItem(REVIEW_MEETING_ID_KEY);
@@ -2334,6 +2405,203 @@ function VinxaApp() {
     setShowStartModal(true);
   };
 
+  const applyRetroactiveRenamesClient = (
+    renames: Array<{ oldName?: string; newName?: string; from?: string; to?: string }>
+  ) => {
+    if (!Array.isArray(renames) || renames.length === 0) return;
+    const map = new Map<string, string>();
+    for (const pair of renames) {
+      const fromName = pair?.oldName || pair?.from || "";
+      const toName = pair?.newName || pair?.to || "";
+      if (fromName && toName && fromName !== toName) {
+        map.set(fromName, toName);
+      }
+    }
+    if (map.size === 0) return;
+
+    setTranscript((prev) => {
+      const next = prev.map((item) => {
+        const mapped = map.get(item.speaker);
+        if (!mapped) return item;
+        return {
+          ...item,
+          speaker: mapped,
+          speakerId: mapped,
+          uncertainSpeaker: false,
+        };
+      });
+      transcriptRef.current = next;
+      return next;
+    });
+
+    setSpeakers((prev) => {
+      const updated = prev.map((s) => map.get(s) || s);
+      for (const toName of map.values()) {
+        if (!updated.includes(toName)) updated.push(toName);
+      }
+      const next = Array.from(new Set(updated)).filter(
+        (s) => s !== "Uncertain Speaker"
+      );
+      speakersRef.current = next;
+      return next;
+    });
+
+    const nextAliases = { ...speakerAliasesRef.current };
+    for (const [from, to] of map.entries()) {
+      for (const [k, v] of Object.entries(nextAliases)) {
+        if (v === from) nextAliases[k] = to;
+      }
+      nextAliases[from] = to;
+    }
+    speakerAliasesRef.current = nextAliases;
+
+    for (const [from, to] of map.entries()) {
+      setLiveIntelligence((prev) =>
+        applySpeakerRenameToLiveIntelligence(prev, from, to)
+      );
+    }
+  };
+
+  const runHttpLiveIntelligence = async (targetSessionId: string) => {
+    if (!targetSessionId || sessionIdRef.current !== targetSessionId) return;
+    if (httpIntelInFlightRef.current) return;
+    const spokenLines = transcriptRef.current.filter(
+      (t) => !t.isSystemNote && t.text.trim()
+    );
+    if (spokenLines.length === 0) return;
+
+    httpIntelInFlightRef.current = true;
+    setLiveIntelligenceLoading(true);
+    try {
+      const authHeaders = await getFirebaseAuthHeaders();
+      const mergedNames = Array.from(
+        new Set([
+          ...speakersRef.current,
+          ...detectedRosterRef.current
+            .map((p) => p.name)
+            .filter((n) => n && !isGenericSpeakerLabel(n)),
+        ])
+      ).filter((s) => s !== "Uncertain Speaker");
+
+      const data = await postGeminiApi<LiveIntelligence>(
+        "/api/gemini/live-intelligence",
+        { "Content-Type": "application/json", ...authHeaders },
+        {
+          title: meetingTitleRef.current,
+          transcript: spokenLines.slice(-60).map((t) => ({
+            speaker: t.speaker,
+            text: t.text,
+            englishText: t.englishText,
+            timestamp: t.timestamp,
+          })),
+          speakers: mergedNames,
+        },
+        "Live meeting intelligence generation failed."
+      );
+      if (sessionIdRef.current !== targetSessionId) return;
+      if (data && typeof data === "object") {
+        lastHttpIntelCountRef.current = spokenLines.length;
+        lastHttpIntelAtRef.current = Date.now();
+        setLiveIntelligence((prev) => ({
+          keyPoints:
+            Array.isArray(data.keyPoints) && data.keyPoints.length > 0
+              ? data.keyPoints
+              : prev.keyPoints,
+          topics:
+            Array.isArray(data.topics) && data.topics.length > 0
+              ? data.topics
+              : prev.topics,
+          decisions: Array.isArray(data.decisions)
+            ? data.decisions
+            : prev.decisions,
+          unresolvedQuestions: Array.isArray(data.unresolvedQuestions)
+            ? data.unresolvedQuestions
+            : prev.unresolvedQuestions,
+          emergingActionItems: Array.isArray(data.emergingActionItems)
+            ? data.emergingActionItems
+            : prev.emergingActionItems,
+          updatedAt:
+            data.updatedAt ||
+            new Date().toLocaleTimeString([], {
+              hour: "2-digit",
+              minute: "2-digit",
+              second: "2-digit",
+            }),
+        }));
+      }
+    } catch (err: any) {
+      console.warn("HTTP live intelligence update error:", err?.message || err);
+    } finally {
+      httpIntelInFlightRef.current = false;
+      setLiveIntelligenceLoading(false);
+    }
+  };
+
+  const scheduleHttpLiveIntelligence = (forceImmediate = false) => {
+    const activeId = sessionIdRef.current;
+    if (!activeId) return;
+    if (socketRef.current?.isOpen() && !forceImmediate) return;
+    const spokenCount = transcriptRef.current.filter(
+      (t) => !t.isSystemNote && t.text.trim()
+    ).length;
+    if (spokenCount === 0) return;
+
+    if (httpIntelTimerRef.current) {
+      clearTimeout(httpIntelTimerRef.current);
+      httpIntelTimerRef.current = null;
+    }
+
+    const timeSince = Date.now() - lastHttpIntelAtRef.current;
+    const linesSince = spokenCount - lastHttpIntelCountRef.current;
+    if (
+      !httpIntelInFlightRef.current &&
+      (forceImmediate ||
+        lastHttpIntelAtRef.current === 0 ||
+        linesSince >= 2 ||
+        timeSince >= 5500)
+    ) {
+      void runHttpLiveIntelligence(activeId);
+      return;
+    }
+
+    httpIntelTimerRef.current = setTimeout(() => {
+      httpIntelTimerRef.current = null;
+      void runHttpLiveIntelligence(activeId);
+    }, 3200);
+  };
+
+  const handleScanTabParticipants = () => {
+    if (!pipelineRef.current || captureSourceRef.current !== "tab") return;
+    void pipelineRef.current.captureTabVideoFrameNow("manual");
+  };
+
+  const handleAddParticipantName = (rawName: string) => {
+    const clean = sanitizeDetectedParticipantName(rawName);
+    if (!clean) return;
+    const localName = getLocalParticipantName();
+    identityTrackerRef.current.setLocalSpeakerName(localName);
+    identityTrackerRef.current.ensureRosterEntry(clean, "manual");
+    const roster = identityTrackerRef.current.getRoster();
+    detectedRosterRef.current = roster;
+    setDetectedRoster(roster);
+    setDetectedParticipantCount((prev) => Math.max(prev, roster.length));
+    setSpeakers((prev) => {
+      const next = Array.from(new Set([...prev, clean])).filter(
+        (s) => s !== "Uncertain Speaker"
+      );
+      speakersRef.current = next;
+      return next;
+    });
+    if (socketRef.current?.isOpen() && sessionIdRef.current) {
+      socketRef.current.send({
+        type: "session:visual_context",
+        sessionId: sessionIdRef.current,
+        participants: roster.map((p) => p.name),
+        localSpeakerName: localName || undefined,
+      });
+    }
+  };
+
   const handleServerWsMessage = (msg: ServerWsMessage) => {
     if (msg.type === "session:started") {
       setStudioError("");
@@ -2394,7 +2662,41 @@ function VinxaApp() {
       transcriptRef.current = msg.transcript;
       return;
     }
+    if (msg.type === "participants:roster") {
+      const nextRoster: DetectedParticipant[] = Array.isArray(msg.roster) ? msg.roster : [];
+      detectedRosterRef.current = nextRoster;
+      setDetectedRoster(nextRoster);
+      setMeetingPlatform(msg.platform || "");
+      setDetectedParticipantCount(msg.participantCount || nextRoster.length);
+      const nextActive = msg.activeVisualSpeaker || "";
+      activeVisualSpeakerRef.current = nextActive;
+      setActiveVisualSpeaker(nextActive);
+      identityTrackerRef.current.setLocalSpeakerName(getLocalParticipantName());
+      const normalizedPlatform: TabVisualParticipantSnapshot["platform"] | undefined =
+        msg.platform === "Google Meet" ||
+        msg.platform === "Zoom" ||
+        msg.platform === "Microsoft Teams" ||
+        msg.platform === "Other"
+          ? msg.platform
+          : undefined;
+      identityTrackerRef.current.applyVisualSnapshot({
+        platform: normalizedPlatform,
+        participantCount: msg.participantCount,
+        participants: nextRoster.map((p) => p.name),
+        activeSpeaker: nextActive,
+      });
+      if (Array.isArray(msg.speakers) && msg.speakers.length > 0) {
+        setSpeakers(msg.speakers);
+        speakersRef.current = msg.speakers;
+      }
+      if (Array.isArray(msg.transcript) && msg.transcript.length > 0) {
+        setTranscript(msg.transcript);
+        transcriptRef.current = msg.transcript;
+      }
+      return;
+    }
     if (msg.type === "intelligence:update") {
+      setLiveIntelligenceLoading(false);
       setLiveIntelligence(msg.intelligence);
       return;
     }
@@ -2472,6 +2774,69 @@ function VinxaApp() {
           },
         ]);
       },
+      onTabFrame: async (frame) => {
+        if (tabIdentifyInFlightRef.current) return;
+        const activeSessionId = sessionIdRef.current;
+        if (!activeSessionId) return;
+        tabIdentifyInFlightRef.current = true;
+        try {
+          const authHeaders = await getFirebaseAuthHeaders();
+          const snap = await postGeminiApi<TabVisualParticipantSnapshot>(
+            "/api/gemini/identify-tab-participants",
+            { "Content-Type": "application/json", ...authHeaders },
+            {
+              imageBase64: frame.imageBase64,
+              mimeType: frame.mimeType,
+            },
+            "Tab participant identification failed."
+          );
+          if (!snap || sessionIdRef.current !== activeSessionId) return;
+
+          const localName = getLocalParticipantName();
+          identityTrackerRef.current.setLocalSpeakerName(localName);
+          const { roster } = identityTrackerRef.current.applyVisualSnapshot(snap);
+          detectedRosterRef.current = roster;
+          setDetectedRoster(roster);
+          if (snap.platform) setMeetingPlatform(snap.platform);
+          const nextCount = Math.max(snap.participantCount || 0, roster.length);
+          if (nextCount > 0) setDetectedParticipantCount(nextCount);
+          if (snap.activeSpeaker) {
+            const cleanActive = sanitizeDetectedParticipantName(snap.activeSpeaker);
+            activeVisualSpeakerRef.current = cleanActive;
+            setActiveVisualSpeaker(cleanActive);
+          }
+
+          const realNames = roster
+            .map((p) => p.name)
+            .filter((n) => n && !isGenericSpeakerLabel(n));
+          if (realNames.length > 0) {
+            setSpeakers((prev) => {
+              const merged = Array.from(new Set([...prev, ...realNames])).filter(
+                (s) => s !== "Uncertain Speaker"
+              );
+              speakersRef.current = merged;
+              return merged;
+            });
+          }
+
+          if (socketRef.current?.isOpen()) {
+            socketRef.current.send({
+              type: "session:visual_context",
+              sessionId: activeSessionId,
+              platform: snap.platform,
+              participantCount: snap.participantCount,
+              participants: snap.participants,
+              activeSpeaker: snap.activeSpeaker,
+              selfName: snap.selfName || localName || undefined,
+              localSpeakerName: localName || undefined,
+            });
+          }
+        } catch {
+          // Visual participant capture is best-effort
+        } finally {
+          tabIdentifyInFlightRef.current = false;
+        }
+      },
       onChunk: async (chunk) => {
         lastChunkSeqRef.current = chunk.seq;
         if (socketRef.current && socketRef.current.isOpen()) {
@@ -2487,24 +2852,32 @@ function VinxaApp() {
           return;
         }
 
-        // Only use diarized HTTP transcription fallback when WebSocket is unavailable
+        // Diarized HTTP transcription + voiceprint speaker identity + live intelligence fallback when WS is unavailable
         try {
           setInFlightChunks((c) => c + 1);
+          const targetSessionId = sessionIdRef.current;
+          const localName = getLocalParticipantName();
+          identityTrackerRef.current.setLocalSpeakerName(localName);
           const authHeaders = await getFirebaseAuthHeaders();
           const data = await postGeminiApi<{
             utterances?: TranscriptItem[];
             text?: string;
             speakers?: string[];
+            retroactiveRenames?: Array<{ oldName?: string; newName?: string; from?: string; to?: string }>;
           }>(
             "/api/gemini/transcribe",
             { "Content-Type": "application/json", ...authHeaders },
             {
               audioBase64: chunk.audioBase64,
               mimeType: chunk.mimeType,
-              sessionId: sessionIdRef.current,
+              sessionId: targetSessionId,
               timestamp: chunk.timestamp,
               knownSpeakers: speakersRef.current,
               speakerAliases: speakerAliasesRef.current,
+              localSpeakerName: localName || undefined,
+              participantRoster: detectedRosterRef.current.map((p) => p.name),
+              activeVisualSpeaker: activeVisualSpeakerRef.current || undefined,
+              voiceProfileSummary: identityTrackerRef.current.formatVoiceProfilePromptLines(),
               recentTranscript: transcriptRef.current
                 .filter((t) => !t.isSystemNote)
                 .slice(-6)
@@ -2514,7 +2887,9 @@ function VinxaApp() {
             "Audio transcription failed."
           );
 
-          const utterances: TranscriptItem[] = Array.isArray(data?.utterances)
+          if (sessionIdRef.current !== targetSessionId) return;
+
+          const rawUtterances: TranscriptItem[] = Array.isArray(data?.utterances)
             ? data.utterances.map((u: TranscriptItem, idx: number) => ({
                 ...u,
                 id: u.id || `utt-http-${chunk.seq}-${idx}-${Date.now()}`,
@@ -2539,6 +2914,28 @@ function VinxaApp() {
               ]
             : [];
 
+          const tracked = identityTrackerRef.current.resolveUtterances(
+            rawUtterances,
+            chunk.acousticFeatures
+          );
+          const utterances: TranscriptItem[] = tracked.utterances.map((u, idx) => ({
+            ...rawUtterances[idx],
+            ...u,
+          }));
+          const allRenames = [
+            ...(Array.isArray(data?.retroactiveRenames) ? data.retroactiveRenames : []),
+            ...tracked.retroactiveRenames,
+          ];
+          if (allRenames.length > 0) {
+            applyRetroactiveRenamesClient(allRenames);
+          }
+
+          const updatedRoster = identityTrackerRef.current.getRoster();
+          if (updatedRoster.length > 0) {
+            detectedRosterRef.current = updatedRoster;
+            setDetectedRoster(updatedRoster);
+          }
+
           if (utterances.length > 0) {
             setTranscript((prev) => {
               const existingIds = new Set(prev.map((item) => item.id));
@@ -2557,13 +2954,20 @@ function VinxaApp() {
               return next;
             });
 
-            if (Array.isArray(data?.speakers) && data.speakers.length > 0) {
-              const mergedSpeakers = Array.from(
-                new Set([...speakersRef.current, ...data.speakers])
-              ).filter((s) => s !== "Uncertain Speaker");
-              setSpeakers(mergedSpeakers);
-              speakersRef.current = mergedSpeakers;
-            }
+            const utteranceSpeakers = utterances
+              .map((u) => u.speaker)
+              .filter((s) => s && s !== "Uncertain Speaker");
+            const serverSpeakers = Array.isArray(data?.speakers) ? data.speakers : [];
+            const mergedSpeakers = Array.from(
+              new Set([...speakersRef.current, ...serverSpeakers, ...utteranceSpeakers])
+            ).filter((s) => s !== "Uncertain Speaker");
+            setSpeakers(mergedSpeakers);
+            speakersRef.current = mergedSpeakers;
+
+            const spokenCount = transcriptRef.current.filter(
+              (t) => !t.isSystemNote && t.text.trim()
+            ).length;
+            scheduleHttpLiveIntelligence(spokenCount <= 2);
           }
           setStudioError((prev) =>
             prev.startsWith("Transcription error:") ? "" : prev
@@ -2642,6 +3046,22 @@ function VinxaApp() {
     lastChunkSeqRef.current = 0;
     speakerAliasesRef.current = {};
     manualPausedRoomRef.current = false;
+    if (httpIntelTimerRef.current) {
+      clearTimeout(httpIntelTimerRef.current);
+      httpIntelTimerRef.current = null;
+    }
+    lastHttpIntelCountRef.current = 0;
+    lastHttpIntelAtRef.current = 0;
+    const localName = getLocalParticipantName();
+    identityTrackerRef.current = new SpeakerIdentityTracker({ localSpeakerName: localName });
+    const initialRoster = identityTrackerRef.current.getRoster();
+    detectedRosterRef.current = initialRoster;
+    setDetectedRoster(initialRoster);
+    setMeetingPlatform("");
+    setDetectedParticipantCount(initialRoster.length);
+    activeVisualSpeakerRef.current = "";
+    setActiveVisualSpeaker("");
+    setLiveIntelligenceLoading(false);
 
     setMeetingTitle(title);
     meetingTitleRef.current = title;
@@ -2684,6 +3104,8 @@ function VinxaApp() {
         speakers: speakersRef.current,
         speakerAliases: speakerAliasesRef.current,
         lastSeq: lastChunkSeqRef.current,
+        localSpeakerName: getLocalParticipantName() || undefined,
+        participantRoster: detectedRosterRef.current.map((p) => p.name),
       }),
       onMessage: handleServerWsMessage,
       onStateChange: (nextWs, attempt = 0) => {
@@ -3303,6 +3725,7 @@ function VinxaApp() {
       sessionId: sessionIdRef.current,
       utterance,
     });
+    scheduleHttpLiveIntelligence(false);
   };
 
   const handleRenameLiveSpeaker = (
@@ -3320,6 +3743,7 @@ function VinxaApp() {
           return {
             ...item,
             speaker: cleanNew,
+            speakerId: cleanNew,
             uncertainSpeaker:
               cleanNew === "Uncertain Speaker" ? item.uncertainSpeaker : false,
           };
@@ -3331,6 +3755,10 @@ function VinxaApp() {
     });
 
     if (scope === "all") {
+      identityTrackerRef.current.registerRename(oldName, cleanNew);
+      const updatedRoster = identityTrackerRef.current.getRoster();
+      detectedRosterRef.current = updatedRoster;
+      setDetectedRoster(updatedRoster);
       if (oldName !== "Uncertain Speaker") {
         const nextAliases = { ...speakerAliasesRef.current };
         for (const [k, v] of Object.entries(nextAliases)) {
@@ -3353,6 +3781,10 @@ function VinxaApp() {
         applySpeakerRenameToLiveIntelligence(prev, oldName, cleanNew)
       );
     } else if (cleanNew !== "Uncertain Speaker" && !speakers.includes(cleanNew)) {
+      identityTrackerRef.current.ensureRosterEntry(cleanNew, "manual");
+      const updatedRoster = identityTrackerRef.current.getRoster();
+      detectedRosterRef.current = updatedRoster;
+      setDetectedRoster(updatedRoster);
       setSpeakers((prev) => {
         const next = [...prev, cleanNew];
         speakersRef.current = next;
@@ -3752,6 +4184,11 @@ function VinxaApp() {
       : null;
 
     sessionIdRef.current = "";
+    if (httpIntelTimerRef.current) {
+      clearTimeout(httpIntelTimerRef.current);
+      httpIntelTimerRef.current = null;
+    }
+    setLiveIntelligenceLoading(false);
     stopAllActiveCaptureStreams();
     setHasActiveAudio(false);
     setCaptureSources(createEmptySourcesSnapshot(captureSourceRef.current));
@@ -6022,11 +6459,18 @@ ${
                 transcript={transcript}
                 interimTranscript={interimTranscript}
                 intelligence={liveIntelligence}
+                detectedRoster={detectedRoster}
+                meetingPlatform={meetingPlatform}
+                detectedParticipantCount={detectedParticipantCount}
+                activeVisualSpeaker={activeVisualSpeaker}
+                liveIntelligenceLoading={liveIntelligenceLoading}
                 onTogglePause={handleTogglePause}
                 onToggleMute={handleToggleMute}
                 onReshareTab={handleReshareTabAudio}
                 onResumeAudio={handleResumeAudio}
                 onConnectMic={handleConnectMicInLiveStudio}
+                onScanTabParticipants={handleScanTabParticipants}
+                onAddParticipantName={handleAddParticipantName}
                 onDeleteRoom={() => {
                   const activeId = sessionIdRef.current || pendingRoomId;
                   if (activeId) handleDeleteMeeting(activeId);

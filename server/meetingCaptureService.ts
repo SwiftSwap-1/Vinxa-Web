@@ -11,6 +11,16 @@ import type {
 } from "../src/types/meeting";
 import { getFirebaseAuthApiKey, verifyFirebaseBearerToken } from "./meetingsStore";
 import { resolveDeadlineIsoFromText } from "../src/utils/actionItemUtils";
+import { applySpeakerRenameToLiveIntelligence } from "../src/utils/speakerUtils";
+import {
+  sanitizeDetectedParticipantName,
+  SpeakerIdentityTracker,
+} from "../src/utils/speakerIdentity";
+import type {
+  DetectedParticipant,
+  SpeakerIdentificationSource,
+  TabVisualParticipantSnapshot,
+} from "../src/types/meeting";
 
 export interface SpeakerVoiceProfile {
   label: string;
@@ -28,6 +38,7 @@ interface CaptureSessionState {
   speakers: string[];
   speakerAliases: Map<string, string>;
   voiceProfiles: Map<string, SpeakerVoiceProfile>;
+  identityTracker: SpeakerIdentityTracker;
   processedSeqs: Set<number>;
   lastSeq: number;
   inFlightChunks: number;
@@ -42,6 +53,8 @@ interface CaptureSessionState {
 export interface ParsedDiarizedUtterance {
   speaker: string;
   speakerId: string;
+  identificationSource?: SpeakerIdentificationSource;
+  channelSource?: "mic" | "tab" | "mixed";
   text: string;
   originalText: string;
   englishText?: string;
@@ -57,6 +70,7 @@ const httpDiarizationSessions = new Map<
     speakers: string[];
     voiceProfiles: Map<string, SpeakerVoiceProfile>;
     speakerAliases: Map<string, string>;
+    identityTracker: SpeakerIdentityTracker;
     updatedAt: number;
   }
 >();
@@ -591,7 +605,7 @@ function formatVoiceProfileSummary(
 
 function updateVoiceProfiles(
   profiles: Map<string, SpeakerVoiceProfile>,
-  utterances: ParsedDiarizedUtterance[],
+  utterances: Array<{ speaker: string; speakerId: string; uncertainSpeaker: boolean }>,
   acousticFeatures?: AcousticFeatures
 ) {
   const uniqueSpeakers = new Set(
@@ -639,11 +653,37 @@ function buildDiarizationPrompt(params: {
   recentLines: string[];
   voiceProfileSummary: string;
   acousticFeatures?: AcousticFeatures;
+  localSpeakerName?: string;
+  participantRoster?: string[];
+  activeVisualSpeaker?: string;
 }): string {
+  const mergedKnown = Array.from(
+    new Set([
+      ...(params.participantRoster || []),
+      ...params.knownSpeakers,
+      ...(params.localSpeakerName ? [params.localSpeakerName] : []),
+    ])
+  ).filter((s) => s && s !== "Uncertain Speaker");
+
   const known =
-    params.knownSpeakers.length > 0
-      ? params.knownSpeakers.join(", ")
+    mergedKnown.length > 0
+      ? mergedKnown.join(", ")
       : "None established yet (start with Speaker 1, Speaker 2, etc.)";
+
+  const channelLine =
+    params.acousticFeatures?.channelSource === "mic"
+      ? params.localSpeakerName
+        ? `Audio source channel: LOCAL MICROPHONE (this is the host/local user "${params.localSpeakerName}" speaking directly into their mic).`
+        : "Audio source channel: LOCAL MICROPHONE (local participant)."
+      : params.acousticFeatures?.channelSource === "tab"
+      ? `Audio source channel: REMOTE BROWSER TAB (remote call participants speaking on Google Meet/Zoom${
+          params.activeVisualSpeaker
+            ? `; active speaker currently highlighted on screen: "${params.activeVisualSpeaker}"`
+            : ""
+        }).`
+      : params.acousticFeatures?.channelSource === "mixed"
+      ? "Audio source channel: MIXED (both local mic and remote browser tab had activity)."
+      : "";
 
   const chunkAcousticHint = params.acousticFeatures
     ? [
@@ -659,6 +699,11 @@ function buildDiarizationPrompt(params: {
         .join(", ")
     : "";
 
+  const hasNamedContext =
+    Boolean(params.localSpeakerName) ||
+    Boolean(params.activeVisualSpeaker) ||
+    Boolean(params.participantRoster && params.participantRoster.length > 0);
+
   return `Transcribe ONLY clear spoken words from this audio segment verbatim in ANY spoken language, perform careful speaker diarization, and simultaneously provide an accurate English translation.
 
 Rules:
@@ -666,18 +711,133 @@ Rules:
 2. Multilingual All-Language Support: Automatically detect EVERY spoken language in the audio (English, Hindi, Spanish, French, German, Arabic, Japanese, Mandarin, Portuguese, Tamil, Telugu, Bengali, Marathi, Urdu, Korean, Russian, Italian, or code-switched/mixed speech). Always transcribe non-English speech verbatim in its original language and native script (e.g. Devanagari for Hindi, Arabic script, Kanji/Kana, etc.) — never skip or only translate without preserving the original language.
 3. Simultaneous English Translation Format: Output plain lines only, one speaker turn per line using this exact format:
    - For non-English or mixed-language speech:
-     Speaker 1 [Language]: <verbatim original words> || EN: <accurate English translation>
+     Speaker Label [Language]: <verbatim original words> || EN: <accurate English translation>
    - For English speech:
-     Speaker 1 [English]: <verbatim spoken words>
-4. Keep speaker IDs ("Speaker 1", "Speaker 2", "Speaker 3", ...) consistent across turns and across audio chunks based on vocal timbre and pitch. Do NOT assign every voice to Speaker 1.
-5. When a second distinct voice speaks, label them "Speaker 2" (and "Speaker 3", etc. for additional distinct voices). If two voices overlap or speaker identity is genuinely ambiguous/uncertain, use:
+     Speaker Label [English]: <verbatim spoken words>
+4. ${
+    hasNamedContext
+      ? `ALWAYS USE REAL PARTICIPANT NAMES when identifiable from the active channel, on-screen highlighted speaker, vocal signature, or spoken self-introduction/address (e.g., "${
+          params.activeVisualSpeaker || params.localSpeakerName || mergedKnown[0]
+        }"). Only fall back to "Speaker 1", "Speaker 2", "Speaker 3", ... when a voice cannot yet be matched to a known participant name, keeping those IDs consistent across turns by vocal timbre and pitch.`
+      : `Keep speaker IDs ("Speaker 1", "Speaker 2", "Speaker 3", ...) consistent across turns and across audio chunks based on vocal timbre and pitch. Do NOT assign every voice to Speaker 1. If a speaker clearly introduces themselves by name (or matches an established name), use their real name.`
+  }
+5. When a second distinct voice speaks, assign their real name (if known/matching) or "Speaker 2" (and "Speaker 3", etc.). If two voices overlap or speaker identity is genuinely ambiguous/uncertain, use:
    Uncertain Speaker [Language]: <verbatim words> || EN: <English translation if non-English>
-6. Previously detected speakers: ${known}
-${params.voiceProfileSummary ? `Speaker acoustic profiles from earlier in this meeting:\n${params.voiceProfileSummary}\n` : ""}${chunkAcousticHint ? `Current chunk acoustic cues: ${chunkAcousticHint}\n` : ""}${params.recentLines.length > 0 ? `Recent conversation context:\n${params.recentLines.slice(-6).join("\n")}\n` : ""}`;
+6. Known participants / speaker roster: ${known}
+${channelLine ? `${channelLine}\n` : ""}${
+    params.voiceProfileSummary
+      ? `Speaker acoustic voiceprints from earlier in this meeting:\n${params.voiceProfileSummary}\n`
+      : ""
+  }${chunkAcousticHint ? `Current chunk acoustic cues: ${chunkAcousticHint}\n` : ""}${
+    params.recentLines.length > 0
+      ? `Recent conversation context:\n${params.recentLines.slice(-6).join("\n")}\n`
+      : ""
+  }`;
 }
 
 function nextAutoId(prefix: string, seq: number, index: number): string {
   return `${prefix}-${seq}-${index}-${Date.now()}`;
+}
+
+export async function identifyTabParticipantsFromImage(params: {
+  imageBase64: string;
+  mimeType?: string;
+}): Promise<TabVisualParticipantSnapshot> {
+  const ai = getServerGenAIClient();
+  const prompt = `Inspect this screenshot from a shared browser tab (Google Meet, Zoom, Microsoft Teams, or similar video call).
+Extract ONLY what is visibly shown in the UI:
+1. platform: "Google Meet", "Zoom", "Microsoft Teams", or "Other".
+2. participantCount: total number of call participants visible (check participant count badge like "3" / "Participants (4)" or count visible people tiles). Return 0 if unknown.
+3. participants: list of clean human participant names shown on video tiles or the participants list. Strip tags like "(You)", "(Host)", "(Presenting)", "(Muted)" and exclude UI buttons/labels ("Mute", "Leave call", "You", "Presentation").
+4. activeSpeaker: the exact participant name who currently has the active-speaker highlight ring, blue/green/glowing border, speaking waveform bars, or enlarged active speaker focus. Return "" if none is clearly active.
+5. selfName: if your own local tile has "(You)" alongside a real name, return that real name; otherwise "".`;
+
+  const response = await withGeminiRetry(
+    (model) => {
+      const thinkingConfig = buildThinkingConfig(model);
+      return withReasoningTimeout(
+        ai.models.generateContent({
+          model,
+          contents: {
+            parts: [
+              {
+                inlineData: {
+                  mimeType: params.mimeType || "image/jpeg",
+                  data: params.imageBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+          config: {
+            systemInstruction:
+              "You extract participant names and active speaker indicators accurately from video meeting UI screenshots. Never hallucinate names not visible in the image.",
+            maxOutputTokens: 512,
+            ...(thinkingConfig ? { thinkingConfig } : {}),
+            responseMimeType: "application/json",
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                platform: { type: Type.STRING },
+                participantCount: { type: Type.NUMBER },
+                participants: { type: Type.ARRAY, items: { type: Type.STRING } },
+                activeSpeaker: { type: Type.STRING },
+                selfName: { type: Type.STRING },
+              },
+              required: [
+                "platform",
+                "participantCount",
+                "participants",
+                "activeSpeaker",
+                "selfName",
+              ],
+            },
+          },
+        }),
+        9000
+      );
+    },
+    PRIMARY_REASONING_MODEL,
+    FALLBACK_REASONING_MODEL,
+    1
+  );
+
+  const parsed = parseJsonObject(response.text || "{}");
+  const rawPlatform = String(parsed.platform || "").trim();
+  const platform: TabVisualParticipantSnapshot["platform"] =
+    rawPlatform === "Google Meet" ||
+    rawPlatform === "Zoom" ||
+    rawPlatform === "Microsoft Teams"
+      ? rawPlatform
+      : "Other";
+
+  const participants: string[] = Array.isArray(parsed.participants)
+    ? Array.from<string>(
+        new Set<string>(
+          parsed.participants
+            .map((p: any) => sanitizeDetectedParticipantName(String(p || "")))
+            .filter((name: string) => Boolean(name))
+        )
+      )
+    : [];
+
+  const activeSpeaker = sanitizeDetectedParticipantName(
+    String(parsed.activeSpeaker || "")
+  );
+  const selfName = sanitizeDetectedParticipantName(String(parsed.selfName || ""));
+  const participantCount = Math.max(
+    participants.length,
+    Math.max(0, Math.round(Number(parsed.participantCount) || 0))
+  );
+
+  return {
+    platform,
+    participantCount,
+    participants,
+    activeSpeaker,
+    selfName,
+    capturedAt: Date.now(),
+  };
 }
 
 export async function transcribeDiarizedHttpSegment(params: {
@@ -689,10 +849,15 @@ export async function transcribeDiarizedHttpSegment(params: {
   speakerAliases?: Record<string, string>;
   recentTranscript?: Array<{ speaker: string; text: string }>;
   acousticFeatures?: AcousticFeatures;
+  localSpeakerName?: string;
+  participantRoster?: string[];
+  activeVisualSpeaker?: string;
 }): Promise<{
   utterances: TranscriptItem[];
   speakers: string[];
   text: string;
+  roster?: DetectedParticipant[];
+  retroactiveRenames?: Array<{ oldName: string; newName: string }>;
 }> {
   const ai = getServerGenAIClient();
   const timestamp =
@@ -706,10 +871,16 @@ export async function transcribeDiarizedHttpSegment(params: {
   const sessionKey = params.sessionId || "default-http";
   let httpState = httpDiarizationSessions.get(sessionKey);
   if (!httpState) {
+    const tracker = new SpeakerIdentityTracker({
+      localSpeakerName: params.localSpeakerName,
+      initialAliases: params.speakerAliases,
+      initialSpeakers: params.knownSpeakers,
+    });
     httpState = {
       speakers: [...(params.knownSpeakers || [])],
       voiceProfiles: new Map(),
       speakerAliases: new Map(Object.entries(params.speakerAliases || {})),
+      identityTracker: tracker,
       updatedAt: Date.now(),
     };
     httpDiarizationSessions.set(sessionKey, httpState);
@@ -721,10 +892,14 @@ export async function transcribeDiarizedHttpSegment(params: {
     }
   } else {
     httpState.updatedAt = Date.now();
+    if (params.localSpeakerName) {
+      httpState.identityTracker.setLocalSpeakerName(params.localSpeakerName);
+    }
     if (params.speakerAliases) {
       for (const [k, v] of Object.entries(params.speakerAliases)) {
         httpState.speakerAliases.set(k, v);
       }
+      httpState.identityTracker.mergeAliases(params.speakerAliases);
     }
     if (Array.isArray(params.knownSpeakers)) {
       for (const s of params.knownSpeakers) {
@@ -735,9 +910,21 @@ export async function transcribeDiarizedHttpSegment(params: {
     }
   }
 
+  if (
+    (params.participantRoster && params.participantRoster.length > 0) ||
+    params.activeVisualSpeaker
+  ) {
+    httpState.identityTracker.applyVisualSnapshot({
+      participants: params.participantRoster,
+      activeSpeaker: params.activeVisualSpeaker,
+      capturedAt: Date.now(),
+    });
+  }
+
   const knownIdList = Array.from(
     new Set([
       ...httpState.speakers,
+      ...httpState.identityTracker.getRosterNames(),
       ...Array.from(httpState.voiceProfiles.keys()),
     ])
   ).filter((s) => s !== "Uncertain Speaker");
@@ -746,14 +933,19 @@ export async function transcribeDiarizedHttpSegment(params: {
     .slice(-6)
     .map((t) => `${t.speaker}: ${t.text}`);
 
+  const trackerProfileSummary = httpState.identityTracker.formatVoiceProfilePromptLines();
   const prompt = buildDiarizationPrompt({
     knownSpeakers: knownIdList,
     recentLines,
-    voiceProfileSummary: formatVoiceProfileSummary(
-      httpState.voiceProfiles,
-      httpState.speakerAliases
-    ),
+    voiceProfileSummary:
+      trackerProfileSummary ||
+      formatVoiceProfileSummary(httpState.voiceProfiles, httpState.speakerAliases),
     acousticFeatures: params.acousticFeatures,
+    localSpeakerName:
+      params.localSpeakerName || httpState.identityTracker.getLocalSpeakerName(),
+    participantRoster: httpState.identityTracker.getRosterNames(),
+    activeVisualSpeaker:
+      params.activeVisualSpeaker || httpState.identityTracker.getActiveVisualSpeaker(),
   });
 
   const timeoutPromise = new Promise<never>((_, reject) => {
@@ -792,20 +984,45 @@ export async function transcribeDiarizedHttpSegment(params: {
 
   const rawText = (response.text || "").trim();
   if (!rawText || isSilenceMarker(rawText)) {
-    return { utterances: [], speakers: [...httpState.speakers], text: "" };
+    return {
+      utterances: [],
+      speakers: [...httpState.speakers],
+      text: "",
+      roster: httpState.identityTracker.getRoster(),
+    };
   }
 
   const parsed = parseDiarizedTranscriptionOutput(rawText, httpState.speakerAliases);
   if (parsed.length === 0) {
-    return { utterances: [], speakers: [...httpState.speakers], text: "" };
+    return {
+      utterances: [],
+      speakers: [...httpState.speakers],
+      text: "",
+      roster: httpState.identityTracker.getRoster(),
+    };
   }
 
-  updateVoiceProfiles(httpState.voiceProfiles, parsed, params.acousticFeatures);
+  const resolved = httpState.identityTracker.resolveUtterances(
+    parsed,
+    params.acousticFeatures
+  );
+  for (const r of resolved.retroactiveRenames) {
+    httpState.speakerAliases.set(r.oldName, r.newName);
+    httpState.speakers = Array.from(
+      new Set(httpState.speakers.map((s) => (s === r.oldName ? r.newName : s)))
+    ).filter((s) => s !== "Uncertain Speaker");
+  }
+
+  updateVoiceProfiles(
+    httpState.voiceProfiles,
+    resolved.utterances,
+    params.acousticFeatures
+  );
 
   const utterances: TranscriptItem[] = [];
   const seq = Date.now();
-  for (let i = 0; i < parsed.length; i++) {
-    const u = parsed[i];
+  for (let i = 0; i < resolved.utterances.length; i++) {
+    const u = resolved.utterances[i];
     if (!u.uncertainSpeaker && !httpState.speakers.includes(u.speaker)) {
       httpState.speakers.push(u.speaker);
     }
@@ -813,6 +1030,8 @@ export async function transcribeDiarizedHttpSegment(params: {
       id: nextAutoId("utt-http", seq, i),
       speaker: u.speaker,
       speakerId: u.speakerId,
+      identificationSource: u.identificationSource,
+      ...(u.channelSource ? { channelSource: u.channelSource } : {}),
       text: u.text,
       originalText: u.originalText,
       ...(u.englishText ? { englishText: u.englishText } : {}),
@@ -829,6 +1048,10 @@ export async function transcribeDiarizedHttpSegment(params: {
     utterances,
     speakers: [...httpState.speakers],
     text: utterances.map((u) => u.text).join(" "),
+    roster: httpState.identityTracker.getRoster(),
+    ...(resolved.retroactiveRenames.length > 0
+      ? { retroactiveRenames: resolved.retroactiveRenames }
+      : {}),
   };
 }
 
@@ -846,6 +1069,7 @@ async function transcribeAudioChunkStreaming(
   const knownIdList = Array.from(
     new Set([
       ...Array.from(session.voiceProfiles.keys()),
+      ...session.identityTracker.getRosterNames(),
       ...session.speakers,
     ])
   ).filter((s) => s !== "Uncertain Speaker");
@@ -855,15 +1079,23 @@ async function transcribeAudioChunkStreaming(
     .slice(-6)
     .map((t) => `${t.speaker}: ${t.text}`);
 
+  const trackerProfileSummary = session.identityTracker.formatVoiceProfilePromptLines();
   const prompt = buildDiarizationPrompt({
     knownSpeakers: knownIdList,
     recentLines,
-    voiceProfileSummary: formatVoiceProfileSummary(
-      session.voiceProfiles,
-      session.speakerAliases
-    ),
+    voiceProfileSummary:
+      trackerProfileSummary ||
+      formatVoiceProfileSummary(session.voiceProfiles, session.speakerAliases),
     acousticFeatures,
+    localSpeakerName: session.identityTracker.getLocalSpeakerName(),
+    participantRoster: session.identityTracker.getRosterNames(),
+    activeVisualSpeaker: session.identityTracker.getActiveVisualSpeaker(),
   });
+
+  const combinedAliases: Record<string, string> = {
+    ...Object.fromEntries(session.speakerAliases.entries()),
+    ...session.identityTracker.getAliases(),
+  };
 
   const runStream = async (): Promise<string> => {
     const streamResult = await withGeminiRetry(
@@ -896,7 +1128,7 @@ async function transcribeAudioChunkStreaming(
 
       const parsedSoFar = parseDiarizedTranscriptionOutput(
         accumulated,
-        session.speakerAliases
+        combinedAliases
       );
       if (parsedSoFar.length > 0) {
         const latest = parsedSoFar[parsedSoFar.length - 1];
@@ -938,17 +1170,54 @@ async function transcribeAudioChunkStreaming(
 
   const parsedUtterances = parseDiarizedTranscriptionOutput(
     rawText,
-    session.speakerAliases
+    combinedAliases
   );
   if (parsedUtterances.length === 0) {
     return [];
   }
 
-  updateVoiceProfiles(session.voiceProfiles, parsedUtterances, acousticFeatures);
+  const resolved = session.identityTracker.resolveUtterances(
+    parsedUtterances,
+    acousticFeatures
+  );
+
+  if (resolved.retroactiveRenames.length > 0) {
+    for (const r of resolved.retroactiveRenames) {
+      session.speakerAliases.set(r.oldName, r.newName);
+      session.transcript = session.transcript.map((item) =>
+        item.speaker === r.oldName
+          ? { ...item, speaker: r.newName, uncertainSpeaker: false }
+          : item
+      );
+      session.speakers = Array.from(
+        new Set(session.speakers.map((s) => (s === r.oldName ? r.newName : s)))
+      ).filter((s) => s !== "Uncertain Speaker");
+      session.intelligence = applySpeakerRenameToLiveIntelligence(
+        session.intelligence,
+        r.oldName,
+        r.newName
+      );
+    }
+    sendWs(ws, {
+      type: "speakers:updated",
+      speakers: [...session.speakers],
+      transcript: [...session.transcript],
+    });
+    sendWs(ws, {
+      type: "intelligence:update",
+      intelligence: session.intelligence,
+    });
+  }
+
+  updateVoiceProfiles(
+    session.voiceProfiles,
+    resolved.utterances,
+    acousticFeatures
+  );
 
   const results: TranscriptItem[] = [];
-  for (let i = 0; i < parsedUtterances.length; i++) {
-    const u = parsedUtterances[i];
+  for (let i = 0; i < resolved.utterances.length; i++) {
+    const u = resolved.utterances[i];
     if (!u.uncertainSpeaker && !session.speakers.includes(u.speaker)) {
       session.speakers.push(u.speaker);
     }
@@ -957,6 +1226,8 @@ async function transcribeAudioChunkStreaming(
       id: nextAutoId("utt", seq, i),
       speaker: u.speaker,
       speakerId: u.speakerId,
+      identificationSource: u.identificationSource,
+      ...(u.channelSource ? { channelSource: u.channelSource } : {}),
       text: u.text,
       originalText: u.originalText,
       ...(u.englishText ? { englishText: u.englishText } : {}),
@@ -970,15 +1241,38 @@ async function transcribeAudioChunkStreaming(
     });
   }
 
+  sendWs(ws, {
+    type: "participants:roster",
+    roster: session.identityTracker.getRoster(),
+    participantCount: session.identityTracker.getParticipantCount(),
+    platform: session.identityTracker.getPlatform(),
+    activeVisualSpeaker: session.identityTracker.getActiveVisualSpeaker(),
+    speakers: [...session.speakers],
+  });
+
   return results;
 }
 
-async function generateLiveIntelligence(
-  session: CaptureSessionState
-): Promise<LiveIntelligence> {
-  const spokenLines = session.transcript.filter((t) => !t.isSystemNote);
+export async function generateLiveIntelligenceForTranscript(params: {
+  title: string;
+  transcript: Array<{
+    speaker: string;
+    text: string;
+    originalText?: string;
+    englishText?: string;
+    detectedLanguage?: string;
+    timestamp: string;
+    highlighted?: boolean;
+    uncertainSpeaker?: boolean;
+    isSystemNote?: boolean;
+  }>;
+  speakers: string[];
+}): Promise<LiveIntelligence> {
+  const spokenLines = (params.transcript || []).filter(
+    (t) => !t.isSystemNote && (t.text || t.originalText || "").trim()
+  );
   if (spokenLines.length === 0) {
-    return session.intelligence;
+    return createEmptyIntelligence();
   }
 
   const ai = getServerGenAIClient();
@@ -989,17 +1283,18 @@ async function generateLiveIntelligence(
 
   const prompt = `Analyze this live meeting transcript excerpt and extract real-time structured intelligence.
 
-Meeting Title: ${session.title}
-Detected Speakers: ${session.speakers.join(", ") || "Speaker 1"}
+Meeting Title: ${params.title || "Live Meeting"}
+Detected Speakers: ${(params.speakers || []).join(", ") || "Speaker 1"}
 
 Transcript:
 ${transcriptText}
 
 Strict Grounding Rules:
-- Extract ONLY information explicitly supported by the transcript above.
+- Extract ONLY information explicitly supported by the transcript above, using the exact real speaker names when referring to people.
+- Always populate "topics" (1-4 concise topic phrases) and "keyPoints" (1-6 crisp grounded takeaways of what speakers said/discussed so far, even early in the meeting).
 - Do NOT invent decisions, task owners, or deadlines.
 - Only include a decision if speakers clearly agreed or decided on it.
-- For emergingActionItems: extract any assigned roles, works, or jobs. If no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no role is stated, set role to "Not specified". If no assigner is clear, set assignedBy to "Meeting Host". If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
+- For emergingActionItems: extract any assigned roles, works, tasks, or commitments. If no owner is clearly stated, set assignee to "Unassigned (uncertain)" and uncertain=true. If no role is stated, set role to "Not specified". If no assigner is clear, set assignedBy to "Meeting Host". If no deadline is stated, set deadline to "Not specified" and uncertain=true.`;
 
   const response = await withGeminiRetry(
     (model) => {
@@ -1084,6 +1379,17 @@ Strict Grounding Rules:
       second: "2-digit",
     }),
   };
+}
+
+async function generateLiveIntelligence(
+  session: CaptureSessionState
+): Promise<LiveIntelligence> {
+  const result = await generateLiveIntelligenceForTranscript({
+    title: session.title,
+    transcript: session.transcript,
+    speakers: session.speakers,
+  });
+  return result.updatedAt ? result : session.intelligence;
 }
 
 export async function generateFinalMeetingReport(params: {
@@ -1274,6 +1580,7 @@ function getOrCreateSession(
       speakers: [],
       speakerAliases: new Map(),
       voiceProfiles: new Map(),
+      identityTracker: new SpeakerIdentityTracker(),
       processedSeqs: new Set(),
       lastSeq: 0,
       inFlightChunks: 0,
@@ -1299,7 +1606,11 @@ function maybeTriggerIntelligence(session: CaptureSessionState, ws: WebSocket) {
     return;
   }
   const timeSinceLast = now - session.lastIntelligenceAt;
-  if (session.utterancesSinceIntelligence < 2 && timeSinceLast < 8000) {
+  if (
+    session.lastIntelligenceAt > 0 &&
+    session.utterancesSinceIntelligence < 2 &&
+    timeSinceLast < 5500
+  ) {
     return;
   }
 
@@ -1428,6 +1739,16 @@ export function attachMeetingCaptureWebSocket(
           for (const [k, v] of Object.entries(msg.speakerAliases)) {
             session.speakerAliases.set(k, v);
           }
+          session.identityTracker.mergeAliases(msg.speakerAliases);
+        }
+        if (msg.localSpeakerName) {
+          session.identityTracker.setLocalSpeakerName(msg.localSpeakerName);
+        }
+        if (Array.isArray(msg.participantRoster) && msg.participantRoster.length > 0) {
+          session.identityTracker.applyVisualSnapshot({
+            participants: msg.participantRoster,
+            capturedAt: Date.now(),
+          });
         }
         const apiConfigured = Boolean(
           (process.env.API_KEY || process.env.GEMINI_API_KEY || "").trim()
@@ -1437,6 +1758,15 @@ export function attachMeetingCaptureWebSocket(
           sessionId: session.sessionId,
           apiConfigured,
         });
+        if (session.identityTracker.getRoster().length > 0) {
+          sendWs(ws, {
+            type: "participants:roster",
+            roster: session.identityTracker.getRoster(),
+            participantCount: session.identityTracker.getParticipantCount(),
+            platform: session.identityTracker.getPlatform(),
+            activeVisualSpeaker: session.identityTracker.getActiveVisualSpeaker(),
+          });
+        }
         if (!apiConfigured) {
           sendWs(ws, {
             type: "error",
@@ -1461,6 +1791,16 @@ export function attachMeetingCaptureWebSocket(
           for (const [k, v] of Object.entries(msg.speakerAliases)) {
             session.speakerAliases.set(k, v);
           }
+          session.identityTracker.mergeAliases(msg.speakerAliases);
+        }
+        if (msg.localSpeakerName) {
+          session.identityTracker.setLocalSpeakerName(msg.localSpeakerName);
+        }
+        if (Array.isArray(msg.participantRoster) && msg.participantRoster.length > 0) {
+          session.identityTracker.applyVisualSnapshot({
+            participants: msg.participantRoster,
+            capturedAt: Date.now(),
+          });
         }
         if (
           session.transcript.length === 0 &&
@@ -1488,6 +1828,31 @@ export function attachMeetingCaptureWebSocket(
           code: "AUTH_REQUIRED",
           message: "Authentication required for live capture.",
           recoverable: false,
+        });
+        return;
+      }
+
+      if (msg.type === "session:visual_context") {
+        const session = sessions.get(msg.sessionId);
+        if (!session) return;
+        if (msg.localSpeakerName) {
+          session.identityTracker.setLocalSpeakerName(msg.localSpeakerName);
+        }
+        const applied = session.identityTracker.applyVisualSnapshot({
+          platform: msg.platform as any,
+          participantCount: msg.participantCount,
+          participants: msg.participants,
+          activeSpeaker: msg.activeSpeaker,
+          selfName: msg.selfName,
+          capturedAt: Date.now(),
+        });
+        sendWs(ws, {
+          type: "participants:roster",
+          roster: applied.roster,
+          participantCount: applied.participantCount,
+          platform: applied.platform,
+          activeVisualSpeaker: applied.activeSpeaker,
+          speakers: [...session.speakers],
         });
         return;
       }
@@ -1552,20 +1917,35 @@ export function attachMeetingCaptureWebSocket(
           if (msg.oldName !== "Uncertain Speaker") {
             session.speakerAliases.set(msg.oldName, cleanNew);
           }
+          session.identityTracker.registerRename(msg.oldName, cleanNew);
           session.speakers = Array.from(
             new Set(session.speakers.map((s) => (s === msg.oldName ? cleanNew : s)))
           ).filter((s) => s !== "Uncertain Speaker");
+          session.intelligence = applySpeakerRenameToLiveIntelligence(
+            session.intelligence,
+            msg.oldName,
+            cleanNew
+          );
         } else if (
           cleanNew !== "Uncertain Speaker" &&
           !session.speakers.includes(cleanNew)
         ) {
           session.speakers.push(cleanNew);
+          session.identityTracker.ensureRosterEntry(cleanNew, "manual");
         }
 
         sendWs(ws, {
           type: "speakers:updated",
           speakers: session.speakers,
           transcript: session.transcript,
+        });
+        sendWs(ws, {
+          type: "participants:roster",
+          roster: session.identityTracker.getRoster(),
+          participantCount: session.identityTracker.getParticipantCount(),
+          platform: session.identityTracker.getPlatform(),
+          activeVisualSpeaker: session.identityTracker.getActiveVisualSpeaker(),
+          speakers: session.speakers,
         });
         return;
       }

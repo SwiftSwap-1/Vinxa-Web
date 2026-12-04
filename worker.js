@@ -18,7 +18,103 @@ const TRANSCRIBE_MODELS = [
 ];
 const MAX_REQUEST_BYTES = 15 * 1024 * 1024;
 const RATE_WINDOW_MS = 60_000;
-const RATE_LIMIT_MAX = 30;
+const RATE_LIMIT_MAX = 90;
+
+const UI_CHROME_LABELS = new Set([
+  "you",
+  "me",
+  "host",
+  "co-host",
+  "cohost",
+  "presenting",
+  "presentation",
+  "mute",
+  "unmute",
+  "leave",
+  "leave call",
+  "end call",
+  "participants",
+  "people",
+  "everyone",
+  "chat",
+  "google meet",
+  "zoom",
+  "microsoft teams",
+  "unknown",
+  "unknown speaker",
+  "uncertain speaker",
+  "system",
+]);
+
+function isGenericSpeakerWorker(label) {
+  const clean = String(label || "").trim().toLowerCase();
+  if (!clean) return true;
+  return (
+    clean === "unknown" ||
+    clean === "unknown speaker" ||
+    clean === "uncertain" ||
+    clean === "uncertain speaker" ||
+    /^speaker[\s_-]*\d+$/i.test(clean)
+  );
+}
+
+function sanitizeParticipantNameWorker(raw) {
+  const clean = String(raw || "")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/\s*\((?:you|me|host|co-host|cohost|presenting|muted|unmuted|guest|external)\)\s*/gi, " ")
+    .replace(/^[@"'`\[\(\{]+|["'`\]\)\}.,:;!?]+$/g, "")
+    .replace(/\s{2,}/g, " ")
+    .trim();
+  if (!clean || clean.length < 2 || clean.length > 42) return "";
+  if (/^\d+$/.test(clean) || /^\+\d+/.test(clean)) return "";
+  if (/^[a-z]{3,4}-[a-z]{3,4}-[a-z]{3,4}$/i.test(clean)) return "";
+  if (UI_CHROME_LABELS.has(clean.toLowerCase()) || isGenericSpeakerWorker(clean)) return "";
+  return clean;
+}
+
+const NON_NAME_STOPWORDS = new Set([
+  "fine", "good", "great", "well", "okay", "ok", "ready", "here", "there", "back",
+  "sorry", "late", "early", "sure", "not", "just", "really", "very", "so",
+  "actually", "going", "working", "trying", "looking", "talking", "speaking",
+  "listening", "calling", "sharing", "waiting", "done", "busy", "free",
+  "happy", "glad", "tired", "confused", "able", "right", "wrong", "testing",
+  "theek", "thik", "acha", "accha", "bol",
+]);
+
+function extractSelfIntroducedNameWorker(text, roster) {
+  const cleanText = String(text || "").trim();
+  if (!cleanText || cleanText.length < 4) return null;
+  const patterns = [
+    /\bmy name is\s+([A-Z][a-z'.-]+(?:\s+[A-Z][a-z'.-]+){0,2})/i,
+    /\bmera naam\s+([A-Za-z'.-]+(?:\s+[A-Za-z'.-]+){0,1})\s+(?:hai|h)\b/i,
+    /\b(?:[Hh]i|[Hh]ello|[Hh]ey)(?:\s+(?:everyone|all|team|guys|folks))?[\s,]+(?:[Ii]['’]?m|[Ii]\s+am|[Tt]his\s+is)\s+([A-Z][a-z'.-]+(?:\s+[A-Z][a-z'.-]+){0,2})(?=$|[\s,.!?])/,
+    /(?:^|[.!?,]\s+)(?:[Ii]['’]?m|[Ii]\s+am)\s+([A-Z][a-z'.-]+(?:\s+[A-Z][a-z'.-]+){0,1})(?=$|[\s,.!?])/,
+    /(?:^|[.!?,]\s+)(?:main|mai|me)\s+([A-Za-z'.-]+)\s+bol\s+(?:raha|rahi)\s+(?:hoon|hu|hun)\b/i,
+    /(?:^|[,.!?]\s*)([A-Z][a-z'.-]+(?:\s+[A-Z][a-z'.-]+){0,1})\s+(?:speaking|this side)\b/,
+  ];
+  for (const regex of patterns) {
+    const m = cleanText.match(regex);
+    if (m && m[1]) {
+      const cap = m[1].charAt(0).toUpperCase() + m[1].slice(1);
+      const clean = sanitizeParticipantNameWorker(cap);
+      if (!clean) continue;
+      const words = clean.split(/\s+/);
+      if (words.some((w) => NON_NAME_STOPWORDS.has(w.toLowerCase()))) continue;
+      if (Array.isArray(roster)) {
+        const hit = roster.find(
+          (r) =>
+            r.toLowerCase() === clean.toLowerCase() ||
+            r.toLowerCase().split(/\s+/)[0] === clean.toLowerCase()
+        );
+        if (hit) return hit;
+      }
+      if (words.every((w) => /^[A-Z][A-Za-z'.-]{1,20}$/.test(w))) {
+        return clean;
+      }
+    }
+  }
+  return null;
+}
 
 const rateBuckets = new Map();
 
@@ -571,14 +667,48 @@ Extract:
           speakerAliases,
           recentTranscript,
           acousticFeatures,
+          localSpeakerName,
+          participantRoster,
+          activeVisualSpeaker,
+          voiceProfileSummary,
         } = body;
         if (!audioBase64 || typeof audioBase64 !== "string") {
           return jsonResponse({ error: "Audio payload is required." }, 400);
         }
 
-        const knownList = Array.isArray(knownSpeakers) && knownSpeakers.length > 0
-          ? knownSpeakers.join(", ")
-          : "None established yet (start with Speaker 1, Speaker 2, etc.)";
+        const cleanLocalName = sanitizeParticipantNameWorker(localSpeakerName || "");
+        const cleanRoster = Array.isArray(participantRoster)
+          ? participantRoster.map((p) => sanitizeParticipantNameWorker(p)).filter(Boolean)
+          : [];
+        const cleanActiveVisual = sanitizeParticipantNameWorker(activeVisualSpeaker || "");
+
+        const mergedRoster = Array.from(
+          new Set([
+            ...cleanRoster,
+            ...(Array.isArray(knownSpeakers) ? knownSpeakers : []),
+            ...(cleanLocalName ? [cleanLocalName] : []),
+          ])
+        ).filter((s) => s && s !== "Uncertain Speaker");
+
+        const knownList =
+          mergedRoster.length > 0
+            ? mergedRoster.join(", ")
+            : "None established yet (start with Speaker 1, Speaker 2, etc.)";
+
+        const channelSource = acousticFeatures?.channelSource;
+        const channelLine =
+          channelSource === "mic"
+            ? cleanLocalName
+              ? `Audio source channel: LOCAL MICROPHONE (host/local user "${cleanLocalName}" speaking directly into their mic).`
+              : "Audio source channel: LOCAL MICROPHONE (local participant)."
+            : channelSource === "tab"
+            ? `Audio source channel: REMOTE BROWSER TAB (remote call participants speaking on Google Meet/Zoom${
+                cleanActiveVisual
+                  ? `; active speaker currently highlighted on screen: "${cleanActiveVisual}"`
+                  : ""
+              }).`
+            : "";
+
         const recentLines = Array.isArray(recentTranscript)
           ? recentTranscript
               .slice(-6)
@@ -598,15 +728,30 @@ Extract:
               .join(", ")
           : "";
 
+        const hasNamedContext =
+          Boolean(cleanLocalName) ||
+          Boolean(cleanActiveVisual) ||
+          cleanRoster.length > 0;
+
         const prompt = `Transcribe ONLY clear spoken words verbatim in ANY spoken language, perform speaker diarization, and simultaneously translate non-English speech into English.
 1. If silence, breathing, clicks, or noise only, output [SILENCE] and nothing else.
 2. Multilingual All-Language Support: Automatically detect the spoken language(s) and transcribe speech verbatim in its original language and native script (e.g. Hindi Devanagari, Arabic, Japanese, Spanish, French, Tamil, Bengali, etc.). Never skip or omit non-English speech.
 3. Simultaneous English Translation Format: Output plain lines only, one turn per line:
-   - Non-English or mixed language: Speaker 1 [Language]: <verbatim original words> || EN: <accurate English translation>
-   - English: Speaker 1 [English]: <verbatim spoken words>
-4. Keep speaker IDs consistent across chunks; use Speaker 2, Speaker 3 for distinct voices, or "Uncertain Speaker [Language]: <original> || EN: <english>" if overlapping/ambiguous.
-Known speakers: ${knownList}
-${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent context:\n${recentLines}\n` : ""}`;
+   - Non-English or mixed language: Speaker Label [Language]: <verbatim original words> || EN: <accurate English translation>
+   - English: Speaker Label [English]: <verbatim spoken words>
+4. ${
+          hasNamedContext
+            ? `ALWAYS USE REAL PARTICIPANT NAMES when identifiable from the active channel, on-screen highlighted speaker, vocal signature, or spoken self-introduction (e.g., "${
+                cleanActiveVisual || cleanLocalName || mergedRoster[0]
+              }"). Only fall back to "Speaker 1", "Speaker 2", "Speaker 3" when a voice cannot yet be matched to a known participant.`
+            : `Keep speaker IDs consistent across chunks; use Speaker 2, Speaker 3 for distinct voices (or real names if a speaker introduces themselves), or "Uncertain Speaker [Language]: <original> || EN: <english>" if overlapping/ambiguous.`
+        }
+Known participants / speakers: ${knownList}
+${channelLine ? `${channelLine}\n` : ""}${
+          voiceProfileSummary ? `Voice profiles:\n${String(voiceProfileSummary)}\n` : ""
+        }${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${
+          recentLines ? `Recent context:\n${recentLines}\n` : ""
+        }`;
 
         const contents = [
           {
@@ -649,14 +794,68 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
           });
         const now = Date.now();
         const speakers = Array.isArray(knownSpeakers) ? [...knownSpeakers] : [];
+        const retroactiveRenames = [];
+
         const utterances = parsed.map((u, idx) => {
-          if (!u.uncertainSpeaker && !speakers.includes(u.speaker)) {
-            speakers.push(u.speaker);
+          let resolvedSpeaker = u.speaker;
+          let identificationSource = "detected";
+          let uncertain = u.uncertainSpeaker;
+          let confidence = u.speakerConfidence;
+
+          const introName =
+            extractSelfIntroducedNameWorker(u.text, mergedRoster) ||
+            (u.englishText ? extractSelfIntroducedNameWorker(u.englishText, mergedRoster) : null);
+
+          if (introName) {
+            if (resolvedSpeaker !== introName && isGenericSpeakerWorker(resolvedSpeaker) && resolvedSpeaker !== "Uncertain Speaker") {
+              retroactiveRenames.push({ oldName: resolvedSpeaker, newName: introName });
+            }
+            resolvedSpeaker = introName;
+            identificationSource = "self_intro";
+            uncertain = false;
+            confidence = "high";
+          } else if (channelSource === "mic" && cleanLocalName && (isGenericSpeakerWorker(resolvedSpeaker) || uncertain)) {
+            if (resolvedSpeaker !== cleanLocalName && isGenericSpeakerWorker(resolvedSpeaker) && resolvedSpeaker !== "Uncertain Speaker") {
+              retroactiveRenames.push({ oldName: resolvedSpeaker, newName: cleanLocalName });
+            }
+            resolvedSpeaker = cleanLocalName;
+            identificationSource = "mic";
+            uncertain = false;
+            confidence = "high";
+          } else if (
+            (channelSource === "tab" || (!channelSource && Boolean(cleanActiveVisual))) &&
+            (isGenericSpeakerWorker(resolvedSpeaker) || uncertain)
+          ) {
+            const remoteCandidates = cleanRoster.filter(
+              (n) => !cleanLocalName || n.toLowerCase() !== cleanLocalName.toLowerCase()
+            );
+            const visualPick =
+              cleanActiveVisual && (!cleanLocalName || cleanActiveVisual.toLowerCase() !== cleanLocalName.toLowerCase())
+                ? cleanActiveVisual
+                : remoteCandidates.length === 1
+                ? remoteCandidates[0]
+                : "";
+            if (visualPick) {
+              if (resolvedSpeaker !== "Uncertain Speaker" && isGenericSpeakerWorker(resolvedSpeaker)) {
+                retroactiveRenames.push({ oldName: resolvedSpeaker, newName: visualPick });
+              }
+              resolvedSpeaker = visualPick;
+              identificationSource = "tab_visual";
+              uncertain = false;
+              confidence = cleanActiveVisual ? "high" : "medium";
+            }
           }
+
+          if (!uncertain && !speakers.includes(resolvedSpeaker)) {
+            speakers.push(resolvedSpeaker);
+          }
+
           return {
             id: `utt-cf-${now}-${idx}`,
-            speaker: u.speaker,
+            speaker: resolvedSpeaker,
             speakerId: u.speakerId,
+            identificationSource,
+            ...(channelSource ? { channelSource } : {}),
             text: u.text,
             originalText: u.originalText,
             ...(u.englishText ? { englishText: u.englishText } : {}),
@@ -664,8 +863,8 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
             timestamp: ts,
             isFinal: true,
             highlighted: false,
-            uncertainSpeaker: u.uncertainSpeaker,
-            speakerConfidence: u.speakerConfidence,
+            uncertainSpeaker: uncertain,
+            speakerConfidence: confidence,
           };
         });
 
@@ -673,6 +872,197 @@ ${acousticHint ? `Acoustic cues: ${acousticHint}\n` : ""}${recentLines ? `Recent
           utterances,
           speakers,
           text: utterances.map((u) => u.text).join(" "),
+          ...(retroactiveRenames.length > 0 ? { retroactiveRenames } : {}),
+        });
+      }
+
+      // --- 2b. Tab Visual Participant Identification (Google Meet / Zoom / Teams) ---
+      if (path === "/api/gemini/identify-tab-participants" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const { imageBase64, mimeType } = body;
+        if (!imageBase64 || typeof imageBase64 !== "string") {
+          return jsonResponse({ error: "Tab frame imageBase64 is required." }, 400);
+        }
+
+        const prompt = `Inspect this screenshot from a shared browser tab (Google Meet, Zoom, Microsoft Teams, or similar video call).
+Extract ONLY what is visibly shown in the UI:
+1. platform: "Google Meet", "Zoom", "Microsoft Teams", or "Other".
+2. participantCount: total number of call participants visible (check count badge or visible tiles). Return 0 if unknown.
+3. participants: clean human participant names shown on video tiles or attendee list (strip "(You)", "(Host)", "(Presenting)", "(Muted)" and exclude UI buttons).
+4. activeSpeaker: exact name of whoever currently has the active speaker highlight border, ring, speaking bars, or enlarged active speaker focus. Return "" if unclear.
+5. selfName: if "(You)" has a real name next to it, return that name; otherwise "".`;
+
+        const schema = {
+          type: "OBJECT",
+          properties: {
+            platform: { type: "STRING" },
+            participantCount: { type: "NUMBER" },
+            participants: { type: "ARRAY", items: { type: "STRING" } },
+            activeSpeaker: { type: "STRING" },
+            selfName: { type: "STRING" },
+          },
+          required: ["platform", "participantCount", "participants", "activeSpeaker", "selfName"],
+        };
+
+        const contents = [
+          {
+            role: "user",
+            parts: [
+              {
+                inlineData: {
+                  mimeType: mimeType || "image/jpeg",
+                  data: imageBase64,
+                },
+              },
+              { text: prompt },
+            ],
+          },
+        ];
+
+        const rawText = await callGeminiRest(
+          PRIMARY_REASONING_MODEL,
+          FALLBACK_REASONING_MODELS,
+          contents,
+          "You extract participant names and active speaker indicators accurately from video meeting screenshots. Never fabricate names.",
+          schema,
+          512
+        );
+
+        const parsed = safeParseJsonObject(rawText);
+        const rawPlatform = String(parsed.platform || "").trim();
+        const platform =
+          rawPlatform === "Google Meet" ||
+          rawPlatform === "Zoom" ||
+          rawPlatform === "Microsoft Teams"
+            ? rawPlatform
+            : "Other";
+        const participants = Array.isArray(parsed.participants)
+          ? Array.from(
+              new Set(
+                parsed.participants
+                  .map((p) => sanitizeParticipantNameWorker(p))
+                  .filter(Boolean)
+              )
+            )
+          : [];
+        const activeSpeaker = sanitizeParticipantNameWorker(parsed.activeSpeaker || "");
+        const selfName = sanitizeParticipantNameWorker(parsed.selfName || "");
+        const participantCount = Math.max(
+          participants.length,
+          Math.max(0, Math.round(Number(parsed.participantCount) || 0))
+        );
+
+        return jsonResponse({
+          platform,
+          participantCount,
+          participants,
+          activeSpeaker,
+          selfName,
+          capturedAt: Date.now(),
+        });
+      }
+
+      // --- 2c. Live Meeting Intelligence (Streaming Insights for HTTP / Static Mode) ---
+      if (path === "/api/gemini/live-intelligence" && request.method === "POST") {
+        const body = await request.json().catch(() => ({}));
+        const { title, transcript, speakers } = body;
+        const spokenLines = Array.isArray(transcript)
+          ? transcript.filter((t) => !t?.isSystemNote && (t?.text || t?.originalText))
+          : [];
+        if (spokenLines.length === 0) {
+          return jsonResponse({
+            keyPoints: [],
+            topics: [],
+            decisions: [],
+            unresolvedQuestions: [],
+            emergingActionItems: [],
+            updatedAt: "",
+          });
+        }
+
+        const transcriptText = spokenLines
+          .slice(-45)
+          .map((t) => formatTranscriptEntryForAi(t))
+          .join("\n");
+
+        const prompt = `Analyze this live meeting transcript excerpt and extract real-time structured intelligence.
+
+Meeting Title: ${title || "Live Meeting"}
+Detected Speakers: ${Array.isArray(speakers) && speakers.length > 0 ? speakers.join(", ") : "Speaker 1"}
+
+Transcript:
+${transcriptText}
+
+Strict Grounding Rules:
+- Extract ONLY information explicitly supported by the transcript above, using the exact real speaker names when referring to people.
+- Always populate "topics" (1-4 concise topic phrases) and "keyPoints" (1-6 crisp grounded takeaways of what was discussed so far).
+- Do NOT invent decisions, task owners, or deadlines. Only include a decision if speakers clearly agreed or decided on it.
+- For emergingActionItems: extract any assigned roles, works, tasks, or commitments. Set assignee="Unassigned (uncertain)" and uncertain=true if unclear; role="Not specified" if omitted; assignedBy="Meeting Host" if unclear; deadline="Not specified" and uncertain=true if omitted.`;
+
+        const schema = {
+          type: "OBJECT",
+          properties: {
+            keyPoints: { type: "ARRAY", items: { type: "STRING" } },
+            topics: { type: "ARRAY", items: { type: "STRING" } },
+            decisions: { type: "ARRAY", items: { type: "STRING" } },
+            unresolvedQuestions: { type: "ARRAY", items: { type: "STRING" } },
+            emergingActionItems: {
+              type: "ARRAY",
+              items: {
+                type: "OBJECT",
+                properties: {
+                  task: { type: "STRING" },
+                  role: { type: "STRING" },
+                  assignee: { type: "STRING" },
+                  assignedBy: { type: "STRING" },
+                  deadline: { type: "STRING" },
+                  uncertain: { type: "BOOLEAN" },
+                },
+                required: ["task", "role", "assignee", "assignedBy", "deadline", "uncertain"],
+              },
+            },
+          },
+          required: [
+            "keyPoints",
+            "topics",
+            "decisions",
+            "unresolvedQuestions",
+            "emergingActionItems",
+          ],
+        };
+
+        const rawText = await callGeminiRest(
+          PRIMARY_REASONING_MODEL,
+          FALLBACK_REASONING_MODELS,
+          prompt,
+          "You are a precision real-time meeting intelligence engine. Never fabricate facts, owners, roles, deadlines, or decisions not grounded in the transcript.",
+          schema,
+          1024
+        );
+
+        const parsed = safeParseJsonObject(rawText);
+        return jsonResponse({
+          keyPoints: Array.isArray(parsed.keyPoints) ? parsed.keyPoints.slice(0, 8) : [],
+          topics: Array.isArray(parsed.topics) ? parsed.topics.slice(0, 6) : [],
+          decisions: Array.isArray(parsed.decisions) ? parsed.decisions.slice(0, 8) : [],
+          unresolvedQuestions: Array.isArray(parsed.unresolvedQuestions)
+            ? parsed.unresolvedQuestions.slice(0, 8)
+            : [],
+          emergingActionItems: Array.isArray(parsed.emergingActionItems)
+            ? parsed.emergingActionItems.slice(0, 8).map((a) => ({
+                task: String(a?.task || "").trim(),
+                role: String(a?.role || "Not specified").trim(),
+                assignee: String(a?.assignee || "Unassigned (uncertain)").trim(),
+                assignedBy: String(a?.assignedBy || "Meeting Host").trim(),
+                deadline: String(a?.deadline || "Not specified").trim(),
+                uncertain: Boolean(a?.uncertain),
+              }))
+            : [],
+          updatedAt: new Date().toLocaleTimeString([], {
+            hour: "2-digit",
+            minute: "2-digit",
+            second: "2-digit",
+          }),
         });
       }
 

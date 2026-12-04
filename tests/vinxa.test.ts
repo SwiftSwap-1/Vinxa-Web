@@ -18,6 +18,12 @@ import {
   deriveParticipantsFromTranscript,
 } from "../src/utils/speakerUtils";
 import {
+  SpeakerIdentityTracker,
+  extractSelfIntroducedSpeakerName,
+  isGenericSpeakerLabel,
+  sanitizeDetectedParticipantName,
+} from "../src/utils/speakerIdentity";
+import {
   isSilenceMarker,
   parseDiarizedTranscriptionOutput,
 } from "../server/meetingCaptureService";
@@ -1873,6 +1879,341 @@ test("Firestore Admin Store: resolves system bulk vs custom AI limits, UTC day t
   assert.equal(suspendedAuth.isSubAdmin, false);
 });
 
+test("SpeakerIdentityTracker: resolves self-intros, mic owner, Google Meet tab roster, voiceprints, and retroactive renames without false positives", () => {
+  assert.equal(isGenericSpeakerLabel("Speaker 1"), true);
+  assert.equal(isGenericSpeakerLabel("Ayush Gupta"), false);
+  assert.equal(sanitizeDetectedParticipantName("Rohan (You)"), "Rohan");
 
+  // Self-intro parsing handles English & Hindi/Hinglish while rejecting common phrases
+  assert.equal(extractSelfIntroducedSpeakerName("Hi everyone, I'm Rohan Sharma joining from product."), "Rohan Sharma");
+  assert.equal(extractSelfIntroducedSpeakerName("Namaste, mera naam Priya hai."), "Priya");
+  assert.equal(extractSelfIntroducedSpeakerName("Hey, I'm fine thanks, let's get started."), null);
+  assert.equal(extractSelfIntroducedSpeakerName("I am ready to review the sprint."), null);
 
+  const tracker = new SpeakerIdentityTracker({ localSpeakerName: "Ayush Gupta" });
 
+  // 1) Local mic turn auto-attributes to local host name even if STT emits Speaker 1
+  const micTurn = tracker.resolveUtterances(
+    [
+      {
+        speaker: "Speaker 1",
+        text: "Can everyone hear me clearly on the call?",
+      },
+    ],
+    {
+      rmsAvg: 0.08,
+      rmsPeak: 0.2,
+      estimatedPitchHz: 118,
+      spectralCentroidHz: 950,
+      durationMs: 1400,
+      channelSource: "mic",
+      micRmsAvg: 0.08,
+      tabRmsAvg: 0.001,
+    }
+  );
+  assert.equal(micTurn.utterances[0].speaker, "Ayush Gupta");
+  assert.equal(micTurn.utterances[0].identificationSource, "mic");
+
+  // 2) Unknown remote tab speaker starts as Speaker 1, then introduces themselves as Rohan
+  const tabFirstTurn = tracker.resolveUtterances(
+    [
+      {
+        speaker: "Speaker 1",
+        text: "Yes, audio is super clear from Bengaluru.",
+      },
+    ],
+    {
+      rmsAvg: 0.07,
+      rmsPeak: 0.16,
+      estimatedPitchHz: 132,
+      spectralCentroidHz: 1080,
+      durationMs: 1200,
+      channelSource: "tab",
+      micRmsAvg: 0.001,
+      tabRmsAvg: 0.07,
+    }
+  );
+  assert.equal(tabFirstTurn.utterances[0].speaker, "Speaker 1");
+
+  const tabIntroTurn = tracker.resolveUtterances(
+    [
+      {
+        speaker: "Speaker 1",
+        text: "I'm Rohan, leading the backend rollout this week.",
+      },
+    ],
+    {
+      rmsAvg: 0.075,
+      rmsPeak: 0.18,
+      estimatedPitchHz: 134,
+      spectralCentroidHz: 1100,
+      durationMs: 1500,
+      channelSource: "tab",
+      micRmsAvg: 0.001,
+      tabRmsAvg: 0.075,
+    }
+  );
+  assert.equal(tabIntroTurn.utterances[0].speaker, "Rohan");
+  assert.ok(
+    tabIntroTurn.retroactiveRenames.some(
+      (r) => r.oldName === "Speaker 1" && r.newName === "Rohan"
+    )
+  );
+
+  // 3) Visual Google Meet active speaker snapshot attributes incoming generic remote speaker to Priya Verma
+  const visualRes = tracker.applyVisualSnapshot({
+    platform: "Google Meet",
+    participantCount: 3,
+    participants: ["Ayush Gupta (You)", "Rohan", "Priya Verma"],
+    activeSpeaker: "Priya Verma",
+  });
+  assert.equal(visualRes.roster.length, 3);
+  assert.equal(visualRes.activeSpeaker, "Priya Verma");
+
+  const tabSecondAfterVisual = tracker.resolveUtterances(
+    [
+      {
+        speaker: "Speaker 2",
+        text: "Let's finalize the deployment window for Thursday.",
+      },
+    ],
+    {
+      rmsAvg: 0.06,
+      rmsPeak: 0.14,
+      estimatedPitchHz: 226,
+      spectralCentroidHz: 1840,
+      durationMs: 1300,
+      channelSource: "tab",
+      micRmsAvg: 0.001,
+      tabRmsAvg: 0.06,
+    }
+  );
+  assert.equal(tabSecondAfterVisual.utterances[0].speaker, "Priya Verma");
+  assert.equal(tabSecondAfterVisual.utterances[0].identificationSource, "tab_visual");
+
+  // 4) Later generic Speaker 1 turn with Rohan's ~133Hz pitch is matched by voiceprint back to Rohan
+  const recurringTurn = tracker.resolveUtterances(
+    [
+      {
+        speaker: "Speaker 1",
+        text: "Sounds good, I will deploy the staging build after standup.",
+      },
+    ],
+    {
+      rmsAvg: 0.07,
+      rmsPeak: 0.17,
+      estimatedPitchHz: 133,
+      spectralCentroidHz: 1090,
+      durationMs: 1400,
+      channelSource: "tab",
+      micRmsAvg: 0.001,
+      tabRmsAvg: 0.07,
+    }
+  );
+  assert.equal(recurringTurn.utterances[0].speaker, "Rohan");
+});
+
+test("VadChunkSegmenter tags AcousticFeatures channelSource cleanly for mic, tab, and mixed frames", () => {
+  const segMic = new VadChunkSegmenter({ minSpeechMs: 200, maxChunkMs: 600 });
+  const frame = downsampleTo16k(makeSineWave(150, 48000, 0.25, 0.2), 48000);
+  segMic.pushFrame(frame, 0.08, { micRms: 0.08, tabRms: 0.001 });
+  segMic.pushFrame(frame, 0.08, { micRms: 0.08, tabRms: 0.001 });
+  const micOut = segMic.flush(true);
+  assert.ok(micOut);
+  assert.equal(micOut.acousticFeatures.channelSource, "mic");
+
+  const segTab = new VadChunkSegmenter({ minSpeechMs: 200, maxChunkMs: 600 });
+  segTab.pushFrame(frame, 0.08, { micRms: 0.001, tabRms: 0.08 });
+  segTab.pushFrame(frame, 0.08, { micRms: 0.001, tabRms: 0.08 });
+  const tabOut = segTab.flush(true);
+  assert.ok(tabOut);
+  assert.equal(tabOut.acousticFeatures.channelSource, "tab");
+});
+
+test("Worker & Server: identify-tab-participants, real-name transcribe resolution, and live-intelligence populate grounded insights", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(input);
+    if (url.includes("/models/gemini-3.5-transcribe:generateContent")) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: "Speaker 1 [English]: Let's confirm we ship the payments patch tomorrow morning.",
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.includes("/models/gemini-2.5-flash:generateContent")) {
+      const bodyStr = String(init?.body || "");
+      if (bodyStr.includes("activeSpeaker")) {
+        return new Response(
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  parts: [
+                    {
+                      text: JSON.stringify({
+                        platform: "Google Meet",
+                        participantCount: 2,
+                        participants: ["Ayush Gupta", "Rohan"],
+                        activeSpeaker: "Rohan",
+                        selfName: "Ayush Gupta",
+                      }),
+                    },
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: JSON.stringify({
+                      keyPoints: ["Confirmed shipping payments patch tomorrow morning."],
+                      topics: ["Payments Release"],
+                      decisions: ["Ship payments patch tomorrow morning"],
+                      unresolvedQuestions: ["Which engineer handles post-deploy monitoring?"],
+                      emergingActionItems: [
+                        {
+                          task: "Ship the payments patch",
+                          assignee: "Ayush Gupta",
+                          role: "Release Owner",
+                          assignedBy: "Rohan",
+                          deadline: "Tomorrow morning",
+                          deadlineAt: "",
+                          uncertain: false,
+                        },
+                      ],
+                    }),
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not mocked", { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    // 1) Worker visual tab participant extraction
+    const tabRes = await workerModule.fetch(
+      new Request("https://worker.test/api/gemini/identify-tab-participants", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageBase64: "AAAA", mimeType: "image/jpeg" }),
+      }),
+      { GEMINI_API_KEY: "test-key" }
+    );
+    assert.equal(tabRes.status, 200);
+    const tabJson = (await tabRes.json()) as any;
+    assert.equal(tabJson.platform, "Google Meet");
+    assert.equal(tabJson.participantCount, 2);
+    assert.equal(tabJson.activeSpeaker, "Rohan");
+
+    // 2) Worker transcribe resolves local mic speaker directly to signed-in host name
+    const trRes = await workerModule.fetch(
+      new Request("https://worker.test/api/gemini/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          audioBase64: "AAAA",
+          mimeType: "audio/wav",
+          localSpeakerName: "Ayush Gupta",
+          participantRoster: ["Ayush Gupta", "Rohan"],
+          acousticFeatures: {
+            rmsAvg: 0.08,
+            rmsPeak: 0.2,
+            channelSource: "mic",
+            micRmsAvg: 0.08,
+            tabRmsAvg: 0.001,
+          },
+        }),
+      }),
+      { GEMINI_API_KEY: "test-key" }
+    );
+    assert.equal(trRes.status, 200);
+    const trJson = (await trRes.json()) as any;
+    assert.equal(trJson.utterances[0].speaker, "Ayush Gupta");
+
+    // 3) Worker live-intelligence populates real insights in HTTP/static mode
+    const intelRes = await workerModule.fetch(
+      new Request("https://worker.test/api/gemini/live-intelligence", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: "Release Sync",
+          speakers: ["Ayush Gupta", "Rohan"],
+          transcript: [
+            {
+              speaker: "Ayush Gupta",
+              text: "Let's confirm we ship the payments patch tomorrow morning.",
+              timestamp: "00:04",
+            },
+          ],
+        }),
+      }),
+      { GEMINI_API_KEY: "test-key" }
+    );
+    assert.equal(intelRes.status, 200);
+    const intelJson = (await intelRes.json()) as any;
+    assert.equal(intelJson.decisions[0], "Ship payments patch tomorrow morning");
+    assert.equal(intelJson.emergingActionItems[0].assignee, "Ayush Gupta");
+    assert.ok(intelJson.updatedAt);
+
+    // 4) Express server validates /api/gemini/identify-tab-participants & /api/gemini/live-intelligence routes exist with auth
+    const { httpServer, wss } = await createAppServer({
+      disableVite: true,
+      verifyToken: async (authHeader) =>
+        authHeader === "Bearer route-check" ? { uid: "u1", email: "u1@vinxa.app" } : null,
+    });
+    await new Promise<void>((resolve) => httpServer.listen(0, "127.0.0.1", () => resolve()));
+    const port = (httpServer.address() as AddressInfo).port;
+    try {
+      const unauthTab = await realFetch(`http://127.0.0.1:${port}/api/gemini/identify-tab-participants`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ imageBase64: "AAAA" }),
+      });
+      assert.equal(unauthTab.status, 401);
+
+      const emptyIntel = await realFetch(`http://127.0.0.1:${port}/api/gemini/live-intelligence`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: "Bearer route-check",
+        },
+        body: JSON.stringify({ title: "Empty", transcript: [], speakers: [] }),
+      });
+      assert.equal(emptyIntel.status, 400);
+      const emptyIntelJson = (await emptyIntel.json()) as any;
+      assert.ok(emptyIntelJson.error);
+    } finally {
+      wss.clients.forEach((c) => c.terminate());
+      wss.close();
+      httpServer.closeAllConnections?.();
+      httpServer.close();
+    }
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

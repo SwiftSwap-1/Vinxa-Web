@@ -29,10 +29,12 @@ import type { WsConnectionState } from "../services/meetingCaptureClient";
 import type {
   CaptureSource,
   CaptureSourcesSnapshot,
+  DetectedParticipant,
   InterimTranscriptState,
   LiveIntelligence,
   RecordingLifecycleState,
   SourceTrackState,
+  SpeakerIdentificationSource,
   TranscriptItem,
 } from "../types/meeting";
 
@@ -58,6 +60,11 @@ interface LiveMeetingStudioProps {
   transcript: TranscriptItem[];
   interimTranscript: InterimTranscriptState | null;
   intelligence: LiveIntelligence;
+  detectedRoster?: DetectedParticipant[];
+  meetingPlatform?: string;
+  detectedParticipantCount?: number;
+  activeVisualSpeaker?: string;
+  liveIntelligenceLoading?: boolean;
   onTogglePause: () => void;
   onToggleMute: () => void;
   onReshareTab: () => void;
@@ -73,6 +80,8 @@ interface LiveMeetingStudioProps {
   onAddManualUtterance: (speaker: string, text: string) => void;
   onResumeAudio?: () => void;
   onConnectMic?: () => Promise<void>;
+  onScanTabParticipants?: () => void;
+  onAddParticipantName?: (name: string) => void;
   onDeleteRoom?: () => void;
 }
 
@@ -110,6 +119,11 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   transcript,
   interimTranscript,
   intelligence,
+  detectedRoster = [],
+  meetingPlatform = "",
+  detectedParticipantCount = 0,
+  activeVisualSpeaker = "",
+  liveIntelligenceLoading = false,
   onTogglePause,
   onToggleMute,
   onReshareTab,
@@ -120,13 +134,17 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   onAddManualUtterance,
   onResumeAudio,
   onConnectMic,
+  onScanTabParticipants,
+  onAddParticipantName,
   onDeleteRoom,
 }) => {
   const [manualText, setManualText] = useState("");
   const [manualSpeaker, setManualSpeaker] = useState("");
+  const [newParticipantName, setNewParticipantName] = useState("");
   const [autoScroll, setAutoScroll] = useState(true);
   const [confirmDeleteRoom, setConfirmDeleteRoom] = useState(false);
   const [connectingMicBusy, setConnectingMicBusy] = useState(false);
+  const [scanningTabBusy, setScanningTabBusy] = useState(false);
   const [mobilePanel, setMobilePanel] = useState<
     "participants" | "transcript" | "intelligence"
   >("transcript");
@@ -277,6 +295,71 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
     acc[item.speaker] = (acc[item.speaker] || 0) + 1;
     return acc;
   }, {});
+
+  const formatIdentitySourceLabel = (
+    source?: SpeakerIdentificationSource
+  ): string => {
+    switch (source) {
+      case "mic":
+        return "You · Mic";
+      case "tab_visual":
+        return meetingPlatform && meetingPlatform !== "Unknown"
+          ? meetingPlatform
+          : "Tab Screen";
+      case "voice_match":
+        return "Voice Match";
+      case "self_intro":
+        return "Self-Intro";
+      case "manual":
+        return "Named";
+      default:
+        return "";
+    }
+  };
+
+  const rosterByName = new Map<string, DetectedParticipant>();
+  for (const participant of detectedRoster) {
+    if (participant?.name) {
+      rosterByName.set(participant.name.toLowerCase(), participant);
+    }
+  }
+
+  const orderedParticipantNames: string[] = [];
+  const seenParticipantKeys = new Set<string>();
+  for (const name of speakers) {
+    const key = name.toLowerCase();
+    if (name && name !== "Uncertain Speaker" && !seenParticipantKeys.has(key)) {
+      seenParticipantKeys.add(key);
+      orderedParticipantNames.push(name);
+    }
+  }
+  for (const participant of detectedRoster) {
+    const key = participant.name.toLowerCase();
+    if (participant.name && !seenParticipantKeys.has(key)) {
+      seenParticipantKeys.add(key);
+      orderedParticipantNames.push(participant.name);
+    }
+  }
+
+  const totalDetectedParticipants = Math.max(
+    orderedParticipantNames.length,
+    detectedParticipantCount
+  );
+
+  const handleScanTabClick = () => {
+    if (!onScanTabParticipants || scanningTabBusy) return;
+    setScanningTabBusy(true);
+    onScanTabParticipants();
+    setTimeout(() => setScanningTabBusy(false), 1200);
+  };
+
+  const handleAddParticipantSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const clean = newParticipantName.trim();
+    if (!clean || !onAddParticipantName) return;
+    onAddParticipantName(clean);
+    setNewParticipantName("");
+  };
 
   const statusBadge = (() => {
     switch (recordingState) {
@@ -671,7 +754,7 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
               : "text-zinc-500 dark:text-zinc-400"
           }`}
         >
-          Participants ({speakers.length})
+          Participants ({totalDetectedParticipants})
         </button>
         <button
           type="button"
@@ -705,16 +788,39 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             mobilePanel === "participants" ? "flex" : "hidden lg:flex"
           }`}
         >
-          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between">
-            <div className="flex items-center gap-2">
-              <Users className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
-              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <Users className="w-4 h-4 text-zinc-500 dark:text-zinc-400 shrink-0" />
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
                 Participants
               </h3>
+              {meetingPlatform && meetingPlatform !== "Unknown" && (
+                <span className="text-[10px] font-medium text-indigo-600 dark:text-indigo-400 truncate">
+                  · {meetingPlatform}
+                </span>
+              )}
             </div>
-            <span className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
-              {speakers.length} detected
-            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              {captureSource === "tab" &&
+                effectiveTabState === "active" &&
+                onScanTabParticipants &&
+                !isFinalizing && (
+                  <button
+                    type="button"
+                    onClick={handleScanTabClick}
+                    title="Scan shared tab screen for participant names"
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-zinc-200 dark:border-zinc-700 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-[10px] font-medium text-zinc-700 dark:text-zinc-300"
+                  >
+                    <RefreshCw
+                      className={`w-2.5 h-2.5 ${scanningTabBusy ? "animate-spin" : ""}`}
+                    />
+                    <span>Scan Tab</span>
+                  </button>
+                )}
+              <span className="font-mono tabular-nums text-[11px] text-zinc-500 dark:text-zinc-400">
+                {totalDetectedParticipants} detected
+              </span>
+            </div>
           </div>
 
           <div className="p-3.5 border-b border-zinc-200 dark:border-zinc-800/80 space-y-2.5">
@@ -831,19 +937,29 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
           </div>
 
           <div className="flex-1 p-3.5 overflow-y-auto space-y-2">
-            {speakers.length === 0 ? (
+            {orderedParticipantNames.length === 0 ? (
               <div className="py-8 text-center space-y-1.5">
                 <p className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
                   No speakers detected yet
                 </p>
                 <p className="text-[11px] text-zinc-400 dark:text-zinc-500">
-                  Speakers appear automatically as voices are transcribed.
+                  {captureSource === "tab"
+                    ? "Names capture automatically from your Google Meet/Zoom tab and voice."
+                    : "Speakers appear automatically as voices are transcribed."}
                 </p>
               </div>
             ) : (
-              speakers.map((speaker) => {
+              orderedParticipantNames.map((speaker) => {
+                const rosterEntry = rosterByName.get(speaker.toLowerCase());
                 const turns = speakerCounts[speaker] || 0;
-                const isLatestSpeaker = activeSpeakerName === speaker && isSoundActive;
+                const matchesVisualSpeaker = Boolean(
+                  activeVisualSpeaker &&
+                    activeVisualSpeaker.toLowerCase() === speaker.toLowerCase()
+                );
+                const isLatestSpeaker =
+                  (activeSpeakerName === speaker && isSoundActive) ||
+                  matchesVisualSpeaker;
+                const sourceHint = formatIdentitySourceLabel(rosterEntry?.source);
                 return (
                   <div
                     key={speaker}
@@ -854,21 +970,50 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                     }`}
                   >
                     <div className="min-w-0 flex-1">
-                      <SpeakerPill
-                        speaker={speaker}
-                        editable={!isFinalizing}
-                        onRename={(oldName, newName, scope) =>
-                          onRenameSpeaker("panel", oldName, newName, scope)
-                        }
-                      />
+                      <div className="flex items-center justify-between gap-2">
+                        <SpeakerPill
+                          speaker={speaker}
+                          editable={!isFinalizing}
+                          onRename={(oldName, newName, scope) =>
+                            onRenameSpeaker("panel", oldName, newName, scope)
+                          }
+                        />
+                        {sourceHint && (
+                          <span className="text-[10px] font-medium text-zinc-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
+                            {sourceHint}
+                          </span>
+                        )}
+                      </div>
                       <p className="text-[11px] text-zinc-500 dark:text-zinc-400 mt-1 font-mono tabular-nums">
                         {turns} {turns === 1 ? "turn" : "turns"}
-                        {isLatestSpeaker ? " · Active" : ""}
+                        {isLatestSpeaker ? " · Speaking now" : ""}
                       </p>
                     </div>
                   </div>
                 );
               })
+            )}
+
+            {onAddParticipantName && !isFinalizing && (
+              <form
+                onSubmit={handleAddParticipantSubmit}
+                className="pt-2 border-t border-zinc-200/80 dark:border-zinc-800 flex items-center gap-1.5"
+              >
+                <input
+                  type="text"
+                  value={newParticipantName}
+                  onChange={(e) => setNewParticipantName(e.target.value)}
+                  placeholder="Add participant name..."
+                  className="flex-1 min-w-0 px-2.5 py-1 text-[11px] rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-900 dark:text-zinc-100 placeholder-zinc-400 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+                <button
+                  type="submit"
+                  disabled={!newParticipantName.trim()}
+                  className="px-2 py-1 rounded-md border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-40 text-[11px] font-medium text-zinc-700 dark:text-zinc-200"
+                >
+                  Add
+                </button>
+              </form>
             )}
           </div>
         </section>
@@ -1198,9 +1343,15 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             intelligence.unresolvedQuestions.length === 0 &&
             intelligence.emergingActionItems.length === 0 ? (
               <div className="h-full min-h-[260px] flex flex-col items-center justify-center text-center px-4 space-y-2">
-                <Send className="w-6 h-6 text-zinc-400" />
+                {liveIntelligenceLoading ? (
+                  <RefreshCw className="w-6 h-6 text-indigo-500 animate-spin" />
+                ) : (
+                  <Send className="w-6 h-6 text-zinc-400" />
+                )}
                 <p className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                  Live insights populate as conversation unfolds
+                  {liveIntelligenceLoading || spokenTranscript.length > 0
+                    ? "Analyzing transcript for live insights..."
+                    : "Live insights populate as conversation unfolds"}
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 leading-relaxed">
                   Key points, topics, confirmed decisions, open questions, and action items appear here strictly grounded in the transcript.

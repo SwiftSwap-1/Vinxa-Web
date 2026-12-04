@@ -220,6 +220,9 @@ export class VadChunkSegmenter {
   private inSpeech = false;
   private noiseFloor = 0.0014;
   private peakRms = 0;
+  private micRmsSum = 0;
+  private tabRmsSum = 0;
+  private channelSampleCount = 0;
 
   constructor(options?: {
     sampleRate?: number;
@@ -249,7 +252,11 @@ export class VadChunkSegmenter {
     return Math.max(this.baseThreshold, Math.min(0.014, this.noiseFloor * 2.4));
   }
 
-  pushFrame(pcm16: Int16Array, frameRms: number): VadEmittedSegment[] {
+  pushFrame(
+    pcm16: Int16Array,
+    frameRms: number,
+    channelSample?: { micRms?: number; tabRms?: number }
+  ): VadEmittedSegment[] {
     if (pcm16.length === 0) return [];
     const emitted: VadEmittedSegment[] = [];
     const threshold = this.getDynamicThreshold();
@@ -276,6 +283,11 @@ export class VadChunkSegmenter {
       this.speechSamples += pcm16.length;
       this.trailingSilenceSamples = 0;
       if (frameRms > this.peakRms) this.peakRms = frameRms;
+      if (channelSample) {
+        this.micRmsSum += Math.max(0, channelSample.micRms || 0);
+        this.tabRmsSum += Math.max(0, channelSample.tabRms || 0);
+        this.channelSampleCount += 1;
+      }
     } else if (this.inSpeech) {
       this.activeChunks.push(pcm16);
       this.activeSamples += pcm16.length;
@@ -326,15 +338,32 @@ export class VadChunkSegmenter {
       offset += part.length;
     }
 
+    const sampleCount = this.channelSampleCount;
+    const micRmsAvg = sampleCount > 0 ? Number((this.micRmsSum / sampleCount).toFixed(4)) : undefined;
+    const tabRmsAvg = sampleCount > 0 ? Number((this.tabRmsSum / sampleCount).toFixed(4)) : undefined;
+
     this.resetActive();
 
     if (!hadEnoughSpeech) {
       return null;
     }
 
+    const features = estimateAcousticFeatures(merged, this.sampleRate);
+    if (typeof micRmsAvg === "number" && typeof tabRmsAvg === "number") {
+      features.micRmsAvg = micRmsAvg;
+      features.tabRmsAvg = tabRmsAvg;
+      if (micRmsAvg >= 0.002 && (tabRmsAvg < 0.0014 || micRmsAvg >= tabRmsAvg * 1.45)) {
+        features.channelSource = "mic";
+      } else if (tabRmsAvg >= 0.002 && (micRmsAvg < 0.0014 || tabRmsAvg >= micRmsAvg * 1.45)) {
+        features.channelSource = "tab";
+      } else if (micRmsAvg >= 0.002 && tabRmsAvg >= 0.002) {
+        features.channelSource = "mixed";
+      }
+    }
+
     return {
       pcm16: merged,
-      acousticFeatures: estimateAcousticFeatures(merged, this.sampleRate),
+      acousticFeatures: features,
     };
   }
 
@@ -345,5 +374,8 @@ export class VadChunkSegmenter {
     this.trailingSilenceSamples = 0;
     this.inSpeech = false;
     this.peakRms = 0;
+    this.micRmsSum = 0;
+    this.tabRmsSum = 0;
+    this.channelSampleCount = 0;
   }
 }

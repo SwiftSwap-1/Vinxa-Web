@@ -744,6 +744,13 @@ export interface RecordedAudioResult {
   mimeType: string;
 }
 
+export interface TabFrameCapturePayload {
+  imageBase64: string;
+  mimeType: string;
+  capturedAt: number;
+  trigger: "initial" | "periodic" | "speaker_change" | "manual";
+}
+
 export interface SourceDisconnectEvent {
   source: "tab" | "microphone";
   kind: "disconnected" | "revoked" | "reconnected" | "muted" | "unmuted";
@@ -832,6 +839,14 @@ export class AudioCapturePipeline {
   private micStatus: SourceChannelStatus;
   private lastTabRms = 0;
   private lastMicRms = 0;
+  private tabVadTimeBuf = new Float32Array(128);
+  private micVadTimeBuf = new Float32Array(128);
+
+  private tabVideoEl: HTMLVideoElement | null = null;
+  private tabCanvasEl: HTMLCanvasElement | null = null;
+  private tabFrameInterval: ReturnType<typeof setInterval> | null = null;
+  private tabFrameInitTimer: ReturnType<typeof setTimeout> | null = null;
+  private lastTabFrameCapturedAt = 0;
 
   private visibilityHandler: (() => void) | null = null;
   private deviceChangeHandler: (() => void) | null = null;
@@ -845,6 +860,7 @@ export class AudioCapturePipeline {
   private onDeviceChange?: (newLabel: string) => void;
   private onSourcesChange?: (snapshot: CaptureSourcesSnapshot) => void;
   private onSourceEvent?: (event: SourceDisconnectEvent) => void;
+  private onTabFrame?: (frame: TabFrameCapturePayload) => void;
 
   constructor(options: {
     mode?: CaptureSource;
@@ -861,6 +877,7 @@ export class AudioCapturePipeline {
     onDeviceChange?: (newLabel: string) => void;
     onSourcesChange?: (snapshot: CaptureSourcesSnapshot) => void;
     onSourceEvent?: (event: SourceDisconnectEvent) => void;
+    onTabFrame?: (frame: TabFrameCapturePayload) => void;
   }) {
     const inferredMode: CaptureSource =
       options.mode || (options.tabAcquired ? "tab" : "microphone");
@@ -887,6 +904,7 @@ export class AudioCapturePipeline {
     this.onDeviceChange = options.onDeviceChange;
     this.onSourcesChange = options.onSourcesChange;
     this.onSourceEvent = options.onSourceEvent;
+    this.onTabFrame = options.onTabFrame;
 
     this.tabStatus = {
       requested: this.mode === "tab",
@@ -964,7 +982,21 @@ export class AudioCapturePipeline {
       this.fallbackPcmArchiveSamples += resampled.length;
     }
 
-    const segments = this.segmenter.pushFrame(resampled, rms);
+    const tabRms =
+      this.mode === "tab" && this.tabStatus.state === "active"
+        ? computeAnalyserRms(this.tabAnalyserNode, this.tabVadTimeBuf)
+        : 0;
+    const micRms =
+      this.micStatus.state === "active" && !this.muted
+        ? this.mode === "microphone"
+          ? rms
+          : computeAnalyserRms(this.micAnalyserNode, this.micVadTimeBuf)
+        : 0;
+
+    const segments = this.segmenter.pushFrame(resampled, rms, {
+      micRms,
+      tabRms,
+    });
     for (const seg of segments) {
       this.dispatchSegment(seg.pcm16, seg.acousticFeatures);
     }
@@ -1570,6 +1602,9 @@ export class AudioCapturePipeline {
           ) {
             this.emitSourcesSnapshot();
           }
+          if (!prevTabSound && nextTabSound && this.onTabFrame) {
+            void this.captureTabVideoFrameNow("speaker_change");
+          }
         }
         this.spectrumRafId = requestAnimationFrame(updateSpectrum);
       };
@@ -1700,7 +1735,108 @@ export class AudioCapturePipeline {
       );
     }
 
+    this.startTabVisualMonitor();
     this.emitSourcesSnapshot();
+  }
+
+  private getLiveTabVideoTrack(): MediaStreamTrack | null {
+    const fullStream = this.tabAcquired?.fullStream as MediaStream | undefined;
+    if (!fullStream || typeof fullStream.getVideoTracks !== "function") {
+      return null;
+    }
+    const tracks = fullStream.getVideoTracks().filter((t) => t.readyState === "live");
+    return tracks[0] || null;
+  }
+
+  private startTabVisualMonitor() {
+    if (
+      !this.onTabFrame ||
+      this.mode !== "tab" ||
+      typeof document === "undefined"
+    ) {
+      return;
+    }
+    const videoTrack = this.getLiveTabVideoTrack();
+    if (!videoTrack) return;
+
+    try {
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.autoplay = true;
+      video.srcObject = new MediaStream([videoTrack]);
+      video.play().catch(() => {});
+      this.tabVideoEl = video;
+      this.tabCanvasEl = document.createElement("canvas");
+
+      this.tabFrameInitTimer = setTimeout(() => {
+        if (!this.stopped && !this.paused) {
+          void this.captureTabVideoFrameNow("initial");
+        }
+      }, 1100);
+
+      this.tabFrameInterval = setInterval(() => {
+        if (!this.stopped && !this.paused) {
+          void this.captureTabVideoFrameNow("periodic");
+        }
+      }, 9000);
+    } catch {
+      this.tabVideoEl = null;
+      this.tabCanvasEl = null;
+    }
+  }
+
+  async captureTabVideoFrameNow(
+    trigger: "initial" | "periodic" | "speaker_change" | "manual" = "manual"
+  ): Promise<TabFrameCapturePayload | null> {
+    if (this.stopped || this.mode !== "tab" || typeof document === "undefined") {
+      return null;
+    }
+    const now = Date.now();
+    if (trigger !== "manual" && now - this.lastTabFrameCapturedAt < 3800) {
+      return null;
+    }
+    const videoTrack = this.getLiveTabVideoTrack();
+    if (!videoTrack || !this.tabVideoEl || !this.tabCanvasEl) {
+      return null;
+    }
+    if (
+      this.tabVideoEl.readyState < 2 ||
+      this.tabVideoEl.videoWidth <= 0 ||
+      this.tabVideoEl.videoHeight <= 0
+    ) {
+      return null;
+    }
+
+    try {
+      const maxWidth = 960;
+      const srcW = this.tabVideoEl.videoWidth;
+      const srcH = this.tabVideoEl.videoHeight;
+      const scale = srcW > maxWidth ? maxWidth / srcW : 1;
+      const w = Math.max(160, Math.round(srcW * scale));
+      const h = Math.max(90, Math.round(srcH * scale));
+      this.tabCanvasEl.width = w;
+      this.tabCanvasEl.height = h;
+      const ctx2d = this.tabCanvasEl.getContext("2d");
+      if (!ctx2d) return null;
+      ctx2d.drawImage(this.tabVideoEl, 0, 0, w, h);
+      const dataUrl = this.tabCanvasEl.toDataURL("image/jpeg", 0.68);
+      const commaIdx = dataUrl.indexOf(",");
+      if (commaIdx === -1) return null;
+      const imageBase64 = dataUrl.slice(commaIdx + 1);
+      if (!imageBase64) return null;
+      this.lastTabFrameCapturedAt = now;
+      const frame: TabFrameCapturePayload = {
+        imageBase64,
+        mimeType: "image/jpeg",
+        capturedAt: now,
+        trigger,
+      };
+      this.onTabFrame?.(frame);
+      return frame;
+    } catch {
+      return null;
+    }
   }
 
   setPaused(paused: boolean) {
@@ -1803,6 +1939,23 @@ export class AudioCapturePipeline {
     if (this.stopped) return null;
     this.stopped = true;
     this.flushPendingSpeech(true);
+
+    if (this.tabFrameInitTimer) {
+      clearTimeout(this.tabFrameInitTimer);
+      this.tabFrameInitTimer = null;
+    }
+    if (this.tabFrameInterval) {
+      clearInterval(this.tabFrameInterval);
+      this.tabFrameInterval = null;
+    }
+    if (this.tabVideoEl) {
+      try {
+        this.tabVideoEl.pause();
+        this.tabVideoEl.srcObject = null;
+      } catch {}
+      this.tabVideoEl = null;
+    }
+    this.tabCanvasEl = null;
 
     this.clearTabListeners();
     this.clearMicListeners();
@@ -2030,6 +2183,8 @@ export class MeetingCaptureSocket {
     transcript: TranscriptItem[];
     speakers: string[];
     speakerAliases?: Record<string, string>;
+    localSpeakerName?: string;
+    participantRoster?: string[];
     lastSeq: number;
   };
   private getAuthToken?: () => Promise<string | undefined>;
@@ -2049,6 +2204,8 @@ export class MeetingCaptureSocket {
       transcript: TranscriptItem[];
       speakers: string[];
       speakerAliases?: Record<string, string>;
+      localSpeakerName?: string;
+      participantRoster?: string[];
       lastSeq: number;
     };
     getAuthToken?: () => Promise<string | undefined>;
@@ -2200,6 +2357,8 @@ export class MeetingCaptureSocket {
             source: sync.source,
             authToken,
             speakerAliases: sync.speakerAliases,
+            localSpeakerName: sync.localSpeakerName,
+            participantRoster: sync.participantRoster,
           } satisfies ClientWsMessage)
         );
       } else {
@@ -2214,6 +2373,8 @@ export class MeetingCaptureSocket {
             lastSeq: sync.lastSeq,
             authToken,
             speakerAliases: sync.speakerAliases,
+            localSpeakerName: sync.localSpeakerName,
+            participantRoster: sync.participantRoster,
           } satisfies ClientWsMessage)
         );
       }
