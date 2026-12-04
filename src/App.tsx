@@ -40,6 +40,7 @@ import {
   Volume2,
   Eye,
   EyeOff,
+  Languages,
   XCircle,
 } from "lucide-react";
 import {
@@ -801,6 +802,9 @@ function VinxaApp() {
   const [reviewTranscriptView, setReviewTranscriptView] = useState<
     "chronological" | "by-speaker"
   >("chronological");
+  const [reviewLanguageMode, setReviewLanguageMode] = useState<
+    "both" | "original" | "english"
+  >("both");
   const [reviewSpeakerFilter, setReviewSpeakerFilter] = useState<string>("All");
   const [reviewOnlyHighlighted, setReviewOnlyHighlighted] = useState(false);
   const [pendingFocus, setPendingFocus] = useState<MeetingHighlightFocus | null>(() =>
@@ -1741,8 +1745,13 @@ function VinxaApp() {
     let matched =
       cleanQuote.length >= 6
         ? list.find((t) => {
-            const normText = (t.text || "").toLowerCase().replace(/\s+/g, " ");
-            return normText.includes(cleanQuote) || cleanQuote.includes(normText.slice(0, 36));
+            const normText = (t.originalText || t.text || "").toLowerCase().replace(/\s+/g, " ");
+            const normEng = (t.englishText || "").toLowerCase().replace(/\s+/g, " ");
+            return (
+              normText.includes(cleanQuote) ||
+              cleanQuote.includes(normText.slice(0, 36)) ||
+              (normEng && (normEng.includes(cleanQuote) || cleanQuote.includes(normEng.slice(0, 36))))
+            );
           })
         : undefined;
 
@@ -1819,6 +1828,9 @@ function VinxaApp() {
           id: t.id,
           speaker: t.speaker,
           text: t.text,
+          ...(t.originalText ? { originalText: t.originalText } : {}),
+          ...(t.englishText ? { englishText: t.englishText } : {}),
+          ...(t.detectedLanguage ? { detectedLanguage: t.detectedLanguage } : {}),
           timestamp: t.timestamp,
           isSystemNote: t.isSystemNote,
           highlighted: t.highlighted,
@@ -2314,6 +2326,9 @@ function VinxaApp() {
         seq: msg.seq,
         speaker: msg.speaker,
         text: msg.text,
+        originalText: msg.originalText,
+        englishText: msg.englishText,
+        detectedLanguage: msg.detectedLanguage,
         timestamp: msg.timestamp,
         uncertainSpeaker: msg.uncertainSpeaker,
       });
@@ -4058,11 +4073,24 @@ function VinxaApp() {
       bySpeaker.set(item.speaker, arr);
     }
 
+    const formatMdUtterance = (e: TranscriptItem) => {
+      const orig = (e.originalText || e.text || "").trim();
+      const eng = (e.englishText || "").trim();
+      const hasTranslation = Boolean(eng && orig && eng.toLowerCase() !== orig.toLowerCase());
+      const langTag = e.detectedLanguage ? ` [${e.detectedLanguage}]` : "";
+      return hasTranslation
+        ? `${langTag ? `${langTag.trim()} ` : ""}${orig} (EN: ${eng})`
+        : `${langTag ? `${langTag.trim()} ` : ""}${orig}`;
+    };
+
     const speakerSections = Array.from(bySpeaker.entries())
       .map(
         ([spk, entries]) =>
           `### ${spk} (${entries.length} turns)\n${entries
-            .map((e) => `- [${e.timestamp}]${e.highlighted ? " [HIGHLIGHTED]" : ""} ${e.text}`)
+            .map(
+              (e) =>
+                `- [${e.timestamp}]${e.highlighted ? " [HIGHLIGHTED]" : ""} ${formatMdUtterance(e)}`
+            )
             .join("\n")}`
       )
       .join("\n\n");
@@ -4127,10 +4155,16 @@ ${speakerSections || "No spoken contributions recorded."}
 ${
   meeting.transcript.length > 0
     ? meeting.transcript
-        .map(
-          (t) =>
-            `[${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED]" : ""} **${t.speaker}:** ${t.text}`
-        )
+        .map((t) => {
+          const orig = (t.originalText || t.text || "").trim();
+          const eng = (t.englishText || "").trim();
+          const langTag = t.detectedLanguage ? ` [${t.detectedLanguage}]` : "";
+          const hasTranslation = Boolean(
+            eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+          );
+          const body = hasTranslation ? `${orig}\n> **English:** ${eng}` : orig;
+          return `[${t.timestamp}]${langTag}${t.highlighted ? " [HIGHLIGHTED]" : ""} **${t.speaker}:** ${body}`;
+        })
         .join("\n\n")
     : "No transcript entries captured."
 }
@@ -4493,7 +4527,12 @@ ${
       m.title.toLowerCase().includes(q) ||
       m.summary.toLowerCase().includes(q) ||
       m.participants.some((p) => p.toLowerCase().includes(q)) ||
-      m.transcript.some((t) => t.text.toLowerCase().includes(q));
+      m.transcript.some(
+        (t) =>
+          (t.originalText || t.text || "").toLowerCase().includes(q) ||
+          (t.englishText || "").toLowerCase().includes(q) ||
+          (t.detectedLanguage || "").toLowerCase().includes(q)
+      );
     const matchesSentiment =
       filterSentiment === "All" || m.sentiment === filterSentiment;
     return matchesSearch && matchesSentiment;
@@ -6572,6 +6611,32 @@ ${
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2 no-print">
+                    <div
+                      className="flex items-center gap-0.5 p-1 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900"
+                      role="group"
+                      aria-label="Review transcript language display"
+                    >
+                      {(
+                        [
+                          { id: "both", label: "Both" },
+                          { id: "original", label: "Original" },
+                          { id: "english", label: "English" },
+                        ] as const
+                      ).map((mode) => (
+                        <button
+                          key={mode.id}
+                          type="button"
+                          onClick={() => setReviewLanguageMode(mode.id)}
+                          className={`px-2 py-1 rounded-md text-xs font-medium transition-colors whitespace-nowrap ${
+                            reviewLanguageMode === mode.id
+                              ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100"
+                              : "text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-200"
+                          }`}
+                        >
+                          {mode.label}
+                        </button>
+                      ))}
+                    </div>
                     <button
                       type="button"
                       onClick={() => setReviewOnlyHighlighted(!reviewOnlyHighlighted)}
@@ -6645,6 +6710,14 @@ ${
                         )
                         .map((t) => {
                           const isSpotlighted = spotlightUtteranceId === t.id;
+                          const orig = (t.originalText || t.text || "").trim();
+                          const eng = (t.englishText || "").trim();
+                          const hasTranslation = Boolean(
+                            !t.isSystemNote &&
+                              eng &&
+                              orig &&
+                              eng.toLowerCase() !== orig.toLowerCase()
+                          );
                           return (
                             <div
                               key={t.id}
@@ -6664,6 +6737,12 @@ ${
                                       handleRenameReviewSpeaker(t.id, oldName, newName, scope)
                                     }
                                   />
+                                  {t.detectedLanguage && !t.isSystemNote && (
+                                    <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/25 bg-indigo-500/[0.08] text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                                      <Languages className="w-2.5 h-2.5" />
+                                      <span>{t.detectedLanguage}</span>
+                                    </span>
+                                  )}
                                   {t.uncertainSpeaker && !t.isSystemNote && (
                                     <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-500/30 bg-amber-500/10 text-[10px] font-medium text-amber-700 dark:text-amber-300">
                                       Uncertain speaker
@@ -6706,9 +6785,30 @@ ${
                                   </span>
                                 </div>
                               </div>
-                              <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
-                                {t.text}
-                              </p>
+                              {reviewLanguageMode === "english" ? (
+                                <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                                  {eng || orig}
+                                </p>
+                              ) : reviewLanguageMode === "original" || !hasTranslation ? (
+                                <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                                  {orig}
+                                </p>
+                              ) : (
+                                <div className="space-y-1">
+                                  <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                      {t.detectedLanguage || "Original"}:
+                                    </span>
+                                    {orig}
+                                  </p>
+                                  <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                                    <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mr-1.5">
+                                      English:
+                                    </span>
+                                    {eng}
+                                  </p>
+                                </div>
+                              )}
                             </div>
                           );
                         })}
@@ -6747,17 +6847,47 @@ ${
                           </span>
                         </div>
                         <ul className="space-y-2">
-                          {entries.map((entry) => (
-                            <li
-                              key={entry.id}
-                              className="text-xs text-zinc-700 dark:text-zinc-300 leading-relaxed flex items-start gap-2.5"
-                            >
-                              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 mt-0.5">
-                                {entry.timestamp}
-                              </span>
-                              <span>{entry.text}</span>
-                            </li>
-                          ))}
+                          {entries.map((entry) => {
+                            const orig = (entry.originalText || entry.text || "").trim();
+                            const eng = (entry.englishText || "").trim();
+                            const hasTranslation = Boolean(
+                              eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+                            );
+                            return (
+                              <li
+                                key={entry.id}
+                                className="text-xs text-zinc-700 dark:text-zinc-300 leading-relaxed flex items-start gap-2.5"
+                              >
+                                <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 mt-0.5">
+                                  {entry.timestamp}
+                                </span>
+                                <div className="space-y-0.5">
+                                  {reviewLanguageMode === "english" ? (
+                                    <span>{eng || orig}</span>
+                                  ) : reviewLanguageMode === "original" || !hasTranslation ? (
+                                    <span>{orig}</span>
+                                  ) : (
+                                    <>
+                                      <p className="text-zinc-800 dark:text-zinc-200">
+                                        {entry.detectedLanguage && (
+                                          <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                            {entry.detectedLanguage}:
+                                          </span>
+                                        )}
+                                        {orig}
+                                      </p>
+                                      <p className="text-[11px] text-zinc-600 dark:text-zinc-400">
+                                        <span className="font-semibold text-indigo-600 dark:text-indigo-400 mr-1">
+                                          EN:
+                                        </span>
+                                        {eng}
+                                      </p>
+                                    </>
+                                  )}
+                                </div>
+                              </li>
+                            );
+                          })}
                         </ul>
                       </div>
                     ))}

@@ -43,6 +43,9 @@ export interface ParsedDiarizedUtterance {
   speaker: string;
   speakerId: string;
   text: string;
+  originalText: string;
+  englishText?: string;
+  detectedLanguage?: string;
   uncertainSpeaker: boolean;
   speakerConfidence: "high" | "medium" | "low";
 }
@@ -329,10 +332,106 @@ function resolveAlias(
   return speakerAliases[speakerId] || speakerId;
 }
 
+function normalizeDetectedLanguage(rawLang?: string): string | undefined {
+  const clean = String(rawLang || "")
+    .replace(/^[\[\(]+|[\]\)]+$/g, "")
+    .trim();
+  if (!clean || clean.length > 40) return undefined;
+  const lower = clean.toLowerCase();
+  if (isUncertainSpeakerLabel(lower)) return undefined;
+  if (lower === "en" || lower === "eng" || lower === "english") return "English";
+  if (lower === "hi" || lower === "hin" || lower === "hindi") return "Hindi";
+  if (lower === "es" || lower === "spa" || lower === "spanish") return "Spanish";
+  if (lower === "fr" || lower === "fra" || lower === "french") return "French";
+  if (lower === "de" || lower === "deu" || lower === "german") return "German";
+  if (lower === "ja" || lower === "jpn" || lower === "japanese") return "Japanese";
+  if (lower === "ko" || lower === "kor" || lower === "korean") return "Korean";
+  if (lower === "zh" || lower === "zh-cn" || lower === "zh-tw" || lower === "chinese" || lower === "mandarin") {
+    return lower === "mandarin" ? "Mandarin" : "Chinese";
+  }
+  if (lower === "ar" || lower === "ara" || lower === "arabic") return "Arabic";
+  if (lower === "pt" || lower === "por" || lower === "portuguese") return "Portuguese";
+  if (lower === "ru" || lower === "rus" || lower === "russian") return "Russian";
+  if (lower === "ta" || lower === "tam" || lower === "tamil") return "Tamil";
+  if (lower === "te" || lower === "tel" || lower === "telugu") return "Telugu";
+  if (lower === "bn" || lower === "ben" || lower === "bengali") return "Bengali";
+  if (lower === "mr" || lower === "mar" || lower === "marathi") return "Marathi";
+  if (lower === "ur" || lower === "urd" || lower === "urdu") return "Urdu";
+  if (lower === "it" || lower === "ita" || lower === "italian") return "Italian";
+  return clean.charAt(0).toUpperCase() + clean.slice(1);
+}
+
+function splitOriginalAndEnglishTranslation(
+  payload: string,
+  detectedLanguage?: string
+): {
+  originalText: string;
+  englishText?: string;
+} {
+  let cleanPayload = String(payload || "").trim();
+  if (!cleanPayload) {
+    return { originalText: "" };
+  }
+
+  // Strip trailing incomplete delimiter fragments while streaming (e.g. " ||", " || E", " || EN:")
+  cleanPayload = cleanPayload
+    .replace(/\s*\|\|?\s*(?:E(?:N|ng(?:l(?:i(?:s(?:h)?)?)?)?)?)?\s*:?\s*$/i, (m) => {
+      // Only strip if there's nothing meaningful after EN:
+      return m.includes("EN:") && cleanPayload.split(/EN:\s*/i)[1]?.trim() ? m : "";
+    })
+    .trim();
+
+  const sepMatch = cleanPayload.match(/^([\s\S]*?)\s*\|\|?\s*(?:EN|English)\s*:\s*([\s\S]*)$/i);
+  if (sepMatch) {
+    const orig = sepMatch[1].trim();
+    const eng = sepMatch[2].trim();
+    const effectiveOrig = orig || eng;
+    if (!effectiveOrig) {
+      return { originalText: "" };
+    }
+    return {
+      originalText: effectiveOrig,
+      englishText:
+        eng || (detectedLanguage === "English" ? effectiveOrig : undefined),
+    };
+  }
+
+  if (detectedLanguage === "English") {
+    return {
+      originalText: cleanPayload,
+      englishText: cleanPayload,
+    };
+  }
+
+  return {
+    originalText: cleanPayload,
+  };
+}
+
+function formatTranscriptEntryForAi(item: {
+  speaker: string;
+  text: string;
+  originalText?: string;
+  englishText?: string;
+  detectedLanguage?: string;
+  timestamp: string;
+  highlighted?: boolean;
+  uncertainSpeaker?: boolean;
+}): string {
+  const orig = (item.originalText || item.text || "").trim();
+  const eng = (item.englishText || "").trim();
+  const langTag = item.detectedLanguage ? ` [${item.detectedLanguage}]` : "";
+  const hasTranslation = Boolean(eng && orig && eng.toLowerCase() !== orig.toLowerCase());
+  const content = hasTranslation ? `${orig} (English translation: ${eng})` : orig;
+  return `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
+    item.uncertainSpeaker ? " [UNCERTAIN SPEAKER]" : ""
+  } ${item.speaker}${langTag}: ${content}`;
+}
+
 /**
- * Pure parser for diarized transcription outputs (supports JSON utterances or `Speaker N: text` lines).
+ * Pure parser for diarized transcription outputs (supports JSON utterances or `Speaker N [Language]: original || EN: english` lines).
  * Preserves speaker IDs, flags uncertain/overlapping attribution rather than silently assigning Speaker 1,
- * and filters out silence markers.
+ * extracts detected language + simultaneous English translation, and filters out silence markers.
  */
 export function parseDiarizedTranscriptionOutput(
   rawText: string,
@@ -348,7 +447,15 @@ export function parseDiarizedTranscriptionOutput(
       const parsed = parseJsonObject(trimmed);
       if (Array.isArray(parsed?.utterances)) {
         for (const u of parsed.utterances) {
-          const text = String(u?.text || "").trim();
+          const detectedLanguage = normalizeDetectedLanguage(
+            u?.language || u?.detectedLanguage
+          );
+          const rawOrig = String(u?.originalText || u?.text || "").trim();
+          const rawEng = String(u?.englishText || u?.translation || "").trim();
+          const split = rawEng
+            ? { originalText: rawOrig || rawEng, englishText: rawEng }
+            : splitOriginalAndEnglishTranslation(rawOrig, detectedLanguage);
+          const text = split.originalText;
           if (!text || isSilenceMarker(text)) continue;
 
           const rawSpeaker = String(u?.speaker || "").trim();
@@ -365,6 +472,9 @@ export function parseDiarizedTranscriptionOutput(
             speaker: resolvedSpeaker,
             speakerId,
             text,
+            originalText: text,
+            ...(split.englishText ? { englishText: split.englishText } : {}),
+            ...(detectedLanguage ? { detectedLanguage } : {}),
             uncertainSpeaker: flaggedUncertain,
             speakerConfidence: flaggedUncertain
               ? "low"
@@ -387,34 +497,58 @@ export function parseDiarizedTranscriptionOutput(
     const line = rawLine.replace(/^\[\d{1,2}:\d{2}(?::\d{2})?\]\s*/, "").trim();
     if (!line || isSilenceMarker(line)) continue;
 
-    // Match formats: "Speaker 1: text", "[Uncertain Speaker]: text", "Speaker ? (overlapping): text", "Ayush: text"
+    // Match formats:
+    // "Speaker 1 [Hindi]: हम कल मिलेंगे || EN: We will meet tomorrow"
+    // "Speaker 1: We should launch the project next week."
+    // "[Uncertain Speaker] [Spanish]: Hola || EN: Hello"
+    // "Speaker ? (overlapping): text"
     const match = line.match(
-      /^(\[?Uncertain(?:\s+Speaker)?\]?|\[?Overlapping(?:\s+Speech)?\]?|Speaker\s+\d+|Speaker\s+\?|[A-Za-z][A-Za-z0-9 .'-]{1,28}):\s+(.+)$/i
+      /^(\[?Uncertain(?:\s+Speaker)?\]?|\[?Overlapping(?:\s+Speech)?\]?|Speaker\s+\d+|Speaker\s+\?|[A-Za-z][A-Za-z0-9 .'-]{1,28})(?:\s*[\[(]([^\]\)]{2,40})[\])])?:\s+(.+)$/i
     );
 
     if (match) {
       const rawSpeaker = match[1].trim();
-      const txt = match[2].trim();
-      if (!txt || isSilenceMarker(txt)) continue;
+      const rawTag = match[2]?.trim();
+      const payload = match[3].trim();
+      if (!payload || isSilenceMarker(payload)) continue;
 
       const norm = normalizeSpeakerId(rawSpeaker);
-      const resolvedSpeaker = norm.uncertain
+      const tagLooksUncertain = Boolean(rawTag && isUncertainSpeakerLabel(rawTag));
+      const uncertain = norm.uncertain || tagLooksUncertain;
+      const speakerId = uncertain ? "Uncertain Speaker" : norm.speakerId;
+      const resolvedSpeaker = uncertain
         ? "Uncertain Speaker"
-        : resolveAlias(norm.speakerId, speakerAliases);
+        : resolveAlias(speakerId, speakerAliases);
+      const detectedLanguage = tagLooksUncertain
+        ? undefined
+        : normalizeDetectedLanguage(rawTag);
+
+      const { originalText, englishText } = splitOriginalAndEnglishTranslation(
+        payload,
+        detectedLanguage
+      );
+      if (!originalText || isSilenceMarker(originalText)) continue;
 
       utterances.push({
         speaker: resolvedSpeaker,
-        speakerId: norm.speakerId,
-        text: txt,
-        uncertainSpeaker: norm.uncertain,
-        speakerConfidence: norm.confidence,
+        speakerId,
+        text: originalText,
+        originalText,
+        ...(englishText ? { englishText } : {}),
+        ...(detectedLanguage ? { detectedLanguage } : {}),
+        uncertainSpeaker: uncertain,
+        speakerConfidence: uncertain ? "low" : norm.confidence,
       });
     } else {
+      const { originalText, englishText } = splitOriginalAndEnglishTranslation(line);
+      if (!originalText || isSilenceMarker(originalText)) continue;
       // No speaker prefix returned: mark speaker attribution as uncertain rather than guessing Speaker 1
       utterances.push({
         speaker: "Uncertain Speaker",
         speakerId: "Uncertain Speaker",
-        text: line,
+        text: originalText,
+        originalText,
+        ...(englishText ? { englishText } : {}),
         uncertainSpeaker: true,
         speakerConfidence: "low",
       });
@@ -525,16 +659,20 @@ function buildDiarizationPrompt(params: {
         .join(", ")
     : "";
 
-  return `Transcribe ONLY clear spoken words from this audio segment verbatim and perform careful speaker diarization.
+  return `Transcribe ONLY clear spoken words from this audio segment verbatim in ANY spoken language, perform careful speaker diarization, and simultaneously provide an accurate English translation.
 
 Rules:
 1. Do NOT invent, guess, or hallucinate speech. If the audio contains only silence, breathing, clicks, music, or unintelligible noise, output [SILENCE] and nothing else.
-2. Output plain lines only, one speaker turn per line using the exact format:
-Speaker 1: spoken words
-3. Keep speaker IDs ("Speaker 1", "Speaker 2", "Speaker 3", ...) consistent across turns and across audio chunks based on vocal timbre and pitch. Do NOT assign every voice to Speaker 1.
-4. When a second distinct voice speaks, label them "Speaker 2" (and "Speaker 3", etc. for additional distinct voices). If two voices overlap or speaker identity is genuinely ambiguous/uncertain, use:
-Uncertain Speaker: spoken words
-5. Previously detected speakers: ${known}
+2. Multilingual All-Language Support: Automatically detect EVERY spoken language in the audio (English, Hindi, Spanish, French, German, Arabic, Japanese, Mandarin, Portuguese, Tamil, Telugu, Bengali, Marathi, Urdu, Korean, Russian, Italian, or code-switched/mixed speech). Always transcribe non-English speech verbatim in its original language and native script (e.g. Devanagari for Hindi, Arabic script, Kanji/Kana, etc.) — never skip or only translate without preserving the original language.
+3. Simultaneous English Translation Format: Output plain lines only, one speaker turn per line using this exact format:
+   - For non-English or mixed-language speech:
+     Speaker 1 [Language]: <verbatim original words> || EN: <accurate English translation>
+   - For English speech:
+     Speaker 1 [English]: <verbatim spoken words>
+4. Keep speaker IDs ("Speaker 1", "Speaker 2", "Speaker 3", ...) consistent across turns and across audio chunks based on vocal timbre and pitch. Do NOT assign every voice to Speaker 1.
+5. When a second distinct voice speaks, label them "Speaker 2" (and "Speaker 3", etc. for additional distinct voices). If two voices overlap or speaker identity is genuinely ambiguous/uncertain, use:
+   Uncertain Speaker [Language]: <verbatim words> || EN: <English translation if non-English>
+6. Previously detected speakers: ${known}
 ${params.voiceProfileSummary ? `Speaker acoustic profiles from earlier in this meeting:\n${params.voiceProfileSummary}\n` : ""}${chunkAcousticHint ? `Current chunk acoustic cues: ${chunkAcousticHint}\n` : ""}${params.recentLines.length > 0 ? `Recent conversation context:\n${params.recentLines.slice(-6).join("\n")}\n` : ""}`;
 }
 
@@ -676,6 +814,9 @@ export async function transcribeDiarizedHttpSegment(params: {
       speaker: u.speaker,
       speakerId: u.speakerId,
       text: u.text,
+      originalText: u.originalText,
+      ...(u.englishText ? { englishText: u.englishText } : {}),
+      ...(u.detectedLanguage ? { detectedLanguage: u.detectedLanguage } : {}),
       timestamp,
       isFinal: true,
       highlighted: false,
@@ -759,7 +900,7 @@ async function transcribeAudioChunkStreaming(
       );
       if (parsedSoFar.length > 0) {
         const latest = parsedSoFar[parsedSoFar.length - 1];
-        const previewKey = `${latest.speaker}:${latest.text}`;
+        const previewKey = `${latest.speaker}:${latest.detectedLanguage || ""}:${latest.originalText}:${latest.englishText || ""}`;
         if (previewKey !== lastInterimSent && latest.text.length >= 2) {
           lastInterimSent = previewKey;
           sendWs(ws, {
@@ -767,6 +908,9 @@ async function transcribeAudioChunkStreaming(
             seq,
             speaker: latest.speaker,
             text: latest.text,
+            originalText: latest.originalText,
+            ...(latest.englishText ? { englishText: latest.englishText } : {}),
+            ...(latest.detectedLanguage ? { detectedLanguage: latest.detectedLanguage } : {}),
             timestamp,
             uncertainSpeaker: latest.uncertainSpeaker,
           });
@@ -814,6 +958,9 @@ async function transcribeAudioChunkStreaming(
       speaker: u.speaker,
       speakerId: u.speakerId,
       text: u.text,
+      originalText: u.originalText,
+      ...(u.englishText ? { englishText: u.englishText } : {}),
+      ...(u.detectedLanguage ? { detectedLanguage: u.detectedLanguage } : {}),
       timestamp,
       chunkSeq: seq,
       isFinal: true,
@@ -837,7 +984,7 @@ async function generateLiveIntelligence(
   const ai = getServerGenAIClient();
   const transcriptText = spokenLines
     .slice(-45)
-    .map((t) => `[${t.timestamp}] ${t.speaker}: ${t.text}`)
+    .map((t) => formatTranscriptEntryForAi(t))
     .join("\n");
 
   const prompt = `Analyze this live meeting transcript excerpt and extract real-time structured intelligence.
@@ -980,15 +1127,10 @@ export async function generateFinalMeetingReport(params: {
       : spoken;
 
   const transcriptText = compactSpoken
-    .map(
-      (item) =>
-        `[${item.timestamp}]${item.highlighted ? " [HIGHLIGHTED]" : ""}${
-          item.uncertainSpeaker ? " [UNCERTAIN SPEAKER]" : ""
-        } ${item.speaker}: ${item.text}`
-    )
+    .map((item) => formatTranscriptEntryForAi(item))
     .join("\n");
 
-  const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below and produce a strictly grounded meeting report.
+  const prompt = `You are Vinxa Live Meeting Intelligence Analyst. Analyze the finalized meeting transcript below (which may contain multiple spoken languages with simultaneous English translations) and produce a strictly grounded meeting report in clear English.
 
 Meeting Title: ${params.title || "Untitled Meeting"}
 Meeting Ended At (Assignment Timestamp): ${assignedAtIso}${params.timeZone ? ` (${params.timeZone})` : ""}

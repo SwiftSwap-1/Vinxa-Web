@@ -63,6 +63,9 @@ export interface TranscriptItem {
   speaker: string;
   speakerId?: string;
   text: string;
+  originalText?: string;
+  englishText?: string;
+  detectedLanguage?: string;
   timestamp: string;
   chunkSeq?: number;
   isSystemNote?: boolean;
@@ -76,6 +79,9 @@ export interface InterimTranscriptState {
   seq: number;
   speaker: string;
   text: string;
+  originalText?: string;
+  englishText?: string;
+  detectedLanguage?: string;
   timestamp: string;
   uncertainSpeaker?: boolean;
 }
@@ -211,6 +217,9 @@ export type ServerWsMessage =
       seq: number;
       speaker: string;
       text: string;
+      originalText?: string;
+      englishText?: string;
+      detectedLanguage?: string;
       timestamp: string;
       uncertainSpeaker?: boolean;
     }

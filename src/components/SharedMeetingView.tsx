@@ -9,6 +9,7 @@ import {
   Download,
   FileText,
   HelpCircle,
+  Languages,
   ListChecks,
   Lock,
   Mic,
@@ -132,10 +133,16 @@ ${
 
 ## Transcript
 ${m.transcript
-  .map(
-    (t) =>
-      `[${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED]" : ""} **${t.speaker}:** ${t.text}`
-  )
+  .map((t) => {
+    const orig = (t.originalText || t.text || "").trim();
+    const eng = (t.englishText || "").trim();
+    const langTag = t.detectedLanguage ? ` [${t.detectedLanguage}]` : "";
+    const body =
+      eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+        ? `${orig}\n> **English:** ${eng}`
+        : orig;
+    return `[${t.timestamp}]${langTag}${t.highlighted ? " [HIGHLIGHTED]" : ""} **${t.speaker}:** ${body}`;
+  })
   .join("\n\n")}
 `;
     const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
@@ -542,26 +549,56 @@ ${m.transcript
 
               {transcriptView === "chronological" ? (
                 <div className="divide-y divide-zinc-100 dark:divide-zinc-800/80 max-h-[520px] overflow-y-auto pr-1">
-                  {visibleTranscript.map((t) => (
-                    <div key={t.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                      <div className="flex items-center justify-between gap-2">
-                        <div className="flex items-center gap-2">
-                          <SpeakerPill speaker={t.speaker} editable={false} />
-                          {t.highlighted && (
-                            <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
-                              Highlighted
-                            </span>
-                          )}
+                  {visibleTranscript.map((t) => {
+                    const orig = (t.originalText || t.text || "").trim();
+                    const eng = (t.englishText || "").trim();
+                    const hasTranslation = Boolean(
+                      !t.isSystemNote && eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+                    );
+                    return (
+                      <div key={t.id} className="py-3 first:pt-0 last:pb-0 space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <SpeakerPill speaker={t.speaker} editable={false} />
+                            {t.detectedLanguage && !t.isSystemNote && (
+                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/25 bg-indigo-500/[0.08] text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                                <Languages className="w-2.5 h-2.5" />
+                                <span>{t.detectedLanguage}</span>
+                              </span>
+                            )}
+                            {t.highlighted && (
+                              <span className="text-[11px] font-medium text-amber-600 dark:text-amber-400">
+                                Highlighted
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono tabular-nums text-[11px] text-zinc-400">
+                            {t.timestamp}
+                          </span>
                         </div>
-                        <span className="font-mono tabular-nums text-[11px] text-zinc-400">
-                          {t.timestamp}
-                        </span>
+                        {hasTranslation ? (
+                          <div className="space-y-1">
+                            <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mr-1.5">
+                                {t.detectedLanguage || "Original"}:
+                              </span>
+                              {orig}
+                            </p>
+                            <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300">
+                              <span className="text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mr-1.5">
+                                English:
+                              </span>
+                              {eng}
+                            </p>
+                          </div>
+                        ) : (
+                          <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                            {orig}
+                          </p>
+                        )}
                       </div>
-                      <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
-                        {t.text}
-                      </p>
-                    </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : (
                 <div className="space-y-3 max-h-[520px] overflow-y-auto pr-1">
@@ -586,15 +623,32 @@ ${m.transcript
                           {entries.length} turns
                         </span>
                       </div>
-                      <ul className="space-y-1.5 text-xs text-zinc-700 dark:text-zinc-300">
-                        {entries.map((entry) => (
-                          <li key={entry.id} className="flex items-start gap-2">
-                            <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0">
-                              {entry.timestamp}
-                            </span>
-                            <span>{entry.text}</span>
-                          </li>
-                        ))}
+                      <ul className="space-y-2 text-xs text-zinc-700 dark:text-zinc-300">
+                        {entries.map((entry) => {
+                          const orig = (entry.originalText || entry.text || "").trim();
+                          const eng = (entry.englishText || "").trim();
+                          const hasTranslation = Boolean(
+                            eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+                          );
+                          return (
+                            <li key={entry.id} className="flex items-start gap-2">
+                              <span className="font-mono tabular-nums text-[11px] text-zinc-400 shrink-0 mt-0.5">
+                                {entry.timestamp}
+                              </span>
+                              <div className="space-y-0.5">
+                                <span>{orig}</span>
+                                {hasTranslation && (
+                                  <p className="text-[11px] text-zinc-500 dark:text-zinc-400">
+                                    <span className="font-semibold text-indigo-600 dark:text-indigo-400 mr-1">
+                                      EN:
+                                    </span>
+                                    {eng}
+                                  </p>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
                       </ul>
                     </div>
                   ))}

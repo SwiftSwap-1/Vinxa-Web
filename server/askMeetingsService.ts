@@ -4,10 +4,23 @@ export interface SavedMeetingTranscriptItem {
   id: string;
   speaker: string;
   text: string;
+  originalText?: string;
+  englishText?: string;
+  detectedLanguage?: string;
   timestamp: string;
   isSystemNote?: boolean;
   highlighted?: boolean;
   uncertainSpeaker?: boolean;
+}
+
+function formatSavedUtteranceText(t: SavedMeetingTranscriptItem): string {
+  const orig = (t.originalText || t.text || "").trim();
+  const eng = (t.englishText || "").trim();
+  const lang = t.detectedLanguage ? ` [${t.detectedLanguage}]` : "";
+  if (eng && orig && eng.toLowerCase() !== orig.toLowerCase()) {
+    return `${lang ? `${lang.trim()} ` : ""}${orig} (EN: ${eng})`;
+  }
+  return `${lang ? `${lang.trim()} ` : ""}${orig}`;
 }
 
 export interface SavedMeetingActionItem {
@@ -379,7 +392,7 @@ function scoreMeetingRelevance(
   for (const utt of m.transcript || []) {
     if (utt.isSystemNote || !utt.text) continue;
     if (utt.highlighted) score += 2;
-    const line = `${utt.timestamp} ${utt.speaker} ${utt.text}`.toLowerCase();
+    const line = `${utt.timestamp} ${utt.speaker} ${utt.originalText || utt.text} ${utt.englishText || ""} ${utt.detectedLanguage || ""}`.toLowerCase();
     for (const term of terms) {
       if (line.includes(term)) score += 10;
     }
@@ -465,7 +478,7 @@ function formatMeetingContextBlocks(
                     .slice(120, -120)
                     .filter((t) => {
                       if (t.highlighted) return true;
-                      const hay = `${t.timestamp} ${t.speaker} ${t.text}`.toLowerCase();
+                      const hay = `${t.timestamp} ${t.speaker} ${t.originalText || t.text} ${t.englishText || ""}`.toLowerCase();
                       return terms.some((term) => hay.includes(term));
                     })
                     .slice(0, 160),
@@ -476,14 +489,14 @@ function formatMeetingContextBlocks(
               (t) =>
                 `  [${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED ★]" : ""}${
                   t.uncertainSpeaker ? " [UNCERTAIN SPEAKER]" : ""
-                } ${t.speaker}: ${t.text}`
+                } ${t.speaker}: ${formatSavedUtteranceText(t)}`
             )
             .join("\n");
         } else {
           // For distant meetings beyond top-20 full transcript budget, still include highlighted & term-matched lines
           const salient = spokenEntries.filter((t) => {
             if (t.highlighted) return true;
-            const hay = `${t.timestamp} ${t.speaker} ${t.text}`.toLowerCase();
+            const hay = `${t.timestamp} ${t.speaker} ${t.originalText || t.text} ${t.englishText || ""}`.toLowerCase();
             return terms.some((term) => hay.includes(term));
           });
           transcriptBlock =
@@ -492,7 +505,7 @@ function formatMeetingContextBlocks(
                   .slice(0, 40)
                   .map(
                     (t) =>
-                      `  [${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED ★]" : ""} ${t.speaker}: ${t.text}`
+                      `  [${t.timestamp}]${t.highlighted ? " [HIGHLIGHTED ★]" : ""} ${t.speaker}: ${formatSavedUtteranceText(t)}`
                   )
                   .join("\n")
               : `  (${spokenEntries.length} transcript turns archived; summarized above)`;
@@ -502,7 +515,7 @@ function formatMeetingContextBlocks(
       const highlightedSummaryLines =
         highlightedEntries.length > 0
           ? highlightedEntries
-              .map((t) => `  - ★ [${t.timestamp}] ${t.speaker}: "${t.text}"`)
+              .map((t) => `  - ★ [${t.timestamp}] ${t.speaker}: "${formatSavedUtteranceText(t)}"`)
               .join("\n")
           : "  None starred";
 

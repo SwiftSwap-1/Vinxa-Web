@@ -256,12 +256,20 @@ async function writeTranscriptSegmentsSubcollection(
           "transcriptSegments",
           safeSegId
         );
+        const orig = (seg.originalText || seg.text || " ").trim() || " ";
+        const eng = (seg.englishText || "").trim();
+        const encodedText =
+          eng && eng !== orig
+            ? `${orig}\n[[VINXA_EN:${(seg.detectedLanguage || "").slice(0, 40)}]]: ${eng}`
+            : seg.detectedLanguage && seg.detectedLanguage !== "English"
+            ? `${orig}\n[[VINXA_LANG:${seg.detectedLanguage.slice(0, 40)}]]`
+            : orig;
         batch.set(segRef, {
           segmentId: safeSegId,
           meetingId,
           ownerId: uid,
           speakerId: (seg.speaker || "Speaker 1").slice(0, 100),
-          text: (seg.text || " ").slice(0, 8000),
+          text: encodedText.slice(0, 8000),
           timestamp: (seg.timestamp || "00:00").slice(0, 32),
           status: seg.isSystemNote ? "system" : "final",
           highlighted: Boolean(seg.highlighted),
@@ -459,11 +467,35 @@ export async function loadFullMeetingTranscript(
     return snap.docs.map((d) => {
       const data = d.data();
       const speaker = data.speakerId || "Speaker 1";
+      const rawText = String(data.text || "");
+      let text = rawText;
+      let originalText: string | undefined;
+      let englishText: string | undefined;
+      let detectedLanguage: string | undefined;
+
+      const enMatch = rawText.match(/^([\s\S]*)\n\[\[VINXA_EN:([^\]]*)\]\]:\s*([\s\S]+)$/);
+      if (enMatch) {
+        text = enMatch[1].trim();
+        originalText = text;
+        detectedLanguage = enMatch[2].trim() || undefined;
+        englishText = enMatch[3].trim();
+      } else {
+        const langMatch = rawText.match(/^([\s\S]*)\n\[\[VINXA_LANG:([^\]]+)\]\]$/);
+        if (langMatch) {
+          text = langMatch[1].trim();
+          originalText = text;
+          detectedLanguage = langMatch[2].trim() || undefined;
+        }
+      }
+
       return {
         id: data.segmentId || d.id,
         speaker,
         speakerId: speaker,
-        text: data.text || "",
+        text,
+        ...(originalText ? { originalText } : {}),
+        ...(englishText ? { englishText } : {}),
+        ...(detectedLanguage ? { detectedLanguage } : {}),
         timestamp: data.timestamp || "00:00",
         isSystemNote: data.status === "system",
         isFinal: true,

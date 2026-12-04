@@ -6,6 +6,7 @@ import {
   Clock,
   FileText,
   HelpCircle,
+  Languages,
   ListChecks,
   Mic,
   MicOff,
@@ -129,6 +130,9 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
   const [mobilePanel, setMobilePanel] = useState<
     "participants" | "transcript" | "intelligence"
   >("transcript");
+  const [transcriptDisplayMode, setTranscriptDisplayMode] = useState<
+    "both" | "original" | "english"
+  >("both");
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const isPaused = recordingState === "paused";
@@ -875,14 +879,47 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
             mobilePanel === "transcript" ? "flex" : "hidden lg:flex"
           }`}
         >
-          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <FileText className="w-4 h-4 text-zinc-500 dark:text-zinc-400" />
-              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+          <div className="px-4 py-3 border-b border-zinc-200 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <FileText className="w-4 h-4 text-zinc-500 dark:text-zinc-400 shrink-0" />
+              <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 whitespace-nowrap">
                 Live Transcript
               </h3>
+              <span
+                title="Transcribes any spoken language and translates non-English speech to English in real time"
+                className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/25 bg-indigo-500/[0.08] text-[10px] font-medium text-indigo-700 dark:text-indigo-300 whitespace-nowrap"
+              >
+                <Languages className="w-2.5 h-2.5" />
+                <span>All Languages · Live EN</span>
+              </span>
             </div>
-            <div className="flex items-center gap-2.5">
+            <div className="flex items-center gap-2 flex-wrap">
+              <div
+                className="flex items-center gap-0.5 p-0.5 rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-[10px] font-medium"
+                role="group"
+                aria-label="Transcript language display"
+              >
+                {(
+                  [
+                    { id: "both", label: "Both" },
+                    { id: "original", label: "Original" },
+                    { id: "english", label: "English" },
+                  ] as const
+                ).map((mode) => (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setTranscriptDisplayMode(mode.id)}
+                    className={`px-1.5 py-0.5 rounded transition-colors ${
+                      transcriptDisplayMode === mode.id
+                        ? "bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-xs"
+                        : "text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    }`}
+                  >
+                    {mode.label}
+                  </button>
+                ))}
+              </div>
               {inFlightChunks > 0 && (
                 <span className="inline-flex items-center gap-1.5 text-[11px] text-indigo-600 dark:text-indigo-400 font-medium">
                   <RefreshCw className="w-3 h-3 animate-spin" />
@@ -913,12 +950,21 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                     : "Listening through microphone"}
                 </p>
                 <p className="text-[11px] text-zinc-500 dark:text-zinc-400 max-w-xs leading-relaxed">
-                  Speech segments stream in under 2 seconds when voice activity is detected. Silence is skipped automatically.
+                  Speech in any language streams live in under 2 seconds in its original script alongside simultaneous English translation.
                 </p>
               </div>
             ) : (
               <>
-                {transcript.map((item) => (
+                {transcript.map((item) => {
+                  const originalLine = (item.originalText || item.text || "").trim();
+                  const englishLine = (item.englishText || "").trim();
+                  const hasTranslation = Boolean(
+                    !item.isSystemNote &&
+                      englishLine &&
+                      originalLine &&
+                      englishLine.toLowerCase() !== originalLine.toLowerCase()
+                  );
+                  return (
                   <div
                     key={item.id}
                     className={`rounded-lg p-3 border ${
@@ -938,6 +984,12 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                             onRenameSpeaker(item.id, oldName, newName, scope)
                           }
                         />
+                        {item.detectedLanguage && !item.isSystemNote && (
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/25 bg-indigo-500/[0.08] text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                            <Languages className="w-2.5 h-2.5" />
+                            <span>{item.detectedLanguage}</span>
+                          </span>
+                        )}
                         {item.uncertainSpeaker && !item.isSystemNote && (
                           <span
                             title="Overlapping or ambiguous speaker — click speaker label to assign"
@@ -978,29 +1030,99 @@ export const LiveMeetingStudio: React.FC<LiveMeetingStudioProps> = ({
                         </span>
                       </div>
                     </div>
-                    <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
-                      {item.text}
-                    </p>
+                    {transcriptDisplayMode === "english" ? (
+                      <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                        {englishLine || originalLine}
+                      </p>
+                    ) : transcriptDisplayMode === "original" || !hasTranslation ? (
+                      <p className="text-xs leading-relaxed text-zinc-800 dark:text-zinc-200">
+                        {originalLine}
+                      </p>
+                    ) : (
+                      <div className="space-y-1.5">
+                        <div>
+                          <span className="inline-block text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mb-0.5">
+                            {item.detectedLanguage
+                              ? `Original (${item.detectedLanguage})`
+                              : "Original"}
+                          </span>
+                          <p className="text-xs leading-relaxed text-zinc-900 dark:text-zinc-100">
+                            {originalLine}
+                          </p>
+                        </div>
+                        <div className="pt-1.5 border-t border-zinc-200/70 dark:border-zinc-800/80">
+                          <span className="inline-block text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mb-0.5">
+                            English
+                          </span>
+                          <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-300">
+                            {englishLine}
+                          </p>
+                        </div>
+                      </div>
+                    )}
                   </div>
-                ))}
+                  );
+                })}
 
                 {/* Interim Streaming Transcript Preview */}
-                {interimTranscript && (
-                  <div className="rounded-lg p-3 border border-dashed border-indigo-500/40 bg-indigo-500/[0.05] space-y-1">
-                    <div className="flex items-center justify-between gap-2 text-[11px]">
-                      <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                        {interimTranscript.speaker}
-                        {interimTranscript.uncertainSpeaker ? " (Uncertain)" : ""} · Streaming...
-                      </span>
-                      <span className="font-mono tabular-nums text-zinc-400">
-                        {interimTranscript.timestamp}
-                      </span>
+                {interimTranscript && (() => {
+                  const interimOrig = (
+                    interimTranscript.originalText ||
+                    interimTranscript.text ||
+                    ""
+                  ).trim();
+                  const interimEng = (interimTranscript.englishText || "").trim();
+                  const interimHasTranslation = Boolean(
+                    interimEng &&
+                      interimOrig &&
+                      interimEng.toLowerCase() !== interimOrig.toLowerCase()
+                  );
+                  return (
+                    <div className="rounded-lg p-3 border border-dashed border-indigo-500/40 bg-indigo-500/[0.05] space-y-1.5">
+                      <div className="flex items-center justify-between gap-2 text-[11px]">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                            {interimTranscript.speaker}
+                            {interimTranscript.uncertainSpeaker ? " (Uncertain)" : ""} · Streaming...
+                          </span>
+                          {interimTranscript.detectedLanguage && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-indigo-500/25 bg-indigo-500/10 text-[10px] font-medium text-indigo-700 dark:text-indigo-300">
+                              <Languages className="w-2.5 h-2.5" />
+                              <span>{interimTranscript.detectedLanguage}</span>
+                            </span>
+                          )}
+                        </div>
+                        <span className="font-mono tabular-nums text-zinc-400">
+                          {interimTranscript.timestamp}
+                        </span>
+                      </div>
+                      {transcriptDisplayMode === "english" ? (
+                        <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 italic">
+                          {interimEng || interimOrig}
+                        </p>
+                      ) : transcriptDisplayMode === "original" || !interimHasTranslation ? (
+                        <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 italic">
+                          {interimOrig}
+                        </p>
+                      ) : (
+                        <div className="space-y-1">
+                          <p className="text-xs leading-relaxed text-zinc-700 dark:text-zinc-200 italic">
+                            <span className="not-italic text-[10px] font-semibold uppercase tracking-wider text-zinc-500 dark:text-zinc-400 mr-1.5">
+                              {interimTranscript.detectedLanguage || "Original"}:
+                            </span>
+                            {interimOrig}
+                          </p>
+                          <p className="text-xs leading-relaxed text-indigo-700/90 dark:text-indigo-300 italic pt-1 border-t border-indigo-500/20">
+                            <span className="not-italic text-[10px] font-semibold uppercase tracking-wider text-indigo-600 dark:text-indigo-400 mr-1.5">
+                              English:
+                            </span>
+                            {interimEng}
+                          </p>
+                        </div>
+                      )}
                     </div>
-                    <p className="text-xs leading-relaxed text-zinc-600 dark:text-zinc-300 italic">
-                      {interimTranscript.text}
-                    </p>
-                  </div>
-                )}
+                  );
+                })()}
               </>
             )}
 

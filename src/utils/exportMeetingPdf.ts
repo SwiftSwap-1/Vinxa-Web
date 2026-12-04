@@ -5,6 +5,9 @@ export interface PdfTranscriptItem {
   id: string;
   speaker: string;
   text: string;
+  originalText?: string;
+  englishText?: string;
+  detectedLanguage?: string;
   timestamp: string;
   isSystemNote?: boolean;
   highlighted?: boolean;
@@ -434,7 +437,17 @@ export function buildMeetingPdfDoc(meeting: PdfMeetingData): jsPDF {
       doc.setFontSize(8.6);
       doc.setTextColor(...palette.ink);
       for (const item of entries) {
-        const line = `[${sanitizePdfText(item.timestamp)}] ${sanitizePdfText(item.text)}`;
+        const origRaw = item.originalText || item.text || "";
+        const origSafe = sanitizePdfText(origRaw);
+        const engSafe = sanitizePdfText(item.englishText || "");
+        const langPrefix = item.detectedLanguage ? `[${sanitizePdfText(item.detectedLanguage)}] ` : "";
+        const combinedBody =
+          engSafe && engSafe !== origSafe
+            ? origSafe
+              ? `${langPrefix}${origSafe} (EN: ${engSafe})`
+              : `${langPrefix}${engSafe}`
+            : `${langPrefix}${origSafe || engSafe}`;
+        const line = `[${sanitizePdfText(item.timestamp)}] ${combinedBody}`;
         const wrapped = doc.splitTextToSize(line, contentWidth - 4);
         ensureSpace(wrapped.length * 4.3 + 1.5);
         doc.text(wrapped, margin + 3, y);
@@ -456,11 +469,22 @@ export function buildMeetingPdfDoc(meeting: PdfMeetingData): jsPDF {
   } else {
     for (let i = 0; i < meeting.transcript.length; i++) {
       const entry = meeting.transcript[i];
+      const langTag = entry.detectedLanguage
+        ? `  [${sanitizePdfText(entry.detectedLanguage)}]`
+        : "";
       const speaker = sanitizePdfText(
-        `${entry.speaker || "Speaker"}${entry.highlighted ? "  [HIGHLIGHTED]" : ""}`
+        `${entry.speaker || "Speaker"}${langTag}${entry.highlighted ? "  [HIGHLIGHTED]" : ""}`
       );
       const timestamp = sanitizePdfText(entry.timestamp || "");
-      const bodyLines = doc.splitTextToSize(sanitizePdfText(entry.text || ""), contentWidth - 4);
+      const origSafe = sanitizePdfText(entry.originalText || entry.text || "");
+      const engSafe = sanitizePdfText(entry.englishText || "");
+      const bodyStr =
+        engSafe && engSafe !== origSafe
+          ? origSafe
+            ? `${origSafe}\nEnglish: ${engSafe}`
+            : `English: ${engSafe}`
+          : origSafe || engSafe;
+      const bodyLines = doc.splitTextToSize(bodyStr, contentWidth - 4);
       const blockHeight = 5.5 + bodyLines.length * 4.5 + 3.5;
 
       ensureSpace(blockHeight);

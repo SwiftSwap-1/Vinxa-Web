@@ -412,7 +412,16 @@ export async function createAppServer(options?: {
 
       const transcriptText = Array.isArray(transcript)
         ? transcript
-            .map((item: any) => `[${item.timestamp}] ${item.speaker}: ${item.text}`)
+            .map((item: any) => {
+              const orig = String(item?.originalText || item?.text || "").trim();
+              const eng = String(item?.englishText || "").trim();
+              const lang = item?.detectedLanguage ? ` [${item.detectedLanguage}]` : "";
+              const body =
+                eng && orig && eng.toLowerCase() !== orig.toLowerCase()
+                  ? `${orig} (English translation: ${eng})`
+                  : orig;
+              return `[${item.timestamp}] ${item.speaker}${lang}: ${body}`;
+            })
             .join("\n")
         : "";
 

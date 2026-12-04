@@ -1639,4 +1639,147 @@ test("WebSocket session:stop returns immediate SESSION_NOT_FOUND error when sess
   }
 });
 
+test("Multilingual diarization parser: captures original script, detected language, and simultaneous English translation", () => {
+  const output = [
+    "[00:05] Speaker 1 [Hindi]: हम कल सुबह दस बजे रिलीज़ करेंगे। || EN: We will release tomorrow at 10 AM.",
+    "Speaker 2 [Spanish]: Perfecto, revisemos el plan final. || EN: Perfect, let's review the final plan.",
+    "Speaker 3 [ja]: 本番環境のテストが完了しました。 || EN: Production environment testing is complete.",
+    "Speaker 1 [English]: Let's confirm the deployment checklist.",
+    "Uncertain Speaker [French]: C'est prêt pour demain. || EN: It is ready for tomorrow.",
+  ].join("\n");
+
+  const parsed = parseDiarizedTranscriptionOutput(output, {
+    "Speaker 1": "Ayush",
+    "Speaker 2": "Carlos",
+  });
+
+  assert.equal(parsed.length, 5);
+
+  assert.equal(parsed[0].speaker, "Ayush");
+  assert.equal(parsed[0].detectedLanguage, "Hindi");
+  assert.equal(parsed[0].originalText, "हम कल सुबह दस बजे रिलीज़ करेंगे।");
+  assert.equal(parsed[0].text, "हम कल सुबह दस बजे रिलीज़ करेंगे।");
+  assert.equal(parsed[0].englishText, "We will release tomorrow at 10 AM.");
+
+  assert.equal(parsed[1].speaker, "Carlos");
+  assert.equal(parsed[1].detectedLanguage, "Spanish");
+  assert.equal(parsed[1].originalText, "Perfecto, revisemos el plan final.");
+  assert.equal(parsed[1].englishText, "Perfect, let's review the final plan.");
+
+  assert.equal(parsed[2].speaker, "Speaker 3");
+  assert.equal(parsed[2].detectedLanguage, "Japanese");
+  assert.equal(parsed[2].englishText, "Production environment testing is complete.");
+
+  assert.equal(parsed[3].speaker, "Ayush");
+  assert.equal(parsed[3].detectedLanguage, "English");
+  assert.equal(parsed[3].originalText, "Let's confirm the deployment checklist.");
+  assert.equal(parsed[3].englishText, "Let's confirm the deployment checklist.");
+
+  assert.equal(parsed[4].speaker, "Uncertain Speaker");
+  assert.equal(parsed[4].uncertainSpeaker, true);
+  assert.equal(parsed[4].detectedLanguage, "French");
+  assert.equal(parsed[4].englishText, "It is ready for tomorrow.");
+
+  // Incomplete trailing streaming delimiter should not leak into originalText
+  const partialStream = parseDiarizedTranscriptionOutput(
+    "Speaker 1 [Hindi]: हम अभी शुरू कर रहे हैं || EN"
+  );
+  assert.equal(partialStream.length, 1);
+  assert.equal(partialStream[0].originalText, "हम अभी शुरू कर रहे हैं");
+  assert.equal(partialStream[0].detectedLanguage, "Hindi");
+  assert.equal(partialStream[0].englishText, undefined);
+
+  // Structured JSON utterances with originalText / englishText / language
+  const jsonMulti = parseDiarizedTranscriptionOutput(
+    JSON.stringify({
+      utterances: [
+        {
+          speaker: "Speaker 1",
+          language: "ar",
+          originalText: "سنبدأ الاجتماع الآن.",
+          englishText: "We will start the meeting now.",
+          uncertain: false,
+        },
+      ],
+    })
+  );
+  assert.equal(jsonMulti.length, 1);
+  assert.equal(jsonMulti[0].detectedLanguage, "Arabic");
+  assert.equal(jsonMulti[0].originalText, "سنبدأ الاجتماع الآن.");
+  assert.equal(jsonMulti[0].englishText, "We will start the meeting now.");
+});
+
+test("Cloudflare worker.js & PDF export handle multilingual transcripts with simultaneous English translations", async () => {
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("/models/gemini-3.5-transcribe:generateContent")) {
+      return new Response(
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                parts: [
+                  {
+                    text: "Speaker 1 [Hindi]: बैठक पाँच बजे होगी। || EN: The meeting will be at five o'clock.",
+                  },
+                ],
+              },
+            },
+          ],
+        }),
+        { status: 200 }
+      );
+    }
+    return new Response("Not mocked", { status: 500 });
+  }) as typeof fetch;
+
+  try {
+    const res = await workerModule.fetch(
+      new Request("https://worker.test/api/gemini/transcribe", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ audioBase64: "AAAA", mimeType: "audio/wav" }),
+      }),
+      { GEMINI_API_KEY: "test-key" }
+    );
+    assert.equal(res.status, 200);
+    const json = (await res.json()) as any;
+    assert.equal(json.utterances.length, 1);
+    assert.equal(json.utterances[0].detectedLanguage, "Hindi");
+    assert.equal(json.utterances[0].originalText, "बैठक पाँच बजे होगी।");
+    assert.equal(json.utterances[0].englishText, "The meeting will be at five o'clock.");
+
+    const pdfDoc = buildMeetingPdfDoc({
+      id: "pdf-multi-1",
+      title: "Multilingual Sync",
+      date: "2026-12-04",
+      duration: "05:00",
+      participants: ["Ayush"],
+      transcript: [
+        {
+          id: "u1",
+          speaker: "Ayush",
+          text: "बैठक पाँच बजे होगी।",
+          originalText: "बैठक पाँच बजे होगी।",
+          englishText: "The meeting will be at five o'clock.",
+          detectedLanguage: "Hindi",
+          timestamp: "00:10",
+        },
+      ],
+      summary: "Confirmed meeting at 5 PM.",
+      keyTopics: ["Schedule"],
+      decisions: ["Meet at 5 PM"],
+      actionItems: [],
+      sentiment: "Productive",
+    });
+    const rawPdfStr = Buffer.from(pdfDoc.output("arraybuffer")).toString("latin1");
+    assert.ok(rawPdfStr.includes("%PDF"));
+    assert.ok(rawPdfStr.includes("five o'clock"));
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+
 
